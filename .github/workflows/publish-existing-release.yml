@@ -32,6 +32,12 @@ jobs:
             exit 1
           fi
 
+      # Only for the prune script. Before the assets are downloaded:
+      # checkout empties the workspace.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
       - name: Download release assets
         run: |
           set -euo pipefail
@@ -48,6 +54,17 @@ jobs:
 
       - name: Install Cloudsmith CLI
         run: pip install --upgrade cloudsmith-cli
+
+      # Same housekeeping as release.yml: keep the newest five releases
+      # so the repository stays inside its storage allowance. The tag
+      # being published is never pruned, even when it is an old one.
+      - name: Prune old releases from the package repositories
+        continue-on-error: true
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python .github/scripts/cloudsmith_prune.py "$CLOUDSMITH_REPO" \
+            --keep 5 --incoming "$TAG"
 
       - name: Publish .deb to the APT repository
         run: |

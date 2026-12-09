@@ -55,6 +55,30 @@ From then on, `apt upgrade` / `dnf upgrade` picks up every new
 release automatically. The in-app update notifier keeps working
 regardless of install method.
 
+## Only the newest five releases are kept
+
+Each release adds about 2 GB to the repository (the `.deb` goes to four
+distributions and the `.rpm` to three), and Cloudsmith's free
+open-source hosting allows 50 GB. So before every publish the release
+job runs `.github/scripts/cloudsmith_prune.py`, which deletes
+everything but the newest five releases. `apt upgrade` / `dnf upgrade`
+are unaffected: they only ever want the newest.
+
+Older releases remain on the
+[GitHub releases page](https://github.com/sabiut/polyglot-ai/releases)
+as downloadable `.deb` / `.rpm` files.
+
+To see what a run would remove without deleting anything:
+
+```bash
+python .github/scripts/cloudsmith_prune.py opensource-r6tx/polyglot-ai --keep 5 --dry-run
+```
+
+If an upload is ever refused with `403 — You do not have permission to
+perform this action`, check the repository's **Usage** tab in
+Cloudsmith first: that is what a full repository looked like at
+0.18.32.
+
 ## Why Cloudsmith and not GitHub Pages?
 
 A static repo on GitHub Pages is the usual zero-cost approach, but

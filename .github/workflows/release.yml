@@ -199,6 +199,13 @@ jobs:
             echo "::notice::CLOUDSMITH_API_KEY secret not set — skipping APT/RPM repo publish. Setup guide: packaging/APT-REPO.md"
           fi
 
+      # Only for the prune script. Before the artifacts are downloaded:
+      # checkout empties the workspace.
+      - uses: actions/checkout@v4
+        if: steps.creds.outputs.have == 'true'
+        with:
+          sparse-checkout: .github/scripts
+
       - uses: actions/download-artifact@v4
         if: steps.creds.outputs.have == 'true'
         with:
@@ -212,6 +219,21 @@ jobs:
       - name: Install Cloudsmith CLI
         if: steps.creds.outputs.have == 'true'
         run: pip install --upgrade cloudsmith-cli
+
+      # Each release adds about 2 GB (one .deb to four distributions,
+      # one .rpm to three) and the free open-source allowance is
+      # 50 GB. Nothing used to be removed, and at 0.18.32 Cloudsmith
+      # started refusing uploads with a bare 403. Keep the newest five
+      # releases, this one included; older ones stay on the GitHub
+      # release page. Runs before the push so the space is free for it.
+      # A failure here must not stop the publish: if the repository
+      # really is full, the push below fails and says so.
+      - name: Prune old releases from the package repositories
+        if: steps.creds.outputs.have == 'true'
+        continue-on-error: true
+        run: |
+          python .github/scripts/cloudsmith_prune.py "$CLOUDSMITH_REPO" \
+            --keep 5 --incoming "$GITHUB_REF_NAME"
 
       - name: Publish .deb to the APT repository
         if: steps.creds.outputs.have == 'true'
