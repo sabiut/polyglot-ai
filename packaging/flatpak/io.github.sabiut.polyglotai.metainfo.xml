@@ -23,6 +23,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.32" date="2026-12-09">
+      <description>
+        <p>The chat's model dropdown is now a searchable picker. Each
+        model shows what it is good for, what it can do and its
+        estimated price, with recently used models on top and each
+        provider's strongest model first. Click the star on a model to
+        make it your default, or press Ctrl+Alt+M to open the list.
+        The default model from Settings is now applied at startup, and
+        reopening a conversation returns to the model it was using.</p>
+      </description>
+    </release>
     <release version="0.18.31" date="2026-11-19">
       <description>
         <p>The AWS panel now lists ECR repositories: how many images
