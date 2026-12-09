@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.models import Conversation, Message, ToolCall
 from polyglot_ai.core.ai.tool_streaming import ToolCallAccumulator
 from polyglot_ai.ui import theme
@@ -38,7 +39,6 @@ from polyglot_ai.ui.panels.chat_attachments import AttachmentManager
 from polyglot_ai.ui.panels.chat_commands import handle_slash_command
 from polyglot_ai.ui.panels.chat_input import ChatInput
 from polyglot_ai.ui.panels.chat_message import ChatMessage
-from polyglot_ai.ui.panels.chat_model_caps import MODEL_CAPS as _MODEL_CAPS
 
 if TYPE_CHECKING:
     from polyglot_ai.core.ai.context import ContextBuilder
@@ -311,6 +311,15 @@ class ChatPanel(QWidget):
         self._current_plan = None
         self._onboarding_shown = False
         self._drop_overlay: QLabel | None = None
+        # Model the user picked this session (or that came back with a
+        # reopened conversation); it survives list refreshes, where the
+        # Settings default would otherwise win.
+        self._session_model: str | None = None
+        # Model of a reopened conversation that the list doesn't offer
+        # yet: at startup the providers haven't reported in, so a
+        # subscription model isn't there to select. Applied as soon as
+        # it appears; dropped when the user moves on.
+        self._pending_model: str | None = None
         # Task-aware state — populated when set_event_bus() runs after
         # init_task_manager() has bound the global manager.
         self._task_manager = None
@@ -562,16 +571,18 @@ class ChatPanel(QWidget):
         self._plus_btn.clicked.connect(self._show_plus_menu)
         toolbar_layout.addWidget(self._plus_btn)
 
-        # Model combo — compact
-        from polyglot_ai.ui.widgets.styled_combo import StyledComboBox
+        # Model picker — a button that opens a searchable list
+        from polyglot_ai.ui.widgets.model_picker import ModelPicker
 
-        self._model_combo = StyledComboBox()
-        self._model_combo.setFixedHeight(28)
-        self._model_combo.setMaximumWidth(200)
-        self._model_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._model_picker = ModelPicker()
+        self._model_picker.setMaximumWidth(230)
         self._populate_default_models()
-        self._model_combo.currentIndexChanged.connect(self._on_model_changed)
-        toolbar_layout.addWidget(self._model_combo)
+        self._model_picker.model_changed.connect(self._on_model_changed)
+        self._model_picker.model_picked.connect(self._on_model_picked)
+        self._model_picker.default_chosen.connect(self._on_default_model_chosen)
+        self._model_picker.setup_requested.connect(lambda _family: self._open_settings_from_menu())
+        self._model_picker.about_to_open.connect(self._sync_model_prefs)
+        toolbar_layout.addWidget(self._model_picker)
 
         # Plan mode toggle (small pill)
         self._plan_btn = QPushButton("Plan")
@@ -681,6 +692,7 @@ class ChatPanel(QWidget):
             f"font-size: {tc.FONT_SM}px; font-weight: bold; color: {tc.get('text_secondary')}; letter-spacing: 1px;"
         )
         self._new_chat_btn.setStyleSheet(self._chrome_button_style())
+        self._model_picker.apply_theme()
         self._history_btn.setStyleSheet(
             self._chrome_button_style()
             + f"QPushButton:checked {{ background: {tc.get('accent_primary')}; "
@@ -859,94 +871,77 @@ class ChatPanel(QWidget):
         )
 
     def _populate_default_models(self) -> None:
-        self._default_grouped = {
-            "OpenAI": [
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-5.6-luna",
-                "gpt-5.5",
-                "gpt-5.4",
-                "o4-mini",
-            ],
-            "Anthropic": [
-                "claude-opus-4-8",
-                "claude-opus-4-7",
-                "claude-opus-4-6",
-                "claude-sonnet-5",
-                "claude-sonnet-4-6",
-            ],
-            "Google": [
-                "gemini-3.1-pro-preview",
-                "gemini-3-flash-preview",
-                "gemini-3.1-flash-lite-preview",
-            ],
-            "DeepSeek": [
-                "deepseek-v4-pro",
-                "deepseek-v4-flash",
-            ],
-        }
-        provider_data_map = {
-            "OpenAI": "openai",
-            "Anthropic": "anthropic",
-            "Google": "google",
-            "DeepSeek": "deepseek",
-        }
-        for provider_display, models in self._default_grouped.items():
-            self._model_combo.addHeader(f"── {provider_display} ──")
-            for m in models:
-                caps = _MODEL_CAPS.get(m, {})
-                desc = caps.get("desc", "")
-                full_id = f"{provider_data_map[provider_display]}:{m}"
-                self._model_combo.addItemWithDesc(m, desc, full_id)
-        # Pre-select the user's default (Settings → AI). The setting may
-        # be a bare model name ("gpt-5.5") or provider-qualified
-        # ("openai:gpt-5.5"); accept either. Falls through silently if
-        # the default isn't in the dropdown (e.g. user removed the
-        # OpenAI provider) — the combo just stays on its first entry.
-        default = str(self._setting("ai.default_model") or "openai:gpt-5.5").strip()
-        exact = None
-        by_name: list[int] = []
-        for i in range(self._model_combo.count()):
-            full_id = self._model_combo.itemData(i)
-            if not full_id:
-                continue
-            if full_id == default:
-                exact = i
-                break
-            if full_id.split(":", 1)[-1] == default:
-                by_name.append(i)
-        if exact is None and by_name:
-            # The same model name is often listed under both a
-            # subscription (OAuth) provider and the API-key provider.
-            # Prefer the API-key entry: far higher rate limits, and the
-            # OAuth path is throttled for third-party clients.
-            by_name.sort(
-                key=lambda i: str(self._model_combo.itemData(i)).startswith(
-                    ("claude_oauth:", "openai_oauth:")
-                )
-            )
-            exact = by_name[0]
-        if exact is not None:
-            self._model_combo.setCurrentIndex(exact)
+        """Fill the picker from the catalogue until providers report in.
 
-    def _on_model_changed(self, index: int) -> None:
+        ``populate_models`` replaces this with what the user's keys
+        actually serve. Until then (and when that request fails) every
+        catalogued model is offered so the picker is never empty.
+        """
+        from polyglot_ai.ui.widgets.model_picker import default_options
+
+        self._model_picker.set_options(default_options())
+        self._sync_model_prefs()
+        self._select_preferred_model()
+
+    def _sync_model_prefs(self) -> None:
+        """Load the starred default and the recent list from Settings."""
+        self._model_picker.set_default(str(self._setting("ai.default_model") or ""))
+        recent = self._setting("ai.recent_models")
+        self._model_picker.set_recent(recent if isinstance(recent, list) else [])
+
+    def _select_preferred_model(self) -> None:
+        """Pick the model the panel should be on after the list changed.
+
+        A reopened conversation's model that was waiting for its
+        provider comes first, then a model the user chose in this
+        session. Otherwise the Settings default, which may
+        be a bare name ("gpt-5.5") or provider-qualified
+        ("openai:gpt-5.5"). Otherwise whatever is still selected, and
+        failing all of that the first model in the list.
+        """
+        picker = self._model_picker
+        if self._pending_model and picker.select(self._pending_model):
+            self._session_model = picker.current_id()
+            self._pending_model = None
+        candidates = [
+            self._session_model,
+            str(self._setting("ai.default_model") or ""),
+            picker.current_id(),
+        ]
+        if not any(candidate and picker.select(candidate) for candidate in candidates):
+            picker.select_first()
+        # The selection may not have changed (so no signal), but the
+        # label can still be blank from before the status bar existed.
+        if getattr(self, "_cap_label", None) is not None and picker.current_id():
+            self._on_model_changed(picker.current_id())
+
+    def _on_model_changed(self, full_id: str) -> None:
         """Update capability label when model changes."""
-        full_id = self._model_combo.itemData(index)
-        if not full_id:
-            self._cap_label.setText("")
-            return
-        model_id = full_id.split(":", 1)[1] if ":" in str(full_id) else str(full_id)
-        caps = _MODEL_CAPS.get(model_id, {})
+        caps = model_catalog.capabilities(full_id)
         parts = []
-        if caps.get("vision"):
+        if caps["vision"]:
             parts.append("Vision")
-        if caps.get("tools"):
+        if caps["tools"]:
             parts.append("Tools")
-        if caps.get("reasoning"):
+        if caps["reasoning"]:
             parts.append("Reasoning")
-        if caps.get("fast"):
+        if caps["fast"]:
             parts.append("Fast")
         self._cap_label.setText(" · ".join(parts))
+
+    def _on_model_picked(self, full_id: str) -> None:
+        """The user chose a model: keep it for the session, remember it as recent."""
+        self._session_model = full_id
+        self._pending_model = None
+        self._save_setting("ai.recent_models", self._model_picker.recent())
+
+    def _on_default_model_chosen(self, full_id: str) -> None:
+        """The user starred a model in the picker: same as Settings → AI."""
+        self._save_setting("ai.default_model", full_id)
+
+    def open_model_picker(self) -> None:
+        """Open the model list (AI menu, Ctrl+Alt+M, ``/model``)."""
+        self._model_picker.open_popup()
 
     # ─── Plus menu ──────────────────────────────────────────────────
 
@@ -1201,7 +1196,7 @@ class ChatPanel(QWidget):
         # executing model supports vision — without this the plan
         # executor silently dropped every attached image.
         if self._current_conversation:
-            has_vision = _MODEL_CAPS.get(model_id, {}).get("vision", False)
+            has_vision = model_catalog.capabilities(model_id)["vision"]
             messages = self._current_conversation.get_api_messages(include_images=has_vision)
             executor.set_messages(messages)
 
@@ -1571,7 +1566,7 @@ class ChatPanel(QWidget):
         provider, model_id = result
 
         self._set_streaming_ui(True)
-        self._current_conversation.model = full_id
+        self._remember_conversation_model(full_id)
 
         system_prompt = None
         # Settings → AI → System Prompt: appended to the project-aware
@@ -1637,8 +1632,7 @@ class ChatPanel(QWidget):
             system_prompt = (system_prompt or "") + search_instruction
 
         # Check if model supports vision for image attachments
-        caps = _MODEL_CAPS.get(model_id, {})
-        has_vision = caps.get("vision", False)
+        has_vision = model_catalog.capabilities(model_id)["vision"]
         messages = self._current_conversation.get_api_messages(include_images=has_vision)
 
         self._add_separator()
@@ -2330,7 +2324,7 @@ class ChatPanel(QWidget):
         # Keep image parts through tool-call follow-ups for vision
         # models — the first stream sent them, so dropping them here
         # made the model lose sight of the image mid-conversation.
-        has_vision = _MODEL_CAPS.get(model_id, {}).get("vision", False)
+        has_vision = model_catalog.capabilities(model_id)["vision"]
         messages = self._current_conversation.get_api_messages(include_images=has_vision)
 
         self._add_separator()
@@ -2769,6 +2763,7 @@ class ChatPanel(QWidget):
         )
 
     def _new_conversation(self) -> None:
+        self._pending_model = None
         full_id, display = self._get_selected_model()
         self._current_conversation = Conversation(model=full_id or display)
         self._persisted_message_count = 0
@@ -2812,6 +2807,17 @@ class ChatPanel(QWidget):
 
         self._current_conversation = Conversation(id=conv_id, model=stored_model)
         self._persisted_message_count = 0
+        # Back on the model this conversation was using. If that model
+        # is no longer offered (key removed, model retired) the current
+        # selection stays and the next message uses it.
+        if self._model_picker.select(stored_model):
+            self._session_model = self._model_picker.current_id()
+            self._pending_model = None
+        else:
+            # Not offered right now. During startup that usually means
+            # the providers haven't loaded; ``populate_models`` selects
+            # it when they have.
+            self._pending_model = stored_model
 
         for msg_data in messages:
             role = msg_data["role"]
@@ -2853,12 +2859,31 @@ class ChatPanel(QWidget):
 
     # ─── Model selection ────────────────────────────────────────────
 
+    def _remember_conversation_model(self, full_id: str) -> None:
+        """Record the model a conversation is on, so reopening returns to it.
+
+        The model is stored when the conversation is created; without
+        this a switch made mid-conversation was forgotten and reopening
+        went back to the model it started with.
+        """
+        # A message is going out on ``full_id``: the user has carried
+        # on, so stop waiting for the model the conversation came with.
+        self._pending_model = None
+        conv = self._current_conversation
+        if conv is None or conv.model == full_id:
+            return
+        conv.model = full_id
+        if conv.id is not None and self._db is not None:
+            from polyglot_ai.core.async_utils import safe_task
+
+            safe_task(
+                self._db.set_conversation_model(conv.id, full_id),
+                name="db_set_conversation_model",
+            )
+
     def _get_selected_model(self) -> tuple[str | None, str]:
-        full_id = self._model_combo.currentData()
-        display = self._model_combo.currentText().strip()
-        if not full_id or display.startswith("──"):
-            return None, display
-        return full_id, display.strip()
+        """``(full id, friendly name)`` of the selected model."""
+        return self._model_picker.current_id(), self._model_picker.current_name()
 
     def _provider_missing_hint(self, display_model: str) -> str:
         """Build an actionable error when ``get_provider_for_model`` returns None.
@@ -3488,10 +3513,10 @@ class ChatPanel(QWidget):
     async def populate_models(self) -> None:
         """Rebuild the model dropdown from providers' live model lists.
 
-        The hardcoded defaults from ``_populate_default_models`` stay
+        The catalogue defaults from ``_populate_default_models`` stay
         in place when no provider is registered or every fetch fails
-        (offline launch, bad keys) — a usable dropdown beats an empty
-        one. On success the combo shows what the user's keys actually
+        (offline launch, bad keys) — a usable list beats an empty
+        one. On success the picker shows what the user's keys actually
         grant instead of a static list that drifts with every model
         release.
         """
@@ -3505,31 +3530,19 @@ class ChatPanel(QWidget):
         if not entries:
             return
 
-        current = self._model_combo.currentData()
-        self._model_combo.clear()
-        grouped: dict[str, list] = {}
-        for entry in entries:
-            grouped.setdefault(entry.provider_display, []).append(entry)
-        for provider_display, group in grouped.items():
-            self._model_combo.addHeader(f"── {provider_display} ──")
-            for entry in group:
-                caps = _MODEL_CAPS.get(entry.model_id, {})
-                self._model_combo.addItemWithDesc(
-                    entry.model_id, caps.get("desc", ""), entry.full_id
-                )
-        # Restore the previous selection; fall back to the global
-        # default, then to the first real (non-header) entry.
-        for target in (current, "openai:gpt-5.5"):
-            if not target:
-                continue
-            for i in range(self._model_combo.count()):
-                if self._model_combo.itemData(i) == target:
-                    self._model_combo.setCurrentIndex(i)
-                    return
-        for i in range(self._model_combo.count()):
-            if self._model_combo.itemData(i):
-                self._model_combo.setCurrentIndex(i)
-                return
+        from polyglot_ai.ui.widgets.model_picker import ModelOption
+
+        options = [
+            ModelOption(entry.provider_name, entry.provider_display, entry.model_id)
+            for entry in entries
+        ]
+        # Provider families with nothing registered: offered at the
+        # bottom of the list with an "Add key" link.
+        served = {model_catalog.provider_family(option.provider) for option in options}
+        unconfigured = [family for family in model_catalog.PROVIDERS if family not in served]
+        self._model_picker.set_options(options, unconfigured)
+        self._sync_model_prefs()
+        self._select_preferred_model()
 
     def set_provider_manager(self, pm: ProviderManager) -> None:
         self._provider_manager = pm
@@ -3550,6 +3563,15 @@ class ChatPanel(QWidget):
             return DEFAULTS.get(key)
         value = settings.get(key)
         return DEFAULTS.get(key) if value is None else value
+
+    def _save_setting(self, key: str, value) -> None:
+        """Persist one app setting; a no-op without a main window."""
+        settings = getattr(self.window(), "_settings", None)
+        if settings is None:
+            return
+        from polyglot_ai.core.async_utils import safe_task
+
+        safe_task(settings.set(key, value), name=f"save_setting:{key}")
 
     def _generation_params(self) -> dict:
         """``temperature`` / ``max_tokens`` from Settings → AI, sanitised."""

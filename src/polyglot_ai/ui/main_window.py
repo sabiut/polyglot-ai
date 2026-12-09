@@ -502,6 +502,13 @@ class MainWindow(QMainWindow):
         if index >= 0:
             self._right_tabs.setCurrentIndex(index)
 
+    def _switch_model(self) -> None:
+        """Bring the chat forward and open its model picker."""
+        if not self._action_toggle_chat.isChecked():
+            self._action_toggle_chat.setChecked(True)
+        self._right_tabs.setCurrentWidget(self._chat_panel)
+        self._chat_panel.open_model_picker()
+
     def _setup_menus(self) -> None:
         menubar = self.menuBar()
 
@@ -736,6 +743,11 @@ class MainWindow(QMainWindow):
         self._action_new_chat.setShortcut(QKeySequence("Ctrl+Shift+N"))
         self._action_new_chat.triggered.connect(self._chat_panel._new_conversation)
         ai_menu.addAction(self._action_new_chat)
+
+        self._action_switch_model = QAction("Switch &Model…", self)
+        self._action_switch_model.setShortcut(QKeySequence("Ctrl+Alt+M"))
+        self._action_switch_model.triggered.connect(self._switch_model)
+        ai_menu.addAction(self._action_switch_model)
 
         self._action_clear_history = QAction("&Clear History", self)
         self._action_clear_history.triggered.connect(self._chat_panel.clear_all_history)
@@ -1234,6 +1246,13 @@ class MainWindow(QMainWindow):
             lambda: self._action_new_chat.trigger(),
             "AI",
             "Ctrl+Shift+N",
+        )
+        reg.register(
+            "ai.switch_model",
+            "Switch Model…",
+            lambda: self._action_switch_model.trigger(),
+            "AI",
+            "Ctrl+Alt+M",
         )
         reg.register(
             "ai.clear_history",

@@ -79,12 +79,15 @@ undoable.** Use `/new` instead if you want to keep the old one.
 
 #### `/model [name]`
 Without an argument, prints the current model (e.g. "Current model:
-gpt-5.4"). With an argument, does a case-insensitive substring match
-against every model in the dropdown and switches to the first hit.
+GPT-5.5"). With an argument, it searches the same way the model
+picker's search box does: every word you type must appear in the
+model's name, id or provider. The closest match wins, and an API-key
+entry is preferred over a subscription one.
 
 ```
-/model haiku         → claude-haiku-4-5
-/model gpt-5.4-mini  → gpt-5.4-mini
+/model sonnet        → Claude Sonnet 5
+/model opus 4.8      → Claude Opus 4.8
+/model o4-mini       → o4-mini
 /model nope          → "Model 'nope' not found"
 ```
 
@@ -174,8 +177,35 @@ surface. Summary:
 
 ## Providers and models
 
-The model dropdown aggregates every model exposed by your connected
-providers. Built-in providers:
+The model button in the chat toolbar opens the **model picker**, which
+lists every model exposed by your connected providers. Open it with a
+click or `Ctrl+Alt+M` (also **AI → Switch Model…**).
+
+- **Search** — start typing; the field is focused when the list opens.
+  It matches names, ids, providers and capabilities (try `fast` or
+  `vision`). `↑`/`↓` move, `Enter` selects, `Esc` closes.
+- **Each row** shows the model's name, a one-line description, what it
+  can do (Vision, Reasoning, Fast — and a **No tools** warning for a
+  model that can't run tools), and its estimated price per 1M tokens as
+  *input / output*. Models served by a signed-in subscription show
+  **Included** instead of a price.
+- **Order** — providers are grouped, with each provider's newest and
+  strongest model first. Up to three models you used recently sit on
+  top under **Recent**. Dated snapshots and older ids are folded behind
+  **Show N more models**; searching always looks through them.
+- **API key / Subscription tags** appear when the same model is
+  available both ways, so you can tell the two entries apart.
+- **★ Set as default** — click the star at the right of a row. This is
+  the same setting as **Settings → AI → Default model**; it does not
+  switch the current conversation.
+- **Not set up** — providers you have no key for are listed at the
+  bottom with an **Add key** link that opens Settings.
+
+New sessions start on your default model. A model you pick stays
+selected for the rest of the session, and reopening an older
+conversation switches back to the model that conversation was using.
+
+Built-in providers:
 
 - **OpenAI** (API key or OpenAI OAuth subscription login)
 - **Anthropic** (API key or Claude OAuth subscription login)

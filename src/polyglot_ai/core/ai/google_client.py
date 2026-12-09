@@ -8,17 +8,14 @@ from typing import AsyncGenerator
 from google import genai
 from google.genai import types
 
+from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.models import StreamChunk
 from polyglot_ai.core.ai.provider import AIProvider, ModelListCache
 from polyglot_ai.core.bridge import EventBus
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODELS = [
-    "gemini-3.1-pro-preview",
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite-preview",
-]
+DEFAULT_MODELS = model_catalog.default_models("google")
 
 
 def _parse_data_url(url: str) -> tuple[str, str] | None:

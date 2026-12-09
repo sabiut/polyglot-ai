@@ -127,27 +127,27 @@ class TestPopulateModels:
             )
         )
         await panel.populate_models()
-        datas = [panel._model_combo.itemData(i) for i in range(panel._model_combo.count())]
-        assert "openai:gpt-5.5" in datas
-        assert "anthropic:claude-sonnet-5" in datas
-        # only headers + the two live entries remain
-        assert sum(1 for d in datas if d) == 2
+        # only the two live entries remain
+        assert sorted(panel._model_picker.ids()) == [
+            "anthropic:claude-sonnet-5",
+            "openai:gpt-5.5",
+        ]
 
     async def test_empty_fetch_keeps_defaults(self, panel):
-        before = panel._model_combo.count()
+        before = panel._model_picker.ids()
         panel.set_provider_manager(_FakeProviderManager([]))
         await panel.populate_models()
-        assert panel._model_combo.count() == before
+        assert panel._model_picker.ids() == before
 
     async def test_fetch_failure_keeps_defaults(self, panel):
         class _Boom:
             async def get_all_models(self):
                 raise RuntimeError("network down")
 
-        before = panel._model_combo.count()
+        before = panel._model_picker.ids()
         panel.set_provider_manager(_Boom())
         await panel.populate_models()
-        assert panel._model_combo.count() == before
+        assert panel._model_picker.ids() == before
 
     async def test_default_selection_restored(self, panel):
         panel.set_provider_manager(
@@ -159,4 +159,4 @@ class TestPopulateModels:
             )
         )
         await panel.populate_models()
-        assert panel._model_combo.currentData() == "openai:gpt-5.5"
+        assert panel._model_picker.current_id() == "openai:gpt-5.5"

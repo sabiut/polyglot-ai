@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from polyglot_ai.constants import MODEL_COSTS
+from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.ui import theme_colors as tc
 
 if TYPE_CHECKING:
@@ -230,8 +230,7 @@ class UsagePanel(QWidget):
             msg_count = row["msg_count"] or 0
 
             # Calculate cost
-            costs = MODEL_COSTS.get(model, {"input": 0.002, "output": 0.006})
-            cost = (t_in / 1000) * costs["input"] + (t_out / 1000) * costs["output"]
+            cost = model_catalog.estimate_cost(model, t_in, t_out)
 
             self._table.setItem(i, 0, QTableWidgetItem(model))
             self._table.setItem(i, 1, QTableWidgetItem(f"{t_in:,}"))

@@ -8,6 +8,7 @@ from typing import AsyncGenerator
 from openai import AsyncOpenAI
 
 from polyglot_ai.constants import EVT_AI_ERROR, EVT_AI_STREAM_CHUNK
+from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.models import StreamChunk
 from polyglot_ai.core.ai.provider import AIProvider, ModelListCache
 from polyglot_ai.core.bridge import EventBus
@@ -38,14 +39,7 @@ class OpenAIClient(AIProvider):
         self._base_url = base_url
         self._provider_name = provider_name
         self._provider_display_name = provider_display_name
-        self._default_models = default_models or [
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-5.5",
-            "gpt-5.4",
-            "o4-mini",
-        ]
+        self._default_models = default_models or model_catalog.default_models("openai")
         # ``model_filter`` controls which IDs returned by the API end up
         # in the dropdown. Kept broad enough that o-series reasoning
         # models still show even though we only ship o4-mini in the

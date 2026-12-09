@@ -410,6 +410,10 @@ class Database:
             (title, conv_id),
         )
 
+    async def set_conversation_model(self, conv_id: int, model: str) -> None:
+        """Record the model a conversation is now using."""
+        await self.execute("UPDATE conversations SET model = ? WHERE id = ?", (model, conv_id))
+
     async def delete_conversation(self, conv_id: int) -> None:
         # Messages and attachments are deleted via ON DELETE CASCADE
         await self.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))

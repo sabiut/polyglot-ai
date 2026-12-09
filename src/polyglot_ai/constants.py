@@ -77,31 +77,6 @@ EVT_GIT_COMMITTED = "git:committed"
 # Event names — Indexing
 EVT_INDEX_READY = "index:ready"
 
-# Model cost estimates (per 1K tokens). Kept conservative — actual
-# pricing is set per-provider on their dashboard and may change; the
-# values here drive the in-app usage estimate, not billing truth.
-MODEL_COSTS = {
-    "gpt-5.6-sol": {"input": 0.005, "output": 0.03},
-    "gpt-5.6-terra": {"input": 0.0025, "output": 0.015},
-    "gpt-5.6-luna": {"input": 0.001, "output": 0.006},
-    "gpt-5.5": {"input": 0.012, "output": 0.04},
-    "gpt-5.4": {"input": 0.01, "output": 0.03},
-    "o4-mini": {"input": 0.001, "output": 0.004},
-    "claude-opus-4-8": {"input": 0.005, "output": 0.025},
-    "claude-sonnet-5": {"input": 0.003, "output": 0.015},
-    "claude-opus-4-7": {"input": 0.018, "output": 0.09},
-    "claude-opus-4-6": {"input": 0.015, "output": 0.075},
-    "claude-sonnet-4-6": {"input": 0.003, "output": 0.015},
-    "gemini-3.1-pro-preview": {"input": 0.00125, "output": 0.005},
-    "gemini-3-flash-preview": {"input": 0.0001, "output": 0.0004},
-    "gemini-3.1-flash-lite-preview": {"input": 0.00005, "output": 0.0002},
-    # DeepSeek is roughly an order of magnitude below the GPT/Claude
-    # flagships — without these entries the usage panel's generic
-    # fallback (0.002/0.006) over-reported DeepSeek spend ~20×.
-    "deepseek-v4-pro": {"input": 0.0005, "output": 0.002},
-    "deepseek-v4-flash": {"input": 0.0001, "output": 0.0004},
-}
-
 # Keyring
 KEYRING_SERVICE = "polyglot-ai"
 LEGACY_KEYRING_SERVICE = "codex-desktop"

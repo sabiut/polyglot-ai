@@ -63,20 +63,26 @@ def handle_slash_command(panel: "ChatPanel", text: str) -> bool:
         return True
 
     if cmd == "/model":
+        picker = panel._model_picker
         if arg:
-            for i in range(panel._model_combo.count()):
-                if arg.lower() in panel._model_combo.itemText(i).lower():
-                    panel._model_combo.setCurrentIndex(i)
-                    panel._add_system_message(
-                        f"Switched to model: {panel._model_combo.itemText(i).strip()}"
-                    )
-                    return True
-            panel._add_system_message(
-                f"Model '{arg}' not found. Available models are in the dropdown."
-            )
+            # Same matching as the picker's search box: every word typed
+            # must appear in the model's name, id or provider.
+            match = picker.find(arg)
+            if match and picker.select(match, by_user=True):
+                option = picker.current_option()
+                panel._add_system_message(
+                    f"Switched to model: {picker.current_name()} ({option.provider_label})"
+                )
+            else:
+                panel._add_system_message(
+                    f"Model '{arg}' not found. Press Ctrl+Alt+M to browse the list."
+                )
         else:
             _, display = panel._get_selected_model()
-            panel._add_system_message(f"Current model: {display}")
+            panel._add_system_message(
+                f"Current model: {display}. Press Ctrl+Alt+M to switch, "
+                "or type /model followed by part of a name."
+            )
         return True
 
     if cmd == "/review":

@@ -1,0 +1,125 @@
+"""The model catalogue: the one list the picker, Settings and usage read."""
+
+from __future__ import annotations
+
+import pytest
+
+from polyglot_ai.core.ai import model_catalog as catalog
+
+
+class TestTable:
+    def test_ids_are_unique(self):
+        ids = [m.id for m in catalog.all_models()]
+        assert len(ids) == len(set(ids))
+
+    def test_every_model_belongs_to_a_listed_provider(self):
+        for model in catalog.all_models():
+            assert model.provider in catalog.PROVIDERS
+
+    def test_every_provider_has_models(self):
+        for family in catalog.PROVIDERS:
+            assert catalog.default_models(family)
+
+    def test_every_model_has_a_name_description_and_price(self):
+        for model in catalog.all_models():
+            assert model.name and model.desc
+            assert model.input_cost > 0 and model.output_cost >= model.input_cost
+
+
+class TestLookup:
+    def test_accepts_bare_and_provider_qualified_ids(self):
+        assert catalog.get("claude-opus-4-8") is catalog.get("anthropic:claude-opus-4-8")
+        assert catalog.display_name("anthropic:claude-opus-4-8") == "Claude Opus 4.8"
+
+    def test_unknown_model_shows_its_raw_id(self):
+        assert catalog.get("mystery-9") is None
+        assert catalog.display_name("acme:mystery-9") == "mystery-9"
+        assert catalog.description("mystery-9") == ""
+        assert catalog.price_label("mystery-9") == ""
+
+    @pytest.mark.parametrize(
+        "snapshot",
+        ["claude-opus-4-8-20260115", "gpt-5.5-2026-03-01", "gemini-3-flash-preview-0915"],
+    )
+    def test_dated_snapshot_inherits_from_its_base_model(self, snapshot):
+        base = catalog.base_of(snapshot)
+        assert base is not None
+        assert catalog.is_snapshot(snapshot)
+        assert catalog.get(snapshot) is None  # not listed in its own right
+        assert catalog.display_name(snapshot) == snapshot
+        assert catalog.description(snapshot) == f"Dated snapshot of {base.name}"
+        assert catalog.capabilities(snapshot)["vision"] == base.vision
+        assert catalog.cost_per_million(snapshot) == (base.input_cost, base.output_cost)
+
+    def test_a_listed_model_is_not_a_snapshot(self):
+        # "claude-opus-4-8" must not be read as a snapshot of "claude-opus-4".
+        assert not catalog.is_snapshot("claude-opus-4-8")
+
+    def test_capabilities_of_an_unknown_model_are_all_off(self):
+        assert catalog.capabilities("mystery-9") == {
+            "vision": False,
+            "tools": False,
+            "reasoning": False,
+            "fast": False,
+        }
+
+    def test_capabilities_of_a_known_model(self):
+        caps = catalog.capabilities("openai:o4-mini")
+        assert caps == {"vision": False, "tools": True, "reasoning": True, "fast": True}
+
+
+class TestPrices:
+    def test_price_label_is_per_million_input_then_output(self):
+        assert catalog.price_label("claude-opus-4-8") == "$5 / $25"
+        assert catalog.price_label("gemini-3.1-pro-preview") == "$1.25 / $5"
+        assert catalog.price_label("gemini-3-flash-preview") == "$0.10 / $0.40"
+
+    def test_estimate_cost(self):
+        # 1M in at $5 + 1M out at $25
+        assert catalog.estimate_cost("claude-opus-4-8", 1_000_000, 1_000_000) == pytest.approx(30)
+        assert catalog.estimate_cost("claude-opus-4-8", 2_000, 1_000) == pytest.approx(0.035)
+
+    def test_unknown_model_uses_the_fallback_rate(self):
+        fallback_in, fallback_out = catalog.FALLBACK_COST
+        assert catalog.estimate_cost("mystery-9", 1_000_000, 1_000_000) == pytest.approx(
+            fallback_in + fallback_out
+        )
+
+
+class TestProviders:
+    def test_subscription_providers_map_to_their_family(self):
+        assert catalog.provider_family("claude_oauth") == "anthropic"
+        assert catalog.provider_family("openai_oauth") == "openai"
+        assert catalog.provider_family("anthropic") == "anthropic"
+        assert catalog.provider_family("ollama") == "ollama"
+        assert catalog.is_subscription("claude_oauth")
+        assert not catalog.is_subscription("anthropic")
+
+    def test_default_models_for_a_subscription_provider(self):
+        assert catalog.default_models("claude_oauth") == catalog.default_models("anthropic")
+
+    def test_provider_fallback_lists_come_from_the_catalogue(self):
+        from polyglot_ai.core.ai import anthropic_client, claude_oauth, google_client
+
+        assert anthropic_client.DEFAULT_MODELS == catalog.default_models("anthropic")
+        assert claude_oauth.DEFAULT_MODELS == catalog.default_models("anthropic")
+        assert google_client.DEFAULT_MODELS == catalog.default_models("google")
+
+
+class TestSorting:
+    def test_alphabetical_provider_order_becomes_best_first(self):
+        fetched = sorted(["claude-opus-4-6", "claude-opus-4-8", "claude-sonnet-5"])
+        assert fetched[0] == "claude-opus-4-6"
+        assert catalog.sort_models(fetched) == [
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+            "claude-opus-4-6",
+        ]
+
+    def test_unknown_models_follow_known_ones_newest_first(self):
+        assert catalog.sort_models(["gpt-9", "gpt-10", "gpt-5.5", "gpt-5.6-sol"]) == [
+            "gpt-5.6-sol",
+            "gpt-5.5",
+            "gpt-10",
+            "gpt-9",
+        ]

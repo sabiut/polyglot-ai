@@ -40,7 +40,8 @@ and Source Control are always shown.
 - **Font size**.
 
 #### AI
-- **Default model**.
+- **Default model** — the model new sessions start on. The same list as
+  the chat's model picker; starring a model there (★) sets this too.
 - **Temperature** / **max tokens**.
 - **Max tool rounds** — how many rounds of tool calls the AI may make for
   one message before it pauses with a **Continue** button (default 50,
@@ -127,6 +128,7 @@ shows token spend, backed by the usage table in the main app DB.
 | Shortcut | Action |
 |---|---|
 | `Ctrl+Shift+N` | New conversation |
+| `Ctrl+Alt+M` | Switch model (opens the model picker) |
 | `Enter` | Send message |
 | `Shift+Enter` | Newline in input |
 | `Esc` | Clear pending attachments / dismiss completion |

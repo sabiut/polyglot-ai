@@ -106,6 +106,22 @@ class TestDialogLoadsValues:
         assert dialog._notify_long_response_secs.maximum() == 600
 
 
+class TestDefaultModelList:
+    def test_offers_exactly_the_catalogued_models(self, dialog):
+        from polyglot_ai.core.ai import model_catalog
+
+        offered = [dialog._default_model.itemText(i) for i in range(dialog._default_model.count())]
+        assert offered == [m.id for m in model_catalog.all_models()]
+
+    def test_shows_a_default_starred_in_the_picker(self, qtbot, settings, loop):
+        # The picker saves a provider-qualified id; the dialog must show
+        # it as-is rather than snap to the first item.
+        loop.run_until_complete(settings.set("ai.default_model", "anthropic:claude-opus-4-8"))
+        dlg = SettingsDialog(settings, _StubKeyring())
+        qtbot.addWidget(dlg)
+        assert dlg._default_model.currentText() == "anthropic:claude-opus-4-8"
+
+
 class TestDialogSavesValues:
     def test_save_writes_changed_values(self, dialog, settings, loop):
         dialog._word_wrap.setChecked(True)

@@ -98,10 +98,9 @@ def register_ai_providers(provider_manager, keyring_store, event_bus):
     # ``deepseek-v4-flash`` (fast/lightweight). Stream options are
     # off because the DeepSeek endpoint does not honour
     # ``include_usage`` in chunk metadata.
-    _DEEPSEEK_MODELS = [
-        "deepseek-v4-pro",
-        "deepseek-v4-flash",
-    ]
+    from polyglot_ai.core.ai import model_catalog
+
+    _DEEPSEEK_MODELS = model_catalog.default_models("deepseek")
     _sync_provider(
         "deepseek",
         keyring_store.get_key("deepseek"),
