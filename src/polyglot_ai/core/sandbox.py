@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shlex
+import signal
 from pathlib import Path
 
 from polyglot_ai.constants import (
@@ -15,6 +17,12 @@ from polyglot_ai.constants import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Each command starts in its own process group (POSIX), so that stopping
+# it also stops whatever it started. ``make`` and ``npm run`` hand the
+# real work to child processes; killing only the one we spawned left
+# those running after Stop or a timeout, still writing to the project.
+_OWN_GROUP: dict = {"start_new_session": True} if os.name == "posix" else {}
 
 
 class Sandbox:
@@ -317,12 +325,14 @@ class Sandbox:
             if not cwd.is_dir():
                 return f"Not a directory: {workdir}", 1
 
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=cwd,
+                **_OWN_GROUP,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             output = stdout.decode("utf-8", errors="replace") if stdout else ""
@@ -330,12 +340,13 @@ class Sandbox:
                 output = output[:10000] + "\n... (output truncated)"
             return output, proc.returncode or 0
         except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except (ProcessLookupError, OSError):
-                pass
+            await _kill_and_reap(proc)
             return f"Command timed out after {timeout}s", 1
+        except asyncio.CancelledError:
+            await _kill_and_reap(proc)
+            raise
         except Exception as e:
+            await _kill_and_reap(proc)
             return f"Error executing command: {e}", 1
 
     async def exec_command(
@@ -384,6 +395,7 @@ class Sandbox:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=cwd,
+                **_OWN_GROUP,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             output = stdout.decode("utf-8", errors="replace") if stdout else ""
@@ -410,13 +422,25 @@ class Sandbox:
 
 
 async def _kill_and_reap(proc) -> None:
-    """Kill a subprocess and wait for it so no zombie or open pipe is left behind."""
+    """Kill a command and everything it started, and wait for it.
+
+    The whole process group goes (see ``_OWN_GROUP``), so no child keeps
+    running, and no zombie or open pipe is left behind.
+    """
     if proc is None or proc.returncode is not None:
         return
     try:
-        proc.kill()
-    except (ProcessLookupError, OSError):
+        if _OWN_GROUP:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
         return
+    except OSError:
+        try:
+            proc.kill()
+        except (ProcessLookupError, OSError):
+            return
     try:
         await asyncio.wait_for(proc.wait(), timeout=2)
     except (asyncio.TimeoutError, Exception):

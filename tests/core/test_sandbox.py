@@ -1,5 +1,9 @@
 """Tests for Sandbox."""
 
+import asyncio
+import os
+import sys
+
 import pytest
 
 from polyglot_ai.core.sandbox import Sandbox
@@ -250,3 +254,83 @@ def test_git_mutating_subcommand_still_blocked(sandbox):
     assert not ok
     ok, _ = sandbox.validate_command("git push")
     assert not ok
+
+
+# ── Stopping a command stops what it started ────────────────────────
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+class TestStopKillsTheWholeCommand:
+    """``make`` and ``npm run`` do their work in child processes.
+
+    Killing only the process we spawned left those running after Stop
+    or a timeout, still writing to the project.
+    """
+
+    @staticmethod
+    def _spawner(project):
+        """A script that starts a long-lived child and records its pid."""
+        script = project / "spawn.py"
+        script.write_text(
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "open('child.pid', 'w').write(str(child.pid))\n"
+            "time.sleep(60)\n"
+        )
+        return f"{sys.executable} spawn.py"
+
+    @staticmethod
+    async def _child_pid(project) -> int:
+        pid_file = project / "child.pid"
+        for _ in range(200):
+            if pid_file.exists() and pid_file.read_text().strip():
+                return int(pid_file.read_text())
+            await asyncio.sleep(0.02)
+        raise AssertionError("the command never started its child")
+
+    @staticmethod
+    async def _gone(pid: int) -> bool:
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            # A killed child stays a zombie until its parent reaps it;
+            # with the parent gone too, init does, shortly.
+            try:
+                with open(f"/proc/{pid}/stat") as fh:
+                    if fh.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return True
+            except OSError:
+                return True
+            await asyncio.sleep(0.02)
+        return False
+
+    async def test_stop_kills_the_commands_children(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        sandbox = Sandbox(project)
+        task = asyncio.ensure_future(
+            sandbox.exec_command(self._spawner(project), user_approved=True)
+        )
+        child = await self._child_pid(project)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert await self._gone(child)
+
+    async def test_a_timeout_kills_the_commands_children(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        sandbox = Sandbox(project)
+        task = asyncio.ensure_future(
+            sandbox.exec_command(self._spawner(project), timeout=1, user_approved=True)
+        )
+        child = await self._child_pid(project)
+
+        output, code = await task
+
+        assert (code, "timed out" in output) == (1, True)
+        assert await self._gone(child)
