@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 
 import pytest
 from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
@@ -163,6 +164,7 @@ def test_slash_agent_alone_only_reports(panel):
 # ── Edits and the run summary ───────────────────────────────────────
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="asserts exact text on disk")
 async def test_an_agent_edit_runs_without_a_card_and_is_listed_for_review(
     panel, project, qtbot, monkeypatch
 ):

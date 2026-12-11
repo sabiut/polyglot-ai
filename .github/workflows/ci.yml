@@ -57,6 +57,10 @@ jobs:
   cross-platform-smoke:
     runs-on: ${{ matrix.os }}
     continue-on-error: true
+    # The suite takes about two minutes. Without a limit, a test that
+    # blocks on one OS (a modal dialog, say) holds the whole run open
+    # for six hours, and releases wait on the run.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:

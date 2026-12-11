@@ -16,11 +16,19 @@ from polyglot_ai.ui.panels.changeset_panel import ChangesetPanel
 
 
 @pytest.fixture
-def panel(qtbot, tmp_path):
+def panel(qtbot, tmp_path, monkeypatch):
     p = ChangesetPanel()
     qtbot.addWidget(p)
     p.show()
     p.set_project_root(tmp_path)
+    # A real confirmation dialog would block the test run forever. A
+    # test that expects one replaces these; anywhere else it is a bug.
+    monkeypatch.setattr(
+        p, "_confirm_discard_later_edits", lambda path: pytest.fail(f"asked about {path}")
+    )
+    monkeypatch.setattr(
+        p, "_confirm_command_rollback", lambda change: pytest.fail(f"asked about {change.path}")
+    )
     return p
 
 
@@ -32,7 +40,7 @@ def _paths(panel) -> list[str]:
 
 
 def test_recorded_edit_is_listed_as_applied(panel, tmp_path):
-    (tmp_path / "a.py").write_text("new\n")
+    (tmp_path / "a.py").write_bytes(b"new\n")
 
     panel.record_applied("a.py", "old\n", "new\n")
 
@@ -46,7 +54,7 @@ def test_recorded_edit_is_listed_as_applied(panel, tmp_path):
 
 
 def test_selecting_it_offers_rollback_not_apply(panel, tmp_path):
-    (tmp_path / "a.py").write_text("new\n")
+    (tmp_path / "a.py").write_bytes(b"new\n")
     panel.record_applied("a.py", "old\n", "new\n")
 
     assert panel.show_change("a.py") is True
@@ -68,7 +76,7 @@ def test_later_edits_fold_into_one_entry(panel, tmp_path):
 
 def test_rollback_restores_the_content_from_before_the_first_edit(panel, tmp_path):
     target = tmp_path / "a.py"
-    target.write_text("v2\n")
+    target.write_bytes(b"v2\n")
     panel.record_applied("a.py", "v0\n", "v1\n")
     panel.record_applied("a.py", "v1\n", "v2\n")
     panel.show_change("a.py")
@@ -82,7 +90,7 @@ def test_rollback_restores_the_content_from_before_the_first_edit(panel, tmp_pat
 def test_rollback_removes_a_file_the_agent_created(panel, tmp_path):
     target = tmp_path / "pkg" / "new.py"
     target.parent.mkdir()
-    target.write_text("print()\n")
+    target.write_bytes(b"print()\n")
     panel.record_applied("pkg/new.py", None, "print()\n")
     panel.show_change("pkg/new.py")
     assert panel._file_status_label.text() == "Created by the agent ✓"
@@ -110,7 +118,7 @@ def test_a_hand_edit_in_between_starts_a_new_entry(panel, tmp_path):
 def test_rollback_asks_before_discarding_a_later_hand_edit(panel, tmp_path, monkeypatch):
     target = tmp_path / "a.py"
     panel.record_applied("a.py", "v0\n", "v1\n")
-    target.write_text("v1 plus my own edit\n")
+    target.write_bytes(b"v1 plus my own edit\n")
     panel.show_change("a.py")
     asked: list[str] = []
 
@@ -148,12 +156,12 @@ def test_an_edit_on_top_of_an_applied_proposal_keeps_its_rollback_point(panel, t
     not just to the proposal.
     """
     target = tmp_path / "a.py"
-    target.write_text("v0\n")
+    target.write_bytes(b"v0\n")
     panel.add_change("a.py", "v0\n", "v1\n")
     panel.show_change("a.py")
     panel._apply_selected()
 
-    target.write_text("v2\n")
+    target.write_bytes(b"v2\n")
     panel.record_applied("a.py", "v1\n", "v2\n")
 
     change = panel._changes["a.py"]
@@ -195,7 +203,7 @@ def test_a_line_ending_only_change_by_the_user_counts_as_a_later_edit(panel, tmp
 def test_proposed_changes_still_roll_back_from_their_backup(panel, tmp_path):
     """The existing review flow is untouched by the in-place path."""
     target = tmp_path / "a.py"
-    target.write_text("v0\n")
+    target.write_bytes(b"v0\n")
     panel.add_change("a.py", "v0\n", "v1\n")
     panel.show_change("a.py")
 
@@ -208,7 +216,7 @@ def test_proposed_changes_still_roll_back_from_their_backup(panel, tmp_path):
 
 def test_clear_removes_finished_entries_and_keeps_pending_ones(panel, tmp_path):
     target = tmp_path / "done.py"
-    target.write_text("new\n")
+    target.write_bytes(b"new\n")
     panel.record_applied("done.py", "old\n", "new\n")
     panel.add_change("waiting.py", "", "x\n")
 
@@ -241,7 +249,7 @@ def two_projects(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     for root in (a, b):
         root.mkdir()
-        (root / "README.md").write_text(f"{root.name} edited\n")
+        (root / "README.md").write_bytes(f"{root.name} edited\n".encode())
     return a, b
 
 
@@ -324,7 +332,7 @@ def test_reopening_the_same_project_keeps_its_list(panel, two_projects):
 def test_rolling_back_a_command_change_always_asks(panel, tmp_path, monkeypatch):
     """Who wrote the file can't be proven, so the rollback isn't silent."""
     target = tmp_path / "a.py"
-    target.write_text("x = 1\n")
+    target.write_bytes(b"x = 1\n")
     panel.record_applied("a.py", "x=1\n", "x = 1\n", command="ruff format .")
     panel.show_change("a.py")
     assert panel._file_status_label.text() == "Changed while a command ran ✓"
@@ -347,7 +355,7 @@ def test_rolling_back_a_command_change_always_asks(panel, tmp_path, monkeypatch)
 
 def test_a_file_tool_edit_rolls_back_without_that_question(panel, tmp_path, monkeypatch):
     target = tmp_path / "a.py"
-    target.write_text("new\n")
+    target.write_bytes(b"new\n")
     panel.record_applied("a.py", "old\n", "new\n")
     panel.show_change("a.py")
     monkeypatch.setattr(

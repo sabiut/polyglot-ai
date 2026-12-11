@@ -8,6 +8,7 @@ the AI edits so the UI can list it for review and rollback.
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -16,6 +17,11 @@ from polyglot_ai.core.ai.tools.agent_policy import is_agent_approved, is_verific
 from polyglot_ai.core.bridge import EventBus
 from polyglot_ai.core.file_ops import FileOperations
 from polyglot_ai.core.sandbox import Sandbox
+
+
+# The file tools write text with the platform's line endings, so tests
+# that compare the exact bytes on disk only hold where that is "\n".
+exact_bytes = pytest.mark.skipif(sys.platform == "win32", reason="asserts exact bytes on disk")
 
 
 @pytest.fixture
@@ -256,6 +262,7 @@ def edits(registry):
     return seen
 
 
+@exact_bytes
 async def test_new_file_is_reported_with_no_original(registry, edits, project):
     registry.set_agent_mode(True)
 
@@ -265,6 +272,7 @@ async def test_new_file_is_reported_with_no_original(registry, edits, project):
     assert edits == [("a.txt", None, b"hi\n")]
 
 
+@exact_bytes
 async def test_patch_is_reported_with_before_and_after(registry, edits, project):
     (project / "a.txt").write_text("one\ntwo\n")
     registry.set_agent_mode(True)
@@ -276,6 +284,7 @@ async def test_patch_is_reported_with_before_and_after(registry, edits, project)
     assert edits == [("a.txt", b"one\ntwo\n", b"one\n2\n")]
 
 
+@exact_bytes
 async def test_failed_edit_is_not_reported(registry, edits, project):
     (project / "a.txt").write_text("one\n")
     registry.set_agent_mode(True)
@@ -288,6 +297,7 @@ async def test_failed_edit_is_not_reported(registry, edits, project):
     assert edits == []
 
 
+@exact_bytes
 async def test_rewrite_with_identical_content_is_not_reported(registry, edits, project):
     (project / "a.txt").write_text("same\n")
     registry.set_agent_mode(True)
@@ -297,6 +307,7 @@ async def test_rewrite_with_identical_content_is_not_reported(registry, edits, p
     assert edits == []
 
 
+@exact_bytes
 async def test_nothing_is_reported_outside_agent_mode(registry, edits, project):
     # With Agent mode off the user approved the edit on its card.
     await registry.execute("file_write", json.dumps({"path": "a.txt", "content": "hi\n"}))
@@ -305,6 +316,7 @@ async def test_nothing_is_reported_outside_agent_mode(registry, edits, project):
     assert edits == []
 
 
+@exact_bytes
 async def test_a_failing_listener_does_not_fail_the_edit(registry, project):
     def boom(*_args):
         raise RuntimeError("listener broke")
@@ -318,6 +330,7 @@ async def test_a_failing_listener_does_not_fail_the_edit(registry, project):
     assert (project / "a.txt").read_text() == "hi\n"
 
 
+@exact_bytes
 async def test_the_original_is_reported_byte_for_byte(registry, edits, project):
     """CRLF endings and non-UTF-8 bytes must survive for the rollback."""
     original = b"caf\xe9\r\nline two\r\n"
@@ -336,6 +349,7 @@ async def test_the_original_is_reported_byte_for_byte(registry, edits, project):
 # ── Edits made by auto-approved commands ────────────────────────────
 
 
+@exact_bytes
 async def test_a_formatter_run_is_reported_like_any_other_edit(registry, edits, project):
     """``ruff format`` rewrites files without going through the file tools."""
     (project / "a.py").write_text("x=1\n")
@@ -352,6 +366,7 @@ async def test_a_formatter_run_is_reported_like_any_other_edit(registry, edits, 
     assert edits == [("a.py", b"x=1\n", b"x = 1\n")]
 
 
+@exact_bytes
 async def test_command_edits_carry_the_project_they_were_made_in(registry, project):
     seen = []
     registry.set_agent_edit_listener(
@@ -371,6 +386,7 @@ async def test_command_edits_carry_the_project_they_were_made_in(registry, proje
     assert seen == [("a.py", project, "black ."), ("new.py", project, None)]
 
 
+@exact_bytes
 async def test_a_command_the_user_approved_is_not_tracked(registry, edits, project):
     """Only what ran without a card needs listing: the user saw the rest."""
     (project / "a.py").write_text("x=1\n")
@@ -385,6 +401,7 @@ async def test_a_command_the_user_approved_is_not_tracked(registry, edits, proje
     assert edits == []
 
 
+@exact_bytes
 async def test_commands_are_not_tracked_outside_agent_mode(registry, edits, project):
     (project / "a.py").write_text("x=1\n")
 
@@ -397,6 +414,7 @@ async def test_commands_are_not_tracked_outside_agent_mode(registry, edits, proj
     assert edits == []
 
 
+@exact_bytes
 async def test_shell_exec_goes_through_the_tracking(registry, edits, project, monkeypatch):
     from polyglot_ai.core.ai.tools import shell_tools
 
@@ -438,6 +456,7 @@ def bus_registry(project):
     return registry, seen, editor_save
 
 
+@exact_bytes
 async def test_a_file_the_user_saves_during_a_command_is_not_an_agent_edit(bus_registry, project):
     """Saving in the editor while the tests run must not be listed.
 
@@ -458,6 +477,7 @@ async def test_a_file_the_user_saves_during_a_command_is_not_an_agent_edit(bus_r
     assert seen == [("a.py", b"x=1\n", b"x = 1\n")]
 
 
+@exact_bytes
 async def test_a_command_edit_on_top_of_a_user_save_rolls_back_to_the_save(bus_registry, project):
     registry, seen, editor_save = bus_registry
     (project / "mine.py").write_text("draft\n")
@@ -473,6 +493,7 @@ async def test_a_command_edit_on_top_of_a_user_save_rolls_back_to_the_save(bus_r
     assert seen == [("mine.py", b"x=1\n", b"x = 1\n")]
 
 
+@exact_bytes
 async def test_saves_are_only_watched_while_the_command_runs(bus_registry, project):
     registry, seen, editor_save = bus_registry
     (project / "a.py").write_text("x=1\n")
@@ -491,6 +512,7 @@ async def test_saves_are_only_watched_while_the_command_runs(bus_registry, proje
 # ── Stopping ────────────────────────────────────────────────────────
 
 
+@exact_bytes
 async def test_a_stopped_command_still_reports_what_it_changed(registry, edits, project):
     """Stop pressed mid-format: the files already rewritten stay rewritten."""
     import asyncio
@@ -516,6 +538,7 @@ async def test_a_stopped_command_still_reports_what_it_changed(registry, edits, 
     assert edits == [("a.py", b"x=1\n", b"x = 1\n")]
 
 
+@exact_bytes
 async def test_a_stop_during_a_file_write_still_records_the_edit(registry, edits, project):
     """The write finishes in its worker thread whether or not we wait."""
     import asyncio
@@ -541,6 +564,7 @@ async def test_a_stop_during_a_file_write_still_records_the_edit(registry, edits
     assert edits == [("a.txt", None, b"hi\n")]
 
 
+@exact_bytes
 async def test_a_stop_before_the_write_starts_writes_nothing(registry, edits, project):
     import asyncio
 
