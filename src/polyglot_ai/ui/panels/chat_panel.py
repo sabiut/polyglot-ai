@@ -47,6 +47,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Height of the flat buttons in the panel header.
+_HEADER_BUTTON_HEIGHT = 24
+
 # Greetings / filler words that produce useless conversation titles when
 # they happen to be the user's first message. ``populate_conversations``
 # and the auto-title generator skip them in favour of the next real
@@ -340,27 +343,16 @@ class ChatPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # Header
+        # Header. One quiet row under the tab bar: the label on the left,
+        # three flat buttons on the right. The buttons carry no fill or
+        # border until hovered, so the row doesn't compete with the tabs
+        # above it or the conversation below.
         header_layout = QHBoxLayout()
-        header_layout.setContentsMargins(8, 8, 8, 8)
+        header_layout.setContentsMargins(12, 6, 8, 6)
+        header_layout.setSpacing(2)
         self._header_label = QLabel("AI ASSISTANT")
         header_layout.addWidget(self._header_label)
         header_layout.addStretch()
-
-        # Chat-history sidebar toggle. Hidden by default so the panel
-        # opens straight into the conversation — the sidebar (search,
-        # category filters, conversation list) slides in only when
-        # asked for, checked state doubles as the open/closed indicator.
-        self._history_btn = QPushButton()
-        self._history_btn.setFixedHeight(26)
-        self._history_btn.setFixedWidth(30)
-        self._history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._history_btn.setToolTip("Show chat history")
-        self._history_btn.setIcon(chat_icons.make_history_icon())
-        self._history_btn.setCheckable(True)
-        self._history_btn.toggled.connect(self._toggle_history_sidebar)
-        header_layout.addWidget(self._history_btn)
-        header_layout.addSpacing(6)
 
         # Bootstrap-mode toggle. When enabled, shell_exec is auto-
         # approved for 15 minutes so `npm install` / `pip install` /
@@ -370,7 +362,7 @@ class ChatPanel(QWidget):
         # countdown stays honest and the button auto-reverts when the
         # deadline passes.
         self._bootstrap_btn = QPushButton("  Bootstrap")
-        self._bootstrap_btn.setFixedHeight(26)
+        self._bootstrap_btn.setFixedHeight(_HEADER_BUTTON_HEIGHT)
         self._bootstrap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._bootstrap_btn.setToolTip(
             "Bootstrap mode: auto-approve shell_exec for 15 minutes so "
@@ -389,9 +381,23 @@ class ChatPanel(QWidget):
 
         header_layout.addSpacing(6)
 
+        # Chat-history sidebar toggle. Hidden by default so the panel
+        # opens straight into the conversation — the sidebar (search,
+        # category filters, conversation list) slides in only when
+        # asked for, checked state doubles as the open/closed indicator.
+        self._history_btn = QPushButton()
+        self._history_btn.setFixedSize(_HEADER_BUTTON_HEIGHT + 2, _HEADER_BUTTON_HEIGHT)
+        self._history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._history_btn.setToolTip("Show chat history")
+        self._history_btn.setIcon(chat_icons.make_history_icon())
+        self._history_btn.setCheckable(True)
+        self._history_btn.toggled.connect(self._toggle_history_sidebar)
+        header_layout.addWidget(self._history_btn)
+
         self._new_chat_btn = QPushButton("  New")
-        self._new_chat_btn.setFixedHeight(26)
+        self._new_chat_btn.setFixedHeight(_HEADER_BUTTON_HEIGHT)
         self._new_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._new_chat_btn.setToolTip("Start a new conversation")
         self._new_chat_btn.setIcon(chat_icons.make_plus_icon())
         self._new_chat_btn.clicked.connect(self._new_conversation)
         header_layout.addWidget(self._new_chat_btn)
@@ -678,26 +684,27 @@ class ChatPanel(QWidget):
         self._history_btn.setToolTip("Hide chat history" if checked else "Show chat history")
 
     def _chrome_button_style(self) -> str:
+        """Flat header button: no fill or border until hovered."""
         return (
-            f"QPushButton {{ font-size: {tc.FONT_SM}px; padding: 2px 10px; "
-            f"background: {tc.get('bg_input')}; color: {tc.get('text_heading')}; "
-            f"border: 1px solid {tc.get('border_card')}; border-radius: 4px; }}"
+            f"QPushButton {{ font-size: {tc.FONT_SM}px; font-weight: 600; padding: 0 8px; "
+            f"background: transparent; color: {tc.get('text_primary')}; "
+            f"border: none; border-radius: {tc.RADIUS_SM}px; }}"
             f"QPushButton:hover {{ background: {tc.get('bg_hover')}; "
-            f"border-color: {tc.get('accent_primary')}; }}"
+            f"color: {tc.get('text_heading')}; }}"
+            f"QPushButton:pressed, QPushButton:checked {{ background: {tc.get('bg_hover')}; }}"
         )
 
     def _apply_theme_styles(self) -> None:
         """(Re)apply token-based chrome styles; connected to theme changes."""
         self._header_label.setStyleSheet(
-            f"font-size: {tc.FONT_SM}px; font-weight: bold; color: {tc.get('text_secondary')}; letter-spacing: 1px;"
+            f"font-size: {tc.FONT_SM}px; font-weight: bold; color: {tc.get('text_tertiary')}; letter-spacing: 1px;"
         )
+        # The icons are painted in a theme colour, so repaint them too.
+        self._new_chat_btn.setIcon(chat_icons.make_plus_icon())
         self._new_chat_btn.setStyleSheet(self._chrome_button_style())
         self._model_picker.apply_theme()
-        self._history_btn.setStyleSheet(
-            self._chrome_button_style()
-            + f"QPushButton:checked {{ background: {tc.get('accent_primary')}; "
-            f"border-color: {tc.get('accent_primary')}; }}"
-        )
+        self._history_btn.setIcon(chat_icons.make_history_icon())
+        self._history_btn.setStyleSheet(self._chrome_button_style())
         self._refresh_bootstrap_label()
         self._search_input.setStyleSheet(f"""
             QLineEdit {{
@@ -3759,9 +3766,9 @@ class ChatPanel(QWidget):
         self._bootstrap_btn.setText(f"  Bootstrap · {mins}:{secs:02d}")
         self._bootstrap_btn.setIcon(chat_icons.make_lock_icon())
         self._bootstrap_btn.setStyleSheet(
-            f"QPushButton {{ font-size: {tc.FONT_SM}px; padding: 2px 10px; "
+            f"QPushButton {{ font-size: {tc.FONT_SM}px; padding: 0 8px; "
             f"background: {tc.get('accent_warning')}; color: {tc.get('text_on_accent')}; "
-            "border: none; border-radius: 4px; font-weight: 600; }"
+            f"border: none; border-radius: {tc.RADIUS_SM}px; font-weight: 600; }}"
         )
 
     def prefill_input(self, text: str) -> None:

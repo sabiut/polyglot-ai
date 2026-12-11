@@ -33,10 +33,13 @@ def make_unlock_icon() -> QIcon:
     pen.setWidthF(1.5)
     p.setPen(pen)
     p.setBrush(QColor(0, 0, 0, 0))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
     # Lock body
-    p.drawRoundedRect(2, 7, 10, 6, 1.5, 1.5)
-    # Open shackle
-    p.drawArc(4, 1, 6, 8, 0, 180 * 16)
+    p.drawRoundedRect(QRectF(1.5, 7, 8, 6), 1.5, 1.5)
+    # Shackle swung open: one leg in the body, the other hanging free
+    p.drawArc(QRectF(7, 1.5, 5, 6), 0, 180 * 16)
+    p.drawLine(QPointF(7, 4.5), QPointF(7, 7))
     p.end()
     return QIcon(pm)
 
@@ -51,10 +54,14 @@ def make_lock_icon() -> QIcon:
     pen.setWidthF(1.5)
     p.setPen(pen)
     p.setBrush(QColor(0, 0, 0, 0))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
     # Lock body
-    p.drawRoundedRect(2, 7, 10, 6, 1.5, 1.5)
-    # Closed shackle
-    p.drawArc(4, 2, 6, 8, 0, 180 * 16)
+    p.drawRoundedRect(QRectF(2.5, 7, 9, 6), 1.5, 1.5)
+    # Closed shackle: both legs in the body
+    p.drawArc(QRectF(4.5, 1.5, 5, 6), 0, 180 * 16)
+    p.drawLine(QPointF(4.5, 4.5), QPointF(4.5, 7))
+    p.drawLine(QPointF(9.5, 4.5), QPointF(9.5, 7))
     p.end()
     return QIcon(pm)
 

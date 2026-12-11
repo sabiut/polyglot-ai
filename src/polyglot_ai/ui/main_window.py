@@ -178,10 +178,15 @@ class MainWindow(QMainWindow):
         # Tab bar kept deliberately slim: 5px vertical padding + FONT_SM
         # gives roughly 24px row height so the bar stops competing with
         # the panel content for vertical real estate.
+        # The bar and its tabs share the panel background, so the strip
+        # is one colour edge to edge, closed off by a hairline.
         self._right_tabs.setStyleSheet(f"""
-            QTabWidget::pane {{ border: none; }}
+            QTabWidget::pane {{
+                border: none; border-top: 1px solid {tc.get("border_secondary")};
+            }}
+            QTabBar {{ background: transparent; }}
             QTabBar::tab {{
-                background: {tc.get("bg_surface")}; color: {tc.get("text_tertiary")};
+                background: transparent; color: {tc.get("text_tertiary")};
                 padding: 5px 10px; border: none;
                 border-bottom: 2px solid transparent;
                 font-size: {tc.FONT_SM}px; font-weight: 600;
