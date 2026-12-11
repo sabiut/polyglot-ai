@@ -23,6 +23,21 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.34" date="2026-12-11">
+      <description>
+        <p>New Agent mode. Turn on the Agent pill next to the model
+        picker (or type /agent on) and the AI works through a task on
+        its own: it edits project files and runs tests, linters and
+        builds without asking at each step. Deleting, committing,
+        installing packages and anything outside the project still ask
+        first. Every edit is listed in the Changes tab with a diff and
+        a Rollback button, including files rewritten by a formatter.</p>
+        <p>The Changes tab now keeps a separate list for each project,
+        has a Clear button for finished entries, and shows each changed
+        line on its own line. Stop and command timeouts now also end
+        the processes a command started.</p>
+      </description>
+    </release>
     <release version="0.18.33" date="2026-12-11">
       <description>
         <p>The top of the chat panel is tidier. The Bootstrap, history
