@@ -23,6 +23,15 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.33" date="2026-12-11">
+      <description>
+        <p>The top of the chat panel is tidier. The Bootstrap, history
+        and New buttons are flat until you hover over them, Bootstrap
+        only lights up while it is active, and the tab strip above is
+        one colour with a thin line underneath. The padlock on the
+        Bootstrap button now looks open when the mode is off.</p>
+      </description>
+    </release>
     <release version="0.18.32" date="2026-12-09">
       <description>
         <p>The chat's model dropdown is now a searchable picker. Each
