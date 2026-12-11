@@ -28,6 +28,7 @@ HELP_TEXT = (
     "• `/clear` — Clear conversation\n"
     "• `/new` — Start new conversation\n"
     "• `/model [name]` — Show or switch model\n"
+    "• `/agent [on|off]` — Show or switch Agent mode\n"
     "• `/review [branch]` — Review code changes\n"
     "• `/fix [issue]` — Fix an error or failing test\n"
     "• `/test [command]` — Run tests and fix failures\n"
@@ -82,6 +83,26 @@ def handle_slash_command(panel: "ChatPanel", text: str) -> bool:
             panel._add_system_message(
                 f"Current model: {display}. Press Ctrl+Alt+M to switch, "
                 "or type /model followed by part of a name."
+            )
+        return True
+
+    if cmd == "/agent":
+        choice = arg.strip().lower()
+        if choice in ("on", "off"):
+            panel.set_agent_mode(choice == "on")
+        elif choice:
+            panel._add_system_message("Use `/agent on` or `/agent off`.")
+            return True
+        if panel.agent_mode():
+            panel._add_system_message(
+                "Agent mode is on. The AI edits project files and runs tests, linters "
+                "and builds without asking; deleting, committing, installing and anything "
+                "outside the project still ask. Its edits are listed in the Changes tab."
+            )
+        else:
+            panel._add_system_message(
+                "Agent mode is off. The AI asks before every file edit and command. "
+                "Type `/agent on` to let it work through a task on its own."
             )
         return True
 

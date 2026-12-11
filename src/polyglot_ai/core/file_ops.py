@@ -27,6 +27,11 @@ class FileOperations:
     def project_root(self) -> Path | None:
         return self._project_root
 
+    @property
+    def event_bus(self) -> EventBus:
+        """The app-wide bus this instance announces file changes on."""
+        return self._event_bus
+
     def validate_path(self, path: str) -> Path:
         """Resolve a path and ensure it's within the project root."""
         if self._project_root is None:

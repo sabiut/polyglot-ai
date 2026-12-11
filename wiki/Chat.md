@@ -42,6 +42,7 @@ command (e.g. `/wat`) falls through as a regular chat message.
 | `/new` | Start a fresh conversation (same as clicking **+ New**) |
 | `/clear` | Clear the message area and reset the conversation |
 | `/model [name]` | Show the current model, or switch to one matching `name` |
+| `/agent [on\|off]` | Show whether Agent mode is on, or switch it — see [Agent mode](#agent-mode) |
 | `/review [branch]` | Run a code review on working changes (no arg) or `branch` |
 | `/fix [issue]` | Ask the AI to analyze and fix an error or failing test |
 | `/test [command]` | Run tests (auto-detects framework if `command` is omitted) and fix failures |
@@ -90,6 +91,11 @@ entry is preferred over a subscription one.
 /model o4-mini       → o4-mini
 /model nope          → "Model 'nope' not found"
 ```
+
+#### `/agent [on|off]`
+Without an argument, says whether [Agent mode](#agent-mode) is on.
+`/agent on` and `/agent off` switch it, the same as clicking the
+**Agent** pill next to the model picker.
 
 #### `/review [branch]`
 Runs the code-review engine on a diff. Without arguments, reviews
@@ -338,6 +344,74 @@ button, which gives it another full set of rounds from where it stopped.
 You can also just type a new message instead. It also pauses early if it
 makes the exact same tool call three rounds in a row, since that usually
 means it's stuck. **Stop** works at any point during a run.
+
+### Agent mode
+
+By default the AI stops for approval before every file edit and every
+command. For a task like "add a retry to the upload and make the tests
+pass" that is a card for each edit and each test run. **Agent mode**
+lets it work through the task on its own and leaves the review to the
+end.
+
+Turn it on with the **Agent** pill next to the model picker, or type
+`/agent on`. The pill is filled while the mode is on, and the choice is
+remembered between sessions.
+
+While it is on, these run without an approval card:
+
+- **Edits to project files** (`file_write`, `file_patch`).
+- **Commands that check the work**: tests, linters, type checkers,
+  formatters and builds. For example `pytest`, `python -m pytest`,
+  `ruff`, `mypy`, `npm test`, `npm run lint`, `tsc`, `eslint`,
+  `cargo test`, `go test`, `make test`.
+
+Everything else still asks, exactly as before:
+
+- deleting files or folders
+- `git_commit`
+- installing packages, and any other shell command
+- anything that changes Docker, Kubernetes, a database or AWS
+- MCP tools you haven't set to run without asking
+- a check command pointed outside the project (an absolute path, `~`
+  or `..`), since formatters rewrite what they are given
+
+The limits that apply to approved commands still apply: no shell
+operators, no `sudo`, nothing outside the project folder, and CI,
+workflow and git-hook files stay off limits.
+
+**Reviewing what it did.** Every file the AI edits in Agent mode is
+listed in the **Changes** tab with a diff and a **Rollback** button.
+That includes files rewritten by a command that ran without a card,
+such as `ruff format`, `black` or `eslint --fix`: the project is
+compared before and after the command. Dependency folders, build
+output, caches, binary files and files git ignores are left out, and a
+changed file over 512 KB is named in the run summary but can't be
+rolled back from the tab. A file you save in the editor while a command
+is running is yours and is not listed. The comparison can't prove who
+wrote a file, though (a save from another program looks the same), so
+rolling back a change found this way always asks first. If you press
+**Stop** during a command, the command and everything it started are
+ended, and what it had already changed is still listed.
+Several edits to one file are shown as a single change from the
+content before the first edit. When a run ends, the chat shows which
+files were edited with a **Review changes** button that opens the tab.
+Rollback restores the file as it was (or removes a file the AI
+created). If you have edited the file since, it asks before discarding
+your edit. **Clear** tidies finished entries out of the list without
+touching your files. The list belongs to the project: opening another
+project shows that project's own changes, and coming back restores
+this one's.
+
+**What you are trusting.** A test run executes your project's code,
+including code the AI has just written, so Agent mode means letting
+the AI run code in the project without checking each step first. Use
+it in projects you trust, keep the work in git so a bad run is easy to
+discard, and leave it off when you want to approve each step. **Stop**
+works at any point, and the round limit above still applies.
+
+Agent mode and [Bootstrap mode](#bootstrap-mode) are separate: Agent
+mode never installs packages on its own. Turn Bootstrap on as well if
+a task needs installs to go through without a card.
 
 ### Bootstrap mode
 

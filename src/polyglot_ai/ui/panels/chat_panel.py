@@ -50,6 +50,21 @@ logger = logging.getLogger(__name__)
 # Height of the flat buttons in the panel header.
 _HEADER_BUTTON_HEIGHT = 24
 
+# Added to the system prompt while Agent mode is on.
+_AGENT_MODE_INSTRUCTION = (
+    "\n\n[AGENT MODE ACTIVE] The user has asked you to work through the task "
+    "on your own. Your file_write and file_patch calls, and commands that test, "
+    "lint, type-check, format or build the project, run without asking the user. "
+    "So do the work end to end instead of describing it: read what you need, "
+    "make the edits with the file tools, run the project's tests or checks, and "
+    "fix what fails. Don't stop to ask for confirmation between steps, and don't "
+    "paste whole files into the chat for the user to apply. Keep your edits to "
+    "what the task needs. Deleting files, committing, installing packages and "
+    "other commands still need the user's approval, so only call those when the "
+    "task requires them. When you are done, finish with a short summary: what "
+    "you changed, what you ran, and anything that still fails or needs a decision."
+)
+
 # Greetings / filler words that produce useless conversation titles when
 # they happen to be the user's first message. ``populate_conversations``
 # and the auto-title generator skip them in favour of the next real
@@ -323,6 +338,16 @@ class ChatPanel(QWidget):
         # subscription model isn't there to select. Applied as soon as
         # it appears; dropped when the user moves on.
         self._pending_model: str | None = None
+        # Agent mode: the AI edits project files and runs tests, linters
+        # and builds without an approval card for each step. The saved
+        # preference is read once, when the panel can first see Settings.
+        self._agent_mode = False
+        self._agent_pref_loaded = False
+        # Files the AI edited during the run in progress, in order, for
+        # the summary shown when the run ends.
+        self._agent_run_paths: list[str] = []
+        # Files a command changed that were too large to keep for rollback.
+        self._agent_run_untracked: list[str] = []
         # Task-aware state — populated when set_event_bus() runs after
         # init_task_manager() has bound the global manager.
         self._task_manager = None
@@ -600,6 +625,22 @@ class ChatPanel(QWidget):
         self._plan_mode = False
         toolbar_layout.addWidget(self._plan_btn)
 
+        # Agent mode toggle (small pill). On: file edits and
+        # verification commands run without an approval card.
+        self._agent_btn = QPushButton("Agent")
+        self._agent_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._agent_btn.setToolTip(
+            "Agent mode: the AI works through the task on its own. It edits "
+            "project files and runs tests, linters and builds without asking.\n"
+            "Deleting files, committing, installing packages and anything "
+            "outside the project still ask first.\n"
+            "Every edit is listed in the Changes tab, where you can roll it back."
+        )
+        self._agent_btn.setFixedHeight(24)
+        self._agent_btn.setCheckable(True)
+        self._agent_btn.toggled.connect(self.set_agent_mode)
+        toolbar_layout.addWidget(self._agent_btn)
+
         # Web search toggle — icon button
         self._search_btn = QPushButton()
         self._search_btn.setObjectName("toolbarSearchBtn")
@@ -829,6 +870,18 @@ class ChatPanel(QWidget):
                     border-color: {tc.get("accent_primary")};
                 }}
             """)
+        self._agent_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {tc.get("text_tertiary")};
+                font-size: {tc.FONT_SM}px; border: 1px solid {tc.get("border_card")};
+                border-radius: {tc.RADIUS_LG}px; padding: 2px 10px;
+            }}
+            QPushButton:hover {{ color: {tc.get("text_heading")}; border-color: {tc.get("border_input")}; }}
+            QPushButton:checked {{
+                background: {tc.get("accent_primary")}; color: {tc.get("text_on_accent")};
+                border-color: {tc.get("accent_primary")}; font-weight: 600;
+            }}
+        """)
         self._search_btn.setStyleSheet(f"""
             #toolbarSearchBtn {{
                 background-color: transparent; border: none;
@@ -1088,6 +1141,161 @@ class ChatPanel(QWidget):
             """)
             self._input.setPlaceholderText("Reply... (Shift+Enter for new line)")
 
+    # ─── Agent mode ─────────────────────────────────────────────────
+
+    def agent_mode(self) -> bool:
+        return self._agent_mode
+
+    def set_agent_mode(self, enabled: bool, *, save: bool = True) -> None:
+        """Turn Agent mode on or off, and remember the choice.
+
+        The rule itself lives in the tool registry (so plan execution
+        follows it too); this keeps the button, the registry and the
+        saved setting in step.
+        """
+        enabled = bool(enabled)
+        changed = enabled != self._agent_mode
+        self._agent_mode = enabled
+        if self._agent_btn.isChecked() != enabled:
+            self._agent_btn.blockSignals(True)
+            self._agent_btn.setChecked(enabled)
+            self._agent_btn.blockSignals(False)
+        self._apply_agent_mode_to_registry()
+        if changed:
+            window = self.window()
+            if hasattr(window, "audit"):
+                window.audit.log("agent_mode_changed", {"enabled": enabled})
+        if changed and save:
+            self._save_setting("ai.agent_mode", enabled)
+
+    def _apply_agent_mode_to_registry(self) -> None:
+        registry = self._tool_registry
+        if registry is None or not hasattr(registry, "set_agent_mode"):
+            return
+        registry.set_agent_mode(self._agent_mode)
+        registry.set_agent_edit_listener(self._on_agent_edit)
+
+    def _load_agent_pref(self) -> None:
+        """Apply the saved Agent mode setting, once Settings is reachable.
+
+        The panel is built before it has a window, so this runs from the
+        wiring calls that follow; only the first successful read counts,
+        so a later refresh can't undo a choice made in this session.
+        """
+        if self._agent_pref_loaded:
+            return
+        if getattr(self.window(), "_settings", None) is None:
+            return
+        self._agent_pref_loaded = True
+        self.set_agent_mode(bool(self._setting("ai.agent_mode")), save=False)
+
+    def _on_agent_edit(
+        self,
+        rel_path: str,
+        before: bytes | str | None,
+        after: bytes | str | None,
+        root=None,
+        command: str | None = None,
+    ) -> None:
+        """An Agent-mode edit landed on disk: list it in the Changes tab.
+
+        ``after`` is None when a command changed a file too large to
+        keep a copy of: it is named in the run summary, but there is
+        nothing to diff or roll back.
+        """
+        if after is None:
+            if rel_path not in self._agent_run_untracked:
+                self._agent_run_untracked.append(rel_path)
+            return
+        panel = getattr(self.window(), "_changeset_panel", None)
+        if panel is not None:
+            try:
+                panel.record_applied(rel_path, before, after, root=root, command=command)
+            except Exception:
+                logger.exception("chat_panel: could not record agent edit to %s", rel_path)
+        if rel_path not in self._agent_run_paths:
+            self._agent_run_paths.append(rel_path)
+
+    def _finish_agent_run(self) -> None:
+        """Close a run with a summary of the files the AI edited on its own."""
+        paths, self._agent_run_paths = self._agent_run_paths, []
+        untracked, self._agent_run_untracked = self._agent_run_untracked, []
+        if not paths and not untracked:
+            return
+        try:
+            self._add_agent_summary(paths, untracked)
+        except RuntimeError:
+            # The message area was torn down (panel closing mid-run).
+            logger.debug("agent summary skipped: message area is gone", exc_info=True)
+
+    def _add_agent_summary(self, paths: list[str], untracked: list[str] | None = None) -> None:
+        import html
+
+        def listed(items: list[str]) -> str:
+            shown = items[:6]
+            names = ", ".join(f"<code>{html.escape(p)}</code>" for p in shown)
+            if len(items) > len(shown):
+                names += f" and {len(items) - len(shown)} more"
+            return names
+
+        def counted(items: list[str]) -> str:
+            return "1 file" if len(items) == 1 else f"{len(items)} files"
+
+        lines = []
+        if paths:
+            lines.append(f"Agent mode edited {counted(paths)}: {listed(paths)}")
+        if untracked:
+            lines.append(
+                f"A command also changed {counted(untracked)} too large to list in Changes: "
+                f"{listed(untracked)}"
+            )
+
+        notice = QWidget()
+        notice.setObjectName("agentSummaryNotice")
+        notice.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(notice)
+        layout.setContentsMargins(42, 4, 8, 4)
+        layout.setSpacing(6)
+
+        label = QLabel("<br>".join(lines))
+        label.setObjectName("agentSummaryLabel")
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setWordWrap(True)
+        label.setStyleSheet(
+            f"color: {tc.get('text_secondary')}; font-size: {tc.FONT_BASE}px; "
+            "background: transparent;"
+        )
+        layout.addWidget(label)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        btn = QPushButton("Review changes")
+        btn.setObjectName("agentReviewBtn")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip("Open the Changes tab to see each diff and roll back what you don't want")
+        btn.setStyleSheet(f"""
+            QPushButton {{
+                font-size: {tc.FONT_MD}px; padding: 5px 14px;
+                background: transparent; color: {tc.get("text_heading")};
+                border: 1px solid {tc.get("border_input")}; border-radius: {tc.RADIUS_MD}px;
+            }}
+            QPushButton:hover {{ border-color: {tc.get("accent_primary")}; }}
+        """)
+        btn.clicked.connect(lambda: self._review_agent_changes(paths[0]))
+        btn.setVisible(bool(paths))
+        row.addWidget(btn)
+        row.addStretch()
+        layout.addLayout(row)
+
+        self._message_layout.addWidget(notice)
+        self._scroll_to_bottom()
+
+    def _review_agent_changes(self, path: str) -> None:
+        window = self.window()
+        show = getattr(window, "show_changes", None)
+        if callable(show):
+            show(path)
+
     def _toggle_search_mode(self) -> None:
         """Toggle web search mode."""
         self._search_mode = not self._search_mode
@@ -1245,6 +1453,7 @@ class ChatPanel(QWidget):
             logger.error("Plan execution error: %s", e)
             self._add_system_message(f"Plan execution error: {e}")
         finally:
+            self._finish_agent_run()
             self._set_streaming_ui(False)
             self._set_agent_status("")
             # Update plan panel
@@ -1627,6 +1836,8 @@ class ChatPanel(QWidget):
                 "Do NOT write code or use file_write/shell_exec yet. ONLY call create_plan."
             )
             system_prompt = (system_prompt or "") + plan_instruction
+        elif self._agent_mode:
+            system_prompt = (system_prompt or "") + _AGENT_MODE_INSTRUCTION
 
         # Web search mode: instruct AI to use web_search tool
         if getattr(self, "_search_mode", False):
@@ -1807,6 +2018,7 @@ class ChatPanel(QWidget):
                     await self._persist_conversation()
                 except Exception:
                     logger.exception("chat_panel: persist on stream end failed")
+            self._finish_agent_run()
             # Clean up thinking indicator if stream ended with no content
             if not first_token_received:
                 try:
@@ -2111,6 +2323,7 @@ class ChatPanel(QWidget):
                     await self._persist_conversation()
                 except Exception:
                     logger.exception("chat_panel: persist after continue failed")
+            self._finish_agent_run()
             self._set_streaming_ui(False)
             self._current_assistant_msg = None
             self._stream_task = None
@@ -3527,6 +3740,7 @@ class ChatPanel(QWidget):
         grant instead of a static list that drifts with every model
         release.
         """
+        self._load_agent_pref()
         if not self._provider_manager:
             return
         try:
@@ -3731,6 +3945,10 @@ class ChatPanel(QWidget):
     def set_tools(self, tools: list[dict], registry) -> None:
         self._tools = tools
         self._tool_registry = registry
+        # A registry is created per project, so hand the new one the
+        # current mode (and pick up the saved one on first wiring).
+        self._load_agent_pref()
+        self._apply_agent_mode_to_registry()
         # Make sure the bootstrap button reflects the registry state
         # the moment wiring completes (e.g. if the registry was re-
         # created on project open and was already active elsewhere).

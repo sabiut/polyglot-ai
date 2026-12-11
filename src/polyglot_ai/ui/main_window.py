@@ -507,6 +507,14 @@ class MainWindow(QMainWindow):
         if index >= 0:
             self._right_tabs.setCurrentIndex(index)
 
+    def show_changes(self, path: str | None = None) -> None:
+        """Bring the Changes tab forward, on ``path`` if it is listed."""
+        if not self._action_toggle_chat.isChecked():
+            self._action_toggle_chat.setChecked(True)
+        self._right_tabs.setCurrentWidget(self._changeset_panel)
+        if path:
+            self._changeset_panel.show_change(path)
+
     def _switch_model(self) -> None:
         """Bring the chat forward and open its model picker."""
         if not self._action_toggle_chat.isChecked():

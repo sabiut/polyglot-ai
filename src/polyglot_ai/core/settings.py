@@ -37,6 +37,9 @@ DEFAULTS = {
     # Tool rounds per message before the agent pauses with a Continue
     # button. A round = the model calls tools, then reads the results.
     "ai.max_tool_rounds": 50,
+    # Agent mode: the chat edits project files and runs tests, linters
+    # and builds without an approval card for each step.
+    "ai.agent_mode": False,
     "ai.system_prompt": "",
     "terminal.shell": default_shell(),
     "terminal.font_size": 11,

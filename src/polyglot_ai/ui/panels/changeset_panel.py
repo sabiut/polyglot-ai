@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSplitter,
@@ -47,6 +48,53 @@ class FileChange:
     proposed: str = ""  # Proposed new content
     status: str = "pending"  # pending | applied | rejected | rolled_back
     backup_path: str | None = None  # Path to backup file
+    # Written straight to disk by the AI in Agent mode, and recorded
+    # here afterwards. Rolling back restores ``original`` (or removes
+    # the file when the AI created it) instead of reading a backup.
+    in_place: bool = False
+    created: bool = False
+    # Exact bytes for an in-place change: what was on disk before the
+    # first edit, and what the AI last wrote. Rollback restores the
+    # former byte for byte (line endings and encoding included);
+    # ``original`` / ``proposed`` are the decoded text for the diff.
+    disk_original: bytes | None = None
+    disk_written: bytes | None = None
+    # The project this change belongs to. Applying and rolling back use
+    # it, never whichever project happens to be open at the time.
+    root: Path | None = None
+    # Set when (part of) this change was found by comparing the project
+    # before and after a command, rather than made through a file tool.
+    # The comparison can't prove who wrote a file, so rolling such a
+    # change back always asks first.
+    during_command: str | None = None
+
+
+def _root_key(root: Path | None) -> Path | None:
+    """One key per project, however its path was spelled."""
+    if root is None:
+        return None
+    try:
+        return Path(root).resolve()
+    except OSError:
+        return Path(root)
+
+
+def _as_bytes(content: bytes | str | None) -> bytes | None:
+    if content is None or isinstance(content, bytes):
+        return content
+    return content.encode("utf-8")
+
+
+def _as_text(content: bytes | None) -> str:
+    """Text for the diff view; undecodable bytes show as U+FFFD."""
+    return "" if content is None else content.decode("utf-8", errors="replace")
+
+
+def _same_content(change: FileChange, on_disk: bytes) -> bool:
+    """True if ``on_disk`` is what ``change`` last put in the file."""
+    if change.disk_written is not None:
+        return change.disk_written == on_disk
+    return change.proposed.encode("utf-8") == on_disk
 
 
 class ChangesetPanel(QWidget):
@@ -60,11 +108,35 @@ class ChangesetPanel(QWidget):
         super().__init__(parent)
         self._changes: dict[str, FileChange] = {}
         self._project_root: Path | None = None
+        # Changes are kept per project. Opening another project puts
+        # the current list aside and shows that project's own; paths
+        # are project-relative, so one list for both would let a
+        # rollback for project A write into project B.
+        self._changes_by_root: dict[Path | None, dict[str, FileChange]] = {None: self._changes}
 
         self._build_ui()
 
-    def set_project_root(self, root: str | Path) -> None:
-        self._project_root = Path(root) if isinstance(root, str) else root
+    def set_project_root(self, root: str | Path | None) -> None:
+        new_root = Path(root) if isinstance(root, str) else root
+        old_key, new_key = _root_key(self._project_root), _root_key(new_root)
+        self._project_root = new_root
+        if new_key == old_key:
+            return
+        self._changes = self._changes_by_root.setdefault(new_key, {})
+        self._refresh_list()
+        if self._file_list.count():
+            self._file_list.setCurrentRow(0)
+        else:
+            self._file_path_label.setText("")
+            self._file_status_label.setText("")
+            self._apply_btn.setVisible(False)
+            self._reject_btn.setVisible(False)
+            self._rollback_btn.setVisible(False)
+            self._show_empty_state()
+
+    def _root_of(self, change: FileChange) -> Path | None:
+        """The project ``change`` was recorded in."""
+        return change.root if change.root is not None else self._project_root
 
     @property
     def project_root(self) -> Path | None:
@@ -155,6 +227,26 @@ class ChangesetPanel(QWidget):
         self._reject_all_btn.clicked.connect(self._reject_all)
         self._reject_all_btn.setEnabled(False)
         header_layout.addWidget(self._reject_all_btn)
+
+        # Clear button: tidies away entries that are no longer waiting
+        # for a decision (applied, rejected, rolled back).
+        self._clear_btn = QPushButton("Clear")
+        self._clear_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: transparent; color: {tc.get("text_tertiary")};
+                padding: 4px 12px; border: 1px solid {tc.get("border_input")}; border-radius: {tc.RADIUS_SM}px; font-size: {tc.FONT_SM}px;
+            }}
+            QPushButton:hover {{ color: {tc.get("text_heading")}; }}
+            QPushButton:disabled {{ color: {tc.get("border_card")}; border-color: {tc.get("border_secondary")}; }}
+        """)
+        self._clear_btn.setToolTip(
+            "Remove applied, rejected and rolled-back entries from this list. "
+            "Your files are not touched, but a cleared change can no longer be "
+            "rolled back from here."
+        )
+        self._clear_btn.clicked.connect(self.clear_reviewed)
+        self._clear_btn.setEnabled(False)
+        header_layout.addWidget(self._clear_btn)
 
         layout.addWidget(header)
 
@@ -334,7 +426,9 @@ class ChangesetPanel(QWidget):
             f'<div style="color:{tc.get("text_muted")}; padding:40px; text-align:center; font-size:{tc.FONT_BASE}px;">'
             "No pending changes.<br><br>"
             "When the AI proposes file modifications, they will appear here<br>"
-            "for review before being applied to your project."
+            "for review before being applied to your project.<br><br>"
+            "In Agent mode the AI edits files directly; those edits are listed<br>"
+            "here too, each with a diff and a Rollback button."
             "</div>"
         )
 
@@ -342,7 +436,9 @@ class ChangesetPanel(QWidget):
 
     def add_change(self, path: str, original: str, proposed: str) -> None:
         """Add a proposed file change for review."""
-        change = FileChange(path=path, original=original, proposed=proposed)
+        change = FileChange(
+            path=path, original=original, proposed=proposed, root=self._project_root
+        )
         self._changes[path] = change
         self._refresh_list()
 
@@ -365,6 +461,110 @@ class ChangesetPanel(QWidget):
                 except OSError:
                     pass
             self.add_change(path, original, proposed)
+
+    def record_applied(
+        self,
+        path: str,
+        original: bytes | str | None,
+        written: bytes | str,
+        *,
+        root: str | Path | None = None,
+        command: str | None = None,
+    ) -> None:
+        """Record an edit the AI already made to disk (Agent mode).
+
+        ``original`` is the file's content just before the edit, or
+        ``None`` if the edit created the file. Bytes are kept exactly so
+        a rollback restores line endings and encoding too. The entry is
+        listed as applied, with a diff and a Rollback button.
+
+        Several edits to one file fold into a single entry that still
+        rolls back to the content from before the first of them, as long
+        as nothing else touched the file in between. If something did
+        (the user edited it by hand), a new entry starts from that
+        content, so a rollback can't discard work the AI didn't do.
+
+        A change applied earlier through the review flow folds in the
+        same way, keeping the content from before that change as the
+        rollback point. Any other entry for the path (a proposal still
+        pending, a rejected or rolled-back one) describes a file that no
+        longer exists in that form and is replaced.
+
+        ``root`` is the project the edit was made in (the open one by
+        default). An edit reported for a project that is no longer the
+        open one is filed under its own project, not shown here.
+
+        ``command`` is given when the edit was found by comparing the
+        project before and after a shell command (a formatter, say),
+        not made through a file tool.
+        """
+        before = _as_bytes(original)
+        after = _as_bytes(written) or b""
+        project = Path(root) if root is not None else self._project_root
+        visible = _root_key(project) == _root_key(self._project_root)
+        changes = (
+            self._changes if visible else self._changes_by_root.setdefault(_root_key(project), {})
+        )
+        existing = changes.get(path)
+        if (
+            existing is not None
+            and existing.status == "applied"
+            and before is not None
+            and _same_content(existing, before)
+        ):
+            if not existing.in_place:
+                # Applied from a proposal: from here on it is restored
+                # from memory like any other in-place change.
+                existing.in_place = True
+                existing.created = existing.backup_path is None and not existing.original
+                existing.disk_original = None if existing.created else _as_bytes(existing.original)
+            existing.proposed = _as_text(after)
+            existing.disk_written = after
+            existing.during_command = command or existing.during_command
+        else:
+            # Re-inserted so the newest edit is last in the list.
+            changes.pop(path, None)
+            changes[path] = FileChange(
+                path=path,
+                original=_as_text(before),
+                proposed=_as_text(after),
+                status="applied",
+                in_place=True,
+                created=before is None,
+                disk_original=before,
+                disk_written=after,
+                root=project,
+                during_command=command,
+            )
+        if not visible:
+            return
+        self._refresh_list()
+        if self._get_selected_path() == path:
+            self._on_file_selected(self._file_list.currentRow())
+
+    def show_change(self, path: str) -> bool:
+        """Select ``path`` in the list. False if it isn't tracked."""
+        for row in range(self._file_list.count()):
+            if self._file_list.item(row).data(Qt.ItemDataRole.UserRole) == path:
+                self._file_list.setCurrentRow(row)
+                return True
+        return False
+
+    def clear_reviewed(self) -> int:
+        """Drop every entry that isn't waiting for a decision.
+
+        Returns how many were removed. Nothing on disk changes: this
+        only tidies the list once applied, rejected and rolled-back
+        entries have been looked at.
+        """
+        done = [p for p, c in self._changes.items() if c.status != "pending"]
+        for path in done:
+            del self._changes[path]
+        if done:
+            self._refresh_list()
+            if not self._changes:
+                self._show_empty_state()
+        return len(done)
 
     def clear(self) -> None:
         """Remove all changes."""
@@ -426,6 +626,7 @@ class ChangesetPanel(QWidget):
             self._summary_label.setText("")
         self._apply_all_btn.setEnabled(pending > 0)
         self._reject_all_btn.setEnabled(pending > 0)
+        self._clear_btn.setEnabled(len(self._changes) > pending)
         self._update_nav_buttons()
 
     def _on_file_selected(self, row: int) -> None:
@@ -448,7 +649,12 @@ class ChangesetPanel(QWidget):
             "rejected": "Rejected",
             "rolled_back": "Rolled back",
         }
-        self._file_status_label.setText(status_text.get(change.status, ""))
+        label = status_text.get(change.status, "")
+        if change.in_place and change.status == "applied":
+            label = "Created by the agent ✓" if change.created else "Edited by the agent ✓"
+            if change.during_command:
+                label = "Changed while a command ran ✓"
+        self._file_status_label.setText(label)
 
         # Show/hide buttons based on status
         is_pending = change.status == "pending"
@@ -480,6 +686,9 @@ class ChangesetPanel(QWidget):
             f'<pre style="font-family:monospace; font-size:{tc.FONT_MD}px; line-height:160%; margin:8px;">'
         ]
 
+        # Every line ends in a newline inside the <pre>. Added and
+        # removed lines used to rely on ``display:block``, which Qt's
+        # rich text ignores on a span, so they ran together on one line.
         for line in diff:
             line = line.rstrip("\n")
             escaped = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -494,13 +703,13 @@ class ChangesetPanel(QWidget):
                 )
             elif line.startswith("+"):
                 html_parts.append(
-                    f'<span style="background:{tc.get("bg_diff_add")}; color:{tc.get("diff_add_fg")}; display:block; '
-                    f'padding:0 4px;">{escaped}</span>'
+                    f'<span style="background:{tc.get("bg_diff_add")}; color:{tc.get("diff_add_fg")};">'
+                    f"{escaped}</span>\n"
                 )
             elif line.startswith("-"):
                 html_parts.append(
-                    f'<span style="background:{tc.get("bg_diff_del")}; color:{tc.get("diff_del_fg")}; display:block; '
-                    f'padding:0 4px;">{escaped}</span>'
+                    f'<span style="background:{tc.get("bg_diff_del")}; color:{tc.get("diff_del_fg")};">'
+                    f"{escaped}</span>\n"
                 )
             else:
                 html_parts.append(
@@ -536,9 +745,10 @@ class ChangesetPanel(QWidget):
         (``backup_path is None``), so after a partial hunk apply a later
         apply/rollback still restores the true pre-change file.
         """
-        if not self._project_root:
+        root = self._root_of(change)
+        if not root:
             return
-        target = self._project_root / change.path
+        target = root / change.path
         if target.exists() and change.backup_path is None:
             # Backup using centralized backup location
             from polyglot_ai.core.ai.code_applier import _create_backup
@@ -672,8 +882,11 @@ class ChangesetPanel(QWidget):
         if not change or change.status != "applied":
             return
 
-        if self._project_root and change.backup_path:
-            target = self._project_root / path
+        if change.in_place:
+            if not self._rollback_in_place(change):
+                return
+        elif self._root_of(change) and change.backup_path:
+            target = self._root_of(change) / path
             backup = Path(change.backup_path)
             if backup.exists():
                 target.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
@@ -684,6 +897,70 @@ class ChangesetPanel(QWidget):
         self._refresh_list()
         self._on_file_selected(self._file_list.currentRow())
         self.change_rolledback.emit(path)
+
+    def _rollback_in_place(self, change: FileChange) -> bool:
+        """Undo an Agent-mode edit. False if nothing was changed.
+
+        The file is put back to ``change.original``, or removed if the
+        AI created it. When the file no longer holds what the AI wrote
+        (someone edited it since), the user is asked first, because the
+        rollback would discard that later edit too.
+        """
+        root = self._root_of(change)
+        if not root:
+            return False
+        target = root / change.path
+        try:
+            current = target.read_bytes() if target.is_file() else None
+        except OSError:
+            current = None
+        if current != change.disk_written:
+            if not self._confirm_discard_later_edits(change.path):
+                return False
+        elif change.during_command and not self._confirm_command_rollback(change):
+            return False
+        try:
+            if change.created or change.disk_original is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(change.disk_original)
+        except OSError as exc:
+            logger.warning("Could not roll back %s: %s", change.path, exc)
+            QMessageBox.warning(self, "Rollback", f"Couldn't roll back {change.path}:\n{exc}")
+            return False
+        logger.info("Rolled back agent edit to %s", change.path)
+        return True
+
+    def _confirm_command_rollback(self, change: FileChange) -> bool:
+        """Ask before undoing a change that a command is believed to have made.
+
+        It was found by comparing the project before and after the
+        command. A save made at the same moment outside this app (in
+        another editor) looks identical, so the user gets to say.
+        """
+        answer = QMessageBox.question(
+            self,
+            "Rollback",
+            f"{change.path} changed while this command was running:\n\n"
+            f"    {change.during_command}\n\n"
+            "If you also edited the file in another program during that time, "
+            "rolling back will discard that edit too. Roll back?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _confirm_discard_later_edits(self, path: str) -> bool:
+        answer = QMessageBox.question(
+            self,
+            "Rollback",
+            f"{path} has changed since the AI edited it.\n\n"
+            "Rolling back will also discard those later changes. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _apply_all(self) -> None:
         paths = [p for p, c in self._changes.items() if c.status == "pending"]

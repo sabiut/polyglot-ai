@@ -9,6 +9,7 @@ Domain-specific implementations are in submodules:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -18,6 +19,7 @@ from polyglot_ai.core.ai.tools.definitions import (
     REQUIRES_APPROVAL as REQUIRES_APPROVAL,
     TOOL_DEFINITIONS,
 )
+from polyglot_ai.constants import EVT_FILE_SAVED
 from polyglot_ai.core.file_ops import FileOperations
 from polyglot_ai.core.sandbox import Sandbox
 
@@ -110,6 +112,63 @@ def prepare_arguments(tool_name: str, arguments: str) -> str:
     return arguments if pinned is args else json.dumps(pinned)
 
 
+async def _finish_despite_cancel(awaitable):
+    """Await ``awaitable`` to the end even if this task is cancelled.
+
+    Returns ``(result, cancelled)``. For short pieces of work that must
+    not be left half-reported: the caller finishes its bookkeeping and
+    then raises ``CancelledError`` itself.
+    """
+    task = asyncio.ensure_future(awaitable)
+    cancelled = False
+    while True:
+        try:
+            return await asyncio.shield(task), cancelled
+        except asyncio.CancelledError:
+            if task.done():
+                # The work itself was cancelled, not just the wait.
+                raise
+            cancelled = True
+
+
+class _UserSaves:
+    """Files the user saved in the app while a command was running.
+
+    The editor (and the Changes tab's apply and rollback) announce each
+    save on the event bus. Remembering what was on disk at that moment
+    is what lets the comparison afterwards tell the user's edit from
+    the command's.
+    """
+
+    def __init__(self, root, event_bus) -> None:
+        self.saved: dict[str, bytes | None] = {}
+        self._root = root
+        self._bus = event_bus
+        if event_bus is not None:
+            event_bus.subscribe(EVT_FILE_SAVED, self._on_saved)
+
+    def _on_saved(self, path: str = "", **_kwargs) -> None:
+        from pathlib import Path
+
+        from .project_snapshot import MAX_FILE_BYTES
+
+        try:
+            target = Path(path)
+            rel = target.resolve().relative_to(Path(self._root).resolve()).as_posix()
+        except (OSError, ValueError):
+            return
+        try:
+            content = target.read_bytes() if target.stat().st_size <= MAX_FILE_BYTES else None
+        except OSError:
+            content = None
+        self.saved[rel] = content
+
+    def close(self) -> None:
+        if self._bus is not None:
+            self._bus.unsubscribe(EVT_FILE_SAVED, self._on_saved)
+            self._bus = None
+
+
 class ToolRegistry:
     """Manages tool execution with sandboxing.
 
@@ -130,10 +189,154 @@ class ToolRegistry:
         # for the contract. Stored as a monotonic deadline (seconds) so
         # clock changes can't extend or shrink it.
         self._bootstrap_deadline: float = 0.0
+        # Agent mode — the user has asked the AI to work through tasks
+        # on its own. Project file edits and verification commands
+        # (tests, linters, builds) run without an approval card; see
+        # ``agent_policy`` for the exact rule.
+        self._agent_mode = False
+        # Called as ``listener(rel_path, before, after, root, command)``
+        # after each Agent-mode file edit, with the file's bytes and
+        # the project it belongs to. ``before`` is None for a new file;
+        # ``after`` is None when a command changed a file too large to
+        # keep a copy of; ``command`` is the shell command that made
+        # the change, or None for a file tool. The UI lists these in
+        # the Changes tab so they can be reviewed and rolled back.
+        self._agent_edit_listener = None
 
     @staticmethod
     def get_tool_definitions() -> list[dict]:
         return TOOL_DEFINITIONS
+
+    def set_agent_mode(self, enabled: bool) -> None:
+        """Turn Agent mode on or off for this registry."""
+        enabled = bool(enabled)
+        if enabled != self._agent_mode:
+            logger.info("Agent mode %s", "enabled" if enabled else "disabled")
+        self._agent_mode = enabled
+
+    def is_agent_mode(self) -> bool:
+        return self._agent_mode
+
+    def set_agent_edit_listener(self, listener) -> None:
+        """Be told about every file the AI edits while Agent mode is on."""
+        self._agent_edit_listener = listener
+
+    async def _read_project_file(self, path: str) -> tuple[str, bytes | None] | None:
+        """``(project-relative path, content)`` for an AI-supplied path.
+
+        Content is the file's exact bytes, so a rollback can restore
+        line endings and encoding as they were; None when the file
+        doesn't exist. Returns None when the path can't be judged
+        (outside the project, unreadable), in which case the edit
+        simply isn't recorded.
+        """
+        if self._file_ops is None or not path:
+            return None
+        try:
+            resolved, rel = self._file_ops.project_path(path)
+        except (PermissionError, ValueError):
+            return None
+
+        def _read() -> bytes | None:
+            return resolved.read_bytes() if resolved.is_file() else None
+
+        try:
+            return rel, await asyncio.to_thread(_read)
+        except OSError:
+            return None
+
+    async def _run_file_edit(self, tool_name: str, args: dict, run) -> str:
+        """Run a file edit and, in Agent mode, report what it changed."""
+        listener = self._agent_edit_listener if self._agent_mode else None
+        if listener is None:
+            return await run()
+        before = await self._read_project_file(str(args.get("path") or ""))
+        # Stop can arrive while the write is in a worker thread, which
+        # finishes regardless. Let it land so the edit is recorded
+        # before the stop takes effect, instead of leaving an edit on
+        # disk that nothing lists.
+        result, stopped = await _finish_despite_cancel(run())
+        if before is not None and not (isinstance(result, str) and result.startswith("Error")):
+            rel, old_content = before
+            after = await self._read_project_file(rel)
+            if after is not None and after[1] is not None and after[1] != old_content:
+                self._report_agent_edit(listener, rel, old_content, after[1])
+        if stopped:
+            raise asyncio.CancelledError()
+        return result
+
+    def _report_agent_edit(self, listener, rel, before, after, command=None) -> None:
+        root = self._sandbox.project_root if self._sandbox is not None else None
+        try:
+            listener(rel, before, after, root, command)
+        except Exception:
+            logger.exception("agent edit listener failed for %s", rel)
+
+    async def _run_agent_command(self, args: dict, run) -> str:
+        """Run a shell command and, if Agent mode let it through
+        without a card, report the files it rewrote.
+
+        Formatters and fixing linters edit source directly, not through
+        the file tools, so without this their changes would never reach
+        the Changes tab. A command the user approved on its card is not
+        tracked: they saw it.
+
+        Two things keep the report honest. Files the user saves in the
+        app while the command runs are theirs, not the command's, and
+        are told apart (see ``project_snapshot.without_user_saves``).
+        And a command that is stopped has still changed whatever it got
+        to, so the comparison runs on that path too.
+        """
+        listener = self._agent_edit_listener if self._agent_mode else None
+        if (
+            listener is None
+            or self._sandbox is None
+            or not self._is_agent_approved("shell_exec", args)
+        ):
+            return await run()
+
+        from . import project_snapshot
+
+        root = self._sandbox.project_root
+        command = str(args.get("command") or "")
+        try:
+            before = await asyncio.to_thread(project_snapshot.take, root)
+        except Exception:
+            logger.exception("could not snapshot the project before an agent command")
+            return await run()
+
+        saves = _UserSaves(root, getattr(self._file_ops, "event_bus", None))
+        stopped = False
+        result = ""
+        try:
+            try:
+                result = await run()
+            except asyncio.CancelledError:
+                stopped = True
+            finally:
+                saves.close()
+            try:
+                edits, cancelled = await _finish_despite_cancel(
+                    asyncio.to_thread(project_snapshot.changed_since, root, before)
+                )
+                stopped = stopped or cancelled
+            except Exception:
+                logger.exception("could not compare the project after an agent command")
+                edits = []
+            for edit in project_snapshot.without_user_saves(edits, saves.saved):
+                self._report_agent_edit(listener, edit.path, edit.before, edit.after, command)
+        finally:
+            saves.close()
+        if stopped:
+            raise asyncio.CancelledError()
+        return result
+
+    def _is_agent_approved(self, tool_name: str, args: dict | None) -> bool:
+        if not self._agent_mode:
+            return False
+        from .agent_policy import is_agent_approved
+
+        return is_agent_approved(tool_name, args)
 
     def needs_approval(self, tool_name: str, args: dict | None = None) -> bool:
         """Check if a tool requires user approval.
@@ -145,8 +348,14 @@ class ToolRegistry:
         only for safelisted command prefixes (package installs and
         project scaffolding). Destructive commands still require
         explicit approval.
+
+        In Agent mode, project file edits and verification commands
+        run without asking; deletes, commits and everything else that
+        changes state outside the project's files still ask.
         """
         if self._is_bootstrap_approved(tool_name, args):
+            return False
+        if self._is_agent_approved(tool_name, args):
             return False
         if self._is_aws_read_only(tool_name, args):
             return False
@@ -156,9 +365,11 @@ class ToolRegistry:
         """Check if a tool can run without user approval.
 
         Mirrors :meth:`needs_approval` so they can't disagree — the
-        bootstrap-mode override applies here too.
+        bootstrap-mode and Agent-mode overrides apply here too.
         """
         if self._is_bootstrap_approved(tool_name, args):
+            return True
+        if self._is_agent_approved(tool_name, args):
             return True
         if self._is_aws_read_only(tool_name, args):
             return True
@@ -393,11 +604,15 @@ class ToolRegistry:
             elif tool_name == "file_write":
                 from .file_tools import file_write
 
-                return await file_write(self._sandbox, self._file_ops, args)
+                return await self._run_file_edit(
+                    tool_name, args, lambda: file_write(self._sandbox, self._file_ops, args)
+                )
             elif tool_name == "file_patch":
                 from .file_tools import file_patch
 
-                return await file_patch(self._sandbox, self._file_ops, args)
+                return await self._run_file_edit(
+                    tool_name, args, lambda: file_patch(self._sandbox, self._file_ops, args)
+                )
             elif tool_name == "file_delete":
                 from .file_tools import file_delete
 
@@ -423,7 +638,7 @@ class ToolRegistry:
             elif tool_name == "shell_exec":
                 from .shell_tools import shell_exec
 
-                return await shell_exec(self._sandbox, args)
+                return await self._run_agent_command(args, lambda: shell_exec(self._sandbox, args))
             elif tool_name == "web_search":
                 from .shell_tools import web_search
 
