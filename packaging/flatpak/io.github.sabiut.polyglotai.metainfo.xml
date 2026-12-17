@@ -23,6 +23,26 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.35" date="2026-12-18">
+      <description>
+        <p>Sign in with Google. Use Gemini on your Google account
+        (free, Google AI Plus, Pro or Ultra) from Settings, Accounts.
+        It runs through Google's Antigravity CLI in a sandbox, and
+        Plan mode, Agent mode, web search and the file, shell and git
+        tools all work on it. They now work on the Claude subscription
+        as well. The next reply's CLI is started ahead of time, so
+        Gemini answers in three to four seconds instead of about
+        seven; it is tied to the Google account that was signed in and
+        is stopped if that changes.</p>
+        <p>The AI can now read the side panels. Ask what the Docker,
+        Git, Kubernetes, AWS, Tests or other panels are showing and it
+        looks; the Database panel asks you first.</p>
+        <p>A reply that was cut short or interrupted no longer runs
+        tools, offers changes or commands, or marks a plan step done.
+        Provider errors are clearer, and models your account cannot
+        use are left out of the model picker.</p>
+      </description>
+    </release>
     <release version="0.18.34" date="2026-12-11">
       <description>
         <p>New Agent mode. Turn on the Agent pill next to the model
