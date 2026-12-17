@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -66,6 +67,12 @@ def cli(monkeypatch, tmp_path):
 
 
 _START_AHEAD = GeminiOAuthClient.warm_up
+
+# The installer is a shell script, run in a process group of its own and
+# found by its executable bit: none of which Windows has.
+_NEEDS_POSIX = pytest.mark.skipif(
+    sys.platform == "win32", reason="the Antigravity installer is a POSIX shell script"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -194,6 +201,7 @@ def test_without_the_cli_nobody_is_signed_in(cli, monkeypatch):
     assert cli.runs == []
 
 
+@_NEEDS_POSIX
 def test_the_cli_is_found_where_its_installer_puts_it(cli, monkeypatch, tmp_path):
     """A desktop launcher's PATH often has no ``~/.local/bin``."""
     monkeypatch.setattr(agy.shutil, "which", lambda name: None)
@@ -289,6 +297,12 @@ def test_an_interrupted_download_is_never_run(monkeypatch, tmp_path):
         (b"\x7fELF\x00\x01", "not an install script"),
         (b"#!/bin/bash\n" + b"x" * 1_100_000, "too large"),
     ],
+    # Named, not left to pytest: it would name each case after its
+    # download, and the last is over a megabyte. That name goes in an
+    # environment variable (too long for Windows, so the test errored
+    # there) and on one line of the report (which never finished
+    # printing, and held the run open until it was cut off).
+    ids=["empty", "nothing", "a web page", "a program", "too large"],
 )
 def test_a_download_that_is_not_an_install_script_is_never_run(
     monkeypatch, tmp_path, download, why
@@ -351,6 +365,7 @@ def test_a_step_that_hangs_is_given_up_on(monkeypatch, tmp_path, stalls, message
     assert _ran(runs)[-1] == stalls
 
 
+@_NEEDS_POSIX
 def test_running_out_of_time_stops_what_the_command_started_too(tmp_path):
     """Killing the shell alone would leave the download it started running."""
     import os
@@ -374,6 +389,7 @@ def test_running_out_of_time_stops_what_the_command_started_too(tmp_path):
         raise AssertionError("the installer's child process was left running")
 
 
+@_NEEDS_POSIX
 def test_a_commands_last_words_are_passed_on():
     import os
 

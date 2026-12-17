@@ -30,7 +30,9 @@ def project(tmp_path):
     outside = tmp_path / "outside"
     (root / "src").mkdir(parents=True)
     (outside / "more").mkdir(parents=True)
-    (root / "src" / "main.py").write_text("INSIDE = 1\n")
+    # Written as it is compared: a file named with @path is sent as it
+    # is on disk, and Windows would otherwise end this line with \r\n.
+    (root / "src" / "main.py").write_text("INSIDE = 1\n", newline="\n")
     (outside / "notes.py").write_text("OUTSIDE_FILE = 1\n")
     (outside / "more" / "deep.py").write_text("OUTSIDE_FOLDER = 1\n")
     return root

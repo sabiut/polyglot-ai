@@ -4211,7 +4211,10 @@ class ChatPanel(QWidget):
                 if isinstance(name, str)
                 and name
                 and "\x00" not in name
-                and not Path(name).is_absolute()
+                # Rooted anywhere: "/x" and "C:x" are not absolute on
+                # Windows, and joined to the project still leave it.
+                and not Path(name).anchor
+                and not name.startswith(("/", "\\"))
                 and ".." not in Path(name).parts
                 and mode in ("Pin", "Exclude")
             }
