@@ -7,6 +7,7 @@ Uses the Codex Responses API at chatgpt.com/backend-api/codex/responses.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import subprocess
@@ -18,12 +19,13 @@ import httpx
 
 from polyglot_ai.core.security import sanitize_error
 from polyglot_ai.constants import (
-    EVT_AI_ERROR,
     EVT_AI_STREAM_CHUNK,
     EVT_AI_STREAM_DONE,
 )
+from polyglot_ai.core.ai import model_catalog
+from polyglot_ai.core.ai.errors import ErrorKind, HTTPStatusError
 from polyglot_ai.core.ai.models import StreamChunk
-from polyglot_ai.core.ai.provider import AIProvider
+from polyglot_ai.core.ai.provider import PROBE_PROMPT, AIProvider, ModelListCache
 from polyglot_ai.core.bridge import EventBus
 
 logger = logging.getLogger(__name__)
@@ -33,12 +35,86 @@ CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token"
 OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
+CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
+# The backend lists only the models whose minimum Codex version is at
+# or below the version asked for. This app is not Codex and uses none
+# of its version-dependent features, so it asks for everything.
+_MODELS_CLIENT_VERSION = "99.0.0"
+
+# Shown only when the account's own list can't be fetched (offline, or
+# the backend changed). It goes stale; the fetched list does not.
 DEFAULT_MODELS = [
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.5",
     "gpt-5.4",
 ]
+
+
+class StreamFailed(Exception):
+    """The backend accepted the request (HTTP 200), then failed inside the stream."""
+
+
+def _stream_failure(event: dict) -> str | None:
+    """The reason, when a stream event says the response failed.
+
+    A Responses stream reports most failures *after* the 200: an
+    ``error`` event, or ``response.failed`` carrying the error. Neither
+    has an HTTP status to go by, so the provider's own words are
+    returned for :func:`errors.classify` to read.
+    """
+    kind = event.get("type", "")
+    if kind == "error":
+        error = event.get("error") if isinstance(event.get("error"), dict) else event
+    elif kind == "response.failed":
+        response = event.get("response")
+        error = response.get("error") if isinstance(response, dict) else None
+    else:
+        return None
+    error = error if isinstance(error, dict) else {}
+    message = str(error.get("message") or "").strip()
+    code = str(error.get("code") or "").strip()
+    if message and code:
+        return f"{message} ({code})"
+    return message or code or "The provider reported a failure without giving a reason."
+
+
+def _cut_off_reason(event: dict) -> str | None:
+    """Why the reply stopped early, for a ``response.incomplete`` event."""
+    if event.get("type") != "response.incomplete":
+        return None
+    response = event.get("response")
+    details = response.get("incomplete_details") if isinstance(response, dict) else None
+    reason = details.get("reason") if isinstance(details, dict) else None
+    return str(reason or "no reason given").replace("_", " ")
+
+
+def _response_has_text(response: object) -> bool:
+    """True when a finished response holds any text the model wrote."""
+    if not isinstance(response, dict):
+        return False
+    for item in response.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        for part in item.get("content") or []:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "output_text"
+                and isinstance(part.get("text"), str)
+                and part["text"].strip()
+            ):
+                return True
+    return False
+
+
+def _token_claims(token: str | None) -> dict:
+    """The unverified claims of a JWT, or ``{}``. Read for account id and plan only."""
+    try:
+        payload = (token or "").split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (IndexError, ValueError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
 
 
 @dataclass(frozen=True)
@@ -86,11 +162,39 @@ class OpenAIOAuthClient(AIProvider):
         super().__init__(event_bus)
         self._access_token: str | None = None
         self._refresh_token: str | None = None
+        self._model_cache = ModelListCache(DEFAULT_MODELS, "OpenAI (Subscription)", keep_order=True)
+        self._listed: set[str] = set()
+        self._account_id = ""
+        self._plan = ""
         self._load_tokens()
+        self._note_account()
 
     @property
     def name(self) -> str:
         return "openai_oauth"
+
+    @property
+    def account_label(self) -> str:
+        return f"ChatGPT {self._plan.replace('_', ' ').title()}" if self._plan else ""
+
+    def _note_account(self) -> None:
+        """Work out which ChatGPT account and plan the tokens belong to.
+
+        Another account, or the same one on another plan, has its own
+        models: the cached list and the last account's refusals are not
+        carried over to it.
+        """
+        if not self._access_token:
+            self._plan = ""
+            self._credentials_changed()
+            return
+        claims = _token_claims(self._access_token)
+        auth = claims.get("https://api.openai.com/auth")
+        auth = auth if isinstance(auth, dict) else {}
+        account = self._account_id or auth.get("chatgpt_account_id") or claims.get("sub")
+        self._plan = str(auth.get("chatgpt_plan_type") or "")
+        if self._credentials_changed(account, self._plan):
+            self._listed = set()
 
     @property
     def display_name(self) -> str:
@@ -140,6 +244,7 @@ class OpenAIOAuthClient(AIProvider):
                 if isinstance(tokens, dict):
                     self._access_token = tokens.get("access_token")
                     self._refresh_token = tokens.get("refresh_token")
+                    self._account_id = str(tokens.get("account_id") or "")
             if self._access_token:
                 logger.info("Loaded OpenAI auth tokens")
         except Exception:
@@ -173,6 +278,7 @@ class OpenAIOAuthClient(AIProvider):
                     if data.get("refresh_token"):
                         self._refresh_token = data["refresh_token"]
                     self._save_tokens()
+                    self._note_account()  # a new token can carry a new plan
                     logger.info("Refreshed OpenAI access token")
                     return True
                 # Non-200 — log status + sanitized body so an expired
@@ -209,7 +315,11 @@ class OpenAIOAuthClient(AIProvider):
     def reload_tokens(self) -> None:
         self._access_token = None
         self._refresh_token = None
+        self._account_id = ""
+        # The sign-in may now be a different account, with other models.
+        self._model_cache.clear()
         self._load_tokens()
+        self._note_account()
 
     @staticmethod
     def run_codex_login() -> bool:
@@ -286,7 +396,60 @@ class OpenAIOAuthClient(AIProvider):
         }
 
     async def list_models(self) -> list[str]:
-        return list(DEFAULT_MODELS)
+        """The models this ChatGPT account is offered, best first.
+
+        Asked of the Codex backend, so the list follows the account's
+        plan instead of a list in this file. Falls back to
+        ``DEFAULT_MODELS`` when the backend can't be reached.
+        """
+        return await self._model_cache.get(self._fetch_models)
+
+    async def _fetch_models(self) -> list[str]:
+        if not self._access_token:
+            raise RuntimeError("Not signed in")
+        data: dict = {}
+        async with httpx.AsyncClient(timeout=30) as client:
+            for attempt in range(2):
+                resp = await client.get(
+                    CODEX_MODELS_URL,
+                    params={"client_version": _MODELS_CLIENT_VERSION},
+                    headers=self._get_headers(),
+                )
+                if resp.status_code == 401 and attempt == 0:
+                    if await self._refresh_access_token():
+                        continue
+                if resp.status_code != 200:
+                    raise HTTPStatusError(resp.status_code, resp.text)
+                data = resp.json()
+                break
+        entries = data.get("models") if isinstance(data, dict) else None
+        offered = [
+            entry
+            for entry in entries or []
+            # "hide" marks internal and retired models the backend still
+            # serves to old clients; they are not meant to be picked.
+            if isinstance(entry, dict) and entry.get("slug") and entry.get("visibility") == "list"
+        ]
+        offered.sort(key=lambda entry: entry.get("priority") or 0)
+        for entry in offered:
+            modalities = entry.get("input_modalities")
+            model_catalog.learn(
+                entry["slug"],
+                name=str(entry.get("display_name") or ""),
+                desc=str(entry.get("description") or ""),
+                vision="image" in modalities if isinstance(modalities, list) else None,
+                # Every model this backend offers is an agentic one.
+                tools=True,
+            )
+        self._listed = {entry["slug"] for entry in offered}
+        return [entry["slug"] for entry in offered]
+
+    def is_featured(self, model_id: str) -> bool | None:
+        # Every model the account's own list offers is current; saying
+        # so keeps the backend's best-first order in the picker.
+        if self._model_cache.verified and model_id in self._listed:
+            return True
+        return None
 
     async def stream_chat(
         self,
@@ -298,10 +461,7 @@ class OpenAIOAuthClient(AIProvider):
         system_prompt: str | None = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         if not self._access_token:
-            yield StreamChunk(
-                delta_content="\n\n**Error:** Not logged in. "
-                "Run 'Sign in with ChatGPT' in Settings."
-            )
+            yield self._handle_stream_error("Not signed in")
             return
 
         input_messages = []
@@ -457,6 +617,7 @@ class OpenAIOAuthClient(AIProvider):
         #   - "rate_limited": the last attempt returned 429
         #   - "connection": the last attempt raised a httpx network error
         last_failure: str | None = None
+        last_error: BaseException | None = None
 
         for attempt in range(max_retries):
             try:
@@ -476,44 +637,37 @@ class OpenAIOAuthClient(AIProvider):
                             if not refresh_attempted and await self._refresh_access_token():
                                 refresh_attempted = True
                                 continue
-                            yield StreamChunk(
-                                delta_content="\n\n**Error:** Session expired. "
-                                "Please sign in again via Settings."
-                            )
+                            yield self._handle_stream_error(HTTPStatusError(401, "Session expired"))
                             return
 
-                        if resp.status_code == 429:
-                            last_failure = "rate_limited"
-                            # Don't sleep on the final attempt — we'd
-                            # just wait then immediately fall through to
-                            # the all-retries-exhausted error, wasting
-                            # the user's time.
-                            if attempt < max_retries - 1:
-                                wait = 5 * (attempt + 1)
-                                logger.warning("Rate limited, retrying in %ds...", wait)
-                                await asyncio.sleep(wait)
-                            continue
-
                         if resp.status_code != 200:
-                            # Never expose raw backend response to the UI
-                            body = await resp.aread()
+                            body = (await resp.aread()).decode(errors="replace")
+                            failure = HTTPStatusError(resp.status_code, body)
+                            error = self._classify(failure, model=model)
+                            if error.kind is ErrorKind.RATE_LIMIT:
+                                # Too many requests for the moment: worth
+                                # another try. A used-up plan allowance also
+                                # arrives as a 429, but waiting a few seconds
+                                # won't help that, so it is reported at once.
+                                last_failure = "rate_limited"
+                                last_error = failure
+                                # Don't sleep on the final attempt — we'd
+                                # just wait then immediately fall through to
+                                # the all-retries-exhausted error, wasting
+                                # the user's time.
+                                if attempt < max_retries - 1:
+                                    wait = 5 * (attempt + 1)
+                                    logger.warning("Rate limited, retrying in %ds...", wait)
+                                    await asyncio.sleep(wait)
+                                continue
+                            # The body goes to the log in full; the chat
+                            # gets the provider's one-line reason at most.
                             logger.error(
                                 "OpenAI API error %d: %s",
                                 resp.status_code,
-                                sanitize_error(body.decode(errors="replace")[:500]),
+                                sanitize_error(body[:500]),
                             )
-                            status = resp.status_code
-                            if status == 403:
-                                user_msg = "Access denied. Check your subscription status."
-                            elif status == 422:
-                                user_msg = (
-                                    "Invalid request. The model may not support this operation."
-                                )
-                            elif 500 <= status < 600:
-                                user_msg = "Provider server error. Please try again later."
-                            else:
-                                user_msg = f"Provider returned HTTP {status}. See logs for details."
-                            yield StreamChunk(delta_content=f"\n\n**Error:** {user_msg}")
+                            yield self._report_error(error, model=model)
                             return
 
                         # Track unique tool call indices by call_id so
@@ -533,6 +687,10 @@ class OpenAIOAuthClient(AIProvider):
                         # breaks JSON parsing on the tool call.
                         call_id_args_emitted: set[str] = set()
                         next_tool_idx = 0
+                        # Whether the model produced anything, and whether
+                        # the backend said the response was finished.
+                        answered = False
+                        completed = False
 
                         async for line in resp.aiter_lines():
                             if not line or line.startswith("event:"):
@@ -544,7 +702,32 @@ class OpenAIOAuthClient(AIProvider):
                             except json.JSONDecodeError:
                                 continue
 
+                            if not isinstance(data, dict):
+                                continue
                             event_type = data.get("type", "")
+                            # A 200 can still fail: the reason comes as an
+                            # event. Without this the reply just stopped,
+                            # empty, with nothing to say why.
+                            failure = _stream_failure(data)
+                            if failure:
+                                yield self._handle_stream_error(StreamFailed(failure), model=model)
+                                return
+                            cut_off = _cut_off_reason(data)
+                            if cut_off:
+                                note = (
+                                    f"\n\n*The reply was cut off before it finished ({cut_off}).*"
+                                )
+                                # Not a whole reply: nothing it asked
+                                # for or proposed is acted on.
+                                filtered = "content filter" in cut_off
+                                yield StreamChunk(
+                                    delta_content=note,
+                                    finish_reason="content_filter" if filtered else "length",
+                                )
+                                completed = True
+                                continue
+                            if event_type.startswith("response.output_item"):
+                                answered = True
                             # Log tool-related events for debugging
                             if "function_call" in event_type or "output_item" in event_type:
                                 logger.debug(
@@ -555,6 +738,7 @@ class OpenAIOAuthClient(AIProvider):
                             if event_type == "response.output_text.delta":
                                 delta = data.get("delta", "")
                                 if delta:
+                                    answered = True
                                     self._event_bus.emit(EVT_AI_STREAM_CHUNK, content=delta)
                                     yield StreamChunk(delta_content=delta)
 
@@ -692,16 +876,19 @@ class OpenAIOAuthClient(AIProvider):
                                         call_id_to_idx[call_key] = next_tool_idx
                                         next_tool_idx += 1
                                     tidx = call_id_to_idx[call_key]
-                                    # Two cases, both must yield ``finish_reason``
-                                    # so the agent loop sees the tool-call
-                                    # completion signal:
+                                    # Two cases:
                                     # - args NOT yet emitted → emit them now
                                     #   from the item payload (last-resort
                                     #   fallback when no delta and no
                                     #   ``arguments.done`` arrived)
-                                    # - args already emitted → emit an empty
-                                    #   args chunk just to carry the
-                                    #   finish_reason without duplicating
+                                    # - args already emitted → an empty
+                                    #   args chunk, duplicating nothing
+                                    # The completion signal the agent loop
+                                    # runs tools on is not given here: this
+                                    # call is whole, but the response is
+                                    # not over, and may yet fail or be cut
+                                    # off. It comes with
+                                    # ``response.completed`` below.
                                     if call_key not in call_id_args_emitted:
                                         call_id_args_emitted.add(call_key)
                                         args_payload = item.get("arguments", "")
@@ -718,11 +905,21 @@ class OpenAIOAuthClient(AIProvider):
                                                 },
                                             }
                                         ],
-                                        finish_reason="tool_calls",
                                     )
 
                             elif event_type == "response.completed":
-                                usage = data.get("response", {}).get("usage", {})
+                                completed = True
+                                response = data.get("response")
+                                response = response if isinstance(response, dict) else {}
+                                if response.get("status", "completed") == "completed":
+                                    # The response ended whole. If it
+                                    # asked for tools, now they may run;
+                                    # if not, this is what says its text
+                                    # is all there.
+                                    yield StreamChunk(
+                                        finish_reason="tool_calls" if call_id_to_idx else "stop"
+                                    )
+                                usage = response.get("usage") or {}
                                 if usage:
                                     yield StreamChunk(
                                         usage={
@@ -731,6 +928,12 @@ class OpenAIOAuthClient(AIProvider):
                                             "total_tokens": usage.get("total_tokens", 0),
                                         }
                                     )
+
+                        if not answered and not completed:
+                            # Accepted, then nothing: not a reply.
+                            failure = StreamFailed("The reply ended before the model answered.")
+                            yield self._handle_stream_error(failure, model=model)
+                            return
 
                 self._event_bus.emit(EVT_AI_STREAM_DONE)
                 return  # Success — exit retry loop
@@ -743,6 +946,7 @@ class OpenAIOAuthClient(AIProvider):
                 httpx.RemoteProtocolError,
             ) as e:
                 last_failure = "connection"
+                last_error = e
                 if attempt < max_retries - 1:
                     wait = 3 * (attempt + 1)
                     logger.warning(
@@ -757,79 +961,97 @@ class OpenAIOAuthClient(AIProvider):
                     logger.error("All %d connection attempts failed", max_retries)
 
             except Exception as e:
-                error_msg = sanitize_error(str(e))
-                logger.exception("OpenAI subscription streaming error")
-                self._event_bus.emit(EVT_AI_ERROR, error=error_msg)
-                yield StreamChunk(delta_content=f"\n\n**Error:** {error_msg}")
+                yield self._handle_stream_error(e, model=model)
                 return
 
-        # All retries exhausted. The error message reflects the cause
-        # of the LAST failure, not whatever happened earlier in the
-        # sequence — this matches what the user will hit if they retry
-        # immediately.
-        if last_failure == "rate_limited":
-            error_msg = (
-                f"Rate limited after {max_retries} attempts. "
-                "Wait a moment before trying again, or reduce request frequency."
-            )
-        else:
-            error_msg = (
-                f"Connection timed out after {max_retries} attempts. "
-                "Check your internet connection or try again."
-            )
-        self._event_bus.emit(EVT_AI_ERROR, error=error_msg)
-        yield StreamChunk(delta_content=f"\n\n**Error:** {error_msg}")
+        # All retries exhausted. The message reflects the cause of the
+        # LAST failure, not whatever happened earlier in the sequence —
+        # this matches what the user will hit if they retry immediately.
+        logger.warning("Giving up after %d attempts (%s)", max_retries, last_failure)
+        yield self._handle_stream_error(last_error or "connection error", model=model)
+
+    async def _probe_chat(self, model: str) -> None:
+        if not self._access_token:
+            raise RuntimeError("Not signed in")
+        payload = {
+            "model": model,
+            "instructions": "Be brief.",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": PROBE_PROMPT}]}],
+            "store": False,
+            "stream": True,
+        }
+        async with httpx.AsyncClient(timeout=60) as client:
+            for attempt in range(2):
+                async with client.stream(
+                    "POST", CODEX_RESPONSES_URL, headers=self._get_headers(), json=payload
+                ) as resp:
+                    if resp.status_code == 200:
+                        # 200 only means the request was accepted. Quota,
+                        # model and server failures arrive inside the
+                        # stream, including after the first text delta.
+                        await self._await_reply(resp)
+                        return
+                    if resp.status_code == 401 and attempt == 0:
+                        if await self._refresh_access_token():
+                            continue
+                    body = (await resp.aread()).decode(errors="replace")
+                    raise HTTPStatusError(resp.status_code, body)
+
+    @staticmethod
+    async def _await_reply(resp: httpx.Response) -> None:
+        """Require both nonblank text and a successful end to the probe."""
+        answered = False
+        async for line in resp.aiter_lines():
+            if not line.startswith("data: "):
+                continue
+            try:
+                event = json.loads(line[6:])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            failure = _stream_failure(event)
+            if failure:
+                raise StreamFailed(failure)
+            cut_off = _cut_off_reason(event)
+            if cut_off:
+                raise StreamFailed(f"The reply was cut off before the model answered ({cut_off}).")
+            kind = event.get("type", "")
+            if kind in ("response.output_text.delta", "response.output_text.done"):
+                text = event.get("delta" if kind.endswith(".delta") else "text")
+                if isinstance(text, str) and text.strip():
+                    answered = True
+            if kind == "response.completed":
+                response = event.get("response")
+                if (
+                    isinstance(response, dict)
+                    and response.get("status", "completed") != "completed"
+                ):
+                    raise StreamFailed("The provider did not complete the reply.")
+                if answered or _response_has_text(response):
+                    return
+                raise StreamFailed("The model finished without writing a reply.")
+        if answered:
+            raise StreamFailed("The stream ended before the reply was complete.")
+        raise StreamFailed("The reply ended before the model answered.")
 
     async def test_connection(self) -> tuple[bool, str]:
+        """Is the ChatGPT sign-in accepted? (No chat request is made.)
+
+        Asks the backend for the account's model list, which needs a
+        valid session and costs nothing. An expired access token is
+        refreshed on the way. Whether a model actually answers is
+        ``check_health``'s question.
+        """
         if not self._access_token:
-            return False, "Not logged in"
-        # Try once, refresh-and-retry once on 401. Without the refresh
-        # path the Settings UI would report "connection failed" for any
-        # user whose access token expired even though streaming would
-        # have succeeded after a quick refresh.
-        #
-        # Explicit flag instead of ``for x in (False, True)`` so the
-        # control flow is obvious: at most two attempts, and the
-        # second is only reached after a successful refresh.
-        refresh_attempted = False
-        for _attempt in range(2):
-            try:
-                async with httpx.AsyncClient(timeout=60) as client:
-                    async with client.stream(
-                        "POST",
-                        CODEX_RESPONSES_URL,
-                        headers=self._get_headers(),
-                        json={
-                            "model": "gpt-5.5",
-                            "instructions": "Be brief.",
-                            "input": [
-                                {
-                                    "role": "user",
-                                    "content": [{"type": "input_text", "text": "Say ok"}],
-                                }
-                            ],
-                            "store": False,
-                            "stream": True,
-                        },
-                    ) as resp:
-                        if resp.status_code == 200:
-                            return True, "Connected via ChatGPT subscription"
-                        if resp.status_code == 401 and not refresh_attempted:
-                            refresh_attempted = True
-                            if await self._refresh_access_token():
-                                continue  # retry once with fresh token
-                            return False, "Session expired. Please sign in again."
-                        body = await resp.aread()
-                        logger.error(
-                            "OpenAI test_connection failed %d: %s",
-                            resp.status_code,
-                            sanitize_error(body.decode(errors="replace")[:500]),
-                        )
-                        return False, f"HTTP {resp.status_code}: Connection test failed"
-            except Exception as e:
-                return False, sanitize_error(str(e))
-        # Fall-through: refresh succeeded once but the retry still 401'd.
-        return False, "Session expired. Please sign in again."
+            return False, "Not signed in"
+
+        async def _list() -> None:
+            self._model_cache.clear()
+            await self._fetch_models()
+
+        ok, message = await self._test_connection_via_list(_list)
+        return ok, "Signed in with ChatGPT" if ok else message
 
     def logout(self, clear_disk: bool = True) -> str:
         """Clear tokens from memory and optionally from disk.
@@ -847,6 +1069,8 @@ class OpenAIOAuthClient(AIProvider):
         """
         self._access_token = None
         self._refresh_token = None
+        self._account_id = ""
+        self._note_account()
 
         if clear_disk and CODEX_AUTH_FILE.exists():
             try:

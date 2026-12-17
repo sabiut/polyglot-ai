@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from polyglot_ai.core.ai.models import StreamChunk
 from polyglot_ai.core.ai.plan_executor import (
     EVT_PLAN_DONE,
@@ -211,3 +213,116 @@ async def test_read_only_aws_call_in_a_plan_is_not_sent_for_approval():
         await _executor(provider, registry).execute(_plan(), on_tool_approval=on_tool_approval)
         assert [json.loads(a)["command"] for _, a in registry.executed] == [command]
     assert asked == ["lambda delete-function --function-name f"]
+
+
+async def test_a_tool_call_from_a_reply_that_failed_is_not_run():
+    """The reply asked for a tool, then ended in an error: nothing may run."""
+    from polyglot_ai.core.ai.models import FINISH_ERROR
+
+    tool_call = {"index": 0, "id": "call_1"}
+    tool_call["function"] = {"name": "file_write", "arguments": '{"path": "a.py"}'}
+    failed_turn = [
+        StreamChunk(tool_calls=[tool_call]),
+        StreamChunk(delta_content="**Rate limited**", finish_reason=FINISH_ERROR),
+    ]
+    provider = FakeProvider([failed_turn, _text_turn()])
+    registry = FakeRegistry()
+    plan = _plan()
+
+    await _executor(provider, registry).execute(plan)
+
+    assert registry.executed == []
+    # The step failed and the plan stopped there, instead of taking the
+    # error for the step's result and moving on.
+    assert plan.steps[0].status == PlanStepStatus.FAILED
+    assert "Rate limited" in plan.steps[0].result
+    assert plan.status == PlanStatus.PAUSED
+
+
+@pytest.mark.parametrize(
+    ("ending", "why"),
+    [
+        ([StreamChunk(finish_reason="length")], "ran out of output tokens"),
+        ([StreamChunk(finish_reason="content_filter")], "content filter"),
+        ([], "without saying it was complete"),
+        ([StreamChunk(finish_reason="stop")], "without finishing the request"),
+    ],
+)
+async def test_a_tool_call_from_a_reply_that_did_not_finish_pauses_the_plan(ending, why):
+    """Out of tokens, filtered, or simply stopped: the step is not done."""
+    asked = _tool_call_turn('{"path": "a.py"}', call_id="call_1")[:1]
+    provider = FakeProvider([asked + ending, _text_turn()])
+    registry = FakeRegistry()
+    plan = _plan()
+
+    await _executor(provider, registry).execute(plan)
+
+    assert registry.executed == []
+    assert plan.steps[0].status == PlanStepStatus.FAILED
+    assert why in plan.steps[0].result
+    assert plan.status == PlanStatus.PAUSED
+
+
+@pytest.mark.parametrize("ending", ["length", "max_tokens", "content_filter"])
+async def test_a_step_whose_reply_was_cut_short_is_not_marked_complete(ending):
+    """No tool asked for, but the reply never reached its end."""
+    cut = [StreamChunk(delta_content="First I will"), StreamChunk(finish_reason=ending)]
+    plan = _plan()
+
+    await _executor(FakeProvider([cut]), FakeRegistry()).execute(plan)
+
+    assert plan.steps[0].status == PlanStepStatus.FAILED
+    assert "cut short" in plan.steps[0].result
+    assert plan.status == PlanStatus.PAUSED
+
+
+async def test_a_whole_reply_still_completes_the_step():
+    provider = FakeProvider([_tool_call_turn('{"path": "a.py"}', call_id="call_1"), _text_turn()])
+    registry = FakeRegistry()
+    plan = _plan()
+
+    await _executor(provider, registry).execute(plan)
+
+    assert [name for name, _ in registry.executed] == ["file_write"]
+    assert plan.steps[0].status == PlanStepStatus.COMPLETED
+    assert plan.status == PlanStatus.COMPLETED
+
+
+async def test_a_text_reply_interrupted_before_its_end_pauses_the_plan():
+    """No tool, no error, and no word that it was finished: not a result."""
+    interrupted = [StreamChunk(delta_content="First I will")]
+    plan = _plan()
+
+    await _executor(FakeProvider([interrupted]), FakeRegistry()).execute(plan)
+
+    assert plan.steps[0].status == PlanStepStatus.FAILED
+    assert "ended without saying it was complete" in plan.steps[0].result
+    assert plan.status == PlanStatus.PAUSED
+
+
+async def test_a_text_reply_that_ended_whole_completes_the_step():
+    plan = _plan()
+
+    await _executor(FakeProvider([_text_turn("All done.")]), FakeRegistry()).execute(plan)
+
+    assert plan.steps[0].status == PlanStepStatus.COMPLETED
+    assert plan.steps[0].result == "All done."
+    assert plan.status == PlanStatus.COMPLETED
+
+
+@pytest.mark.parametrize("raw", ['{"panel":"docker"}{"panel":"database"}', '{"panel":"database"}'])
+async def test_plan_cannot_read_database_without_approval(raw):
+    from polyglot_ai.core.ai.tools import ToolRegistry
+    from polyglot_ai.core import panel_state
+
+    reads = []
+    panel_state.set_panel_reader("database", "Database", lambda: reads.append(True) or "private")
+    try:
+        turn = _tool_call_turn(raw)
+        turn[0].tool_calls[0]["function"]["name"] = "panel_read"
+        plan = _plan()
+        await _executor(FakeProvider([turn, _text_turn()]), ToolRegistry()).execute(plan)
+        assert not reads
+        assert plan.status == PlanStatus.PAUSED
+    finally:
+        panel_state.set_panel_reader("database", "Database", None)

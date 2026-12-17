@@ -143,7 +143,64 @@ auto-activates on `cd` thanks to the included `.envrc`.
    - Anthropic API key
    - Google AI API key
    - DeepSeek API key
-3. Or sign in with your existing subscription (OpenAI/Claude)
+3. Or sign in with your existing subscription (OpenAI/Claude) or Google account (Gemini)
+
+For Claude subscription chat, install an up-to-date Claude Code CLI and use
+**Sign in with Claude**. Select **Claude (Subscription)** in the model picker;
+it lists the models your plan includes. Replies stream in as they are written.
+Plan mode, Agent mode, web search and the file, shell and git tools all work
+on this route: Claude Code is shown Polyglot's tools but runs none of them.
+When the model asks for one, Polyglot runs it itself, with the same approvals
+as for any other model, and Claude Code's own tools, settings, skills and MCP
+servers stay switched off. Image attachments are the one thing this route
+can't take; for those, select the separately billed **Anthropic** API-key
+entry. Disconnecting in Polyglot leaves Claude Code signed in.
+
+For Gemini on a Google account (free, Google AI Plus, Pro or Ultra), use
+**Sign in with Google**. It runs through Google's Antigravity CLI; if that isn't
+installed the button offers to install it for you: it downloads Google's
+install script in full over HTTPS, checks the file format, then runs it.
+For manual installation, follow the [terminal instructions](wiki/Troubleshooting-FAQ.md#sign-in-with-google-says-the-antigravity-cli-is-not-found).
+Select **Gemini (Google account)** in the model
+picker. Plan mode, Agent mode, web search and the file, shell and git tools work
+on this route too; image attachments are the one thing it can't take. The CLI
+runs in a sandbox, which needs Bubblewrap and
+xdg-dbus-proxy. The `.deb` and `.rpm` packages install both; with the AppImage
+or a pip install, add them yourself (`sudo apt install bubblewrap xdg-dbus-proxy`
+on Debian or Ubuntu).
+
+What the sandboxed CLI can reach: Google over the network, the desktop keyring
+through a filtered proxy (that is where your Google sign-in is held), and one
+read-only marker file from `~/.gemini` that tells it a sign-in exists. It gets a
+temporary home, no project folder, and nothing from your real home that it can
+write to. Tool permissions are denied, Polyglot's own tools included: the CLI is
+only told that they exist (by a listing on a local port, open for the length of
+the request and answering only that request's token). When the model asks for
+one, the CLI refuses as it refuses everything else; Polyglot reads the refused
+request from the CLI's output, stops the CLI, and runs the tool itself with the
+same approvals as for any other model. Because its home is temporary, chats sent
+this way are not added to Antigravity's own history (`agy conversations list`),
+and the CLI's logs and cache for the run are discarded when it exits. Google
+still receives the conversation, as with any provider.
+
+Hidden-model records are kept per Google account. The account is read from
+`agy login --status`; only a hash of the address is stored. If your system
+cannot start the sandbox, use the Google API-key entry. That entry also
+supports tool calls and images.
+
+**Settings → AI → Project context** controls automatic source selection.
+Use Smart for normal work, Minimal for the editor, Deep for related modules
+or Off to omit automatic project data. Deep combines code search with
+local MiniLM embeddings. Its first use downloads about 24 MB of verified
+model files from Hugging Face. No code or queries are sent for embedding.
+Search continues while the neural index builds in the background. Click **Context** beside the model
+to inspect the previous request's estimated input and files. With a draft
+in the input, expand the details to preview automatic context locally.
+
+**Settings → Accounts → Connection Status** shows every provider that is set
+up, the plan and how many models the account has, and a **Check** button that
+signs in and sends one short test message, so "signed in" and "chat works" are
+reported separately.
 
 ## Requirements
 

@@ -46,6 +46,12 @@ _last_arduino_state: dict[str, Any] | None = None
 _terminal_reader: Callable[[], str | None] | None = None
 # (profile, region) selected in the AWS panel, once it has loaded.
 _aws_context: tuple[str, str] | None = None
+# What each panel is showing, read when the AI asks: key -> (title,
+# reader). Readers, like the terminal's, because a panel changes all
+# the time and is asked about rarely.
+_panel_readers: dict[str, tuple[str, Callable[[], str | None]]] = {}
+# Says which of those panels the user has in front, if any.
+_front_panel: Callable[[], str | None] | None = None
 
 
 def set_last_review(snapshot: dict[str, Any] | None) -> None:
@@ -152,10 +158,57 @@ def get_aws_context() -> tuple[str, str] | None:
         return _aws_context
 
 
+def set_panel_reader(key: str, title: str, reader: Callable[[], str | None] | None) -> None:
+    """Make a panel readable by the AI, or (``reader=None``) stop it being so.
+
+    ``reader`` returns what the panel is showing as plain text. Like the
+    terminal's, it is called on the GUI thread when the AI asks.
+    """
+    with _lock:
+        if reader is None:
+            _panel_readers.pop(key, None)
+        else:
+            _panel_readers[key] = (title, reader)
+
+
+def panels() -> dict[str, str]:
+    """The readable panels, ``key -> title``, in the order they were added."""
+    with _lock:
+        return {key: title for key, (title, _reader) in _panel_readers.items()}
+
+
+def read_panel(key: str) -> str | None:
+    """What panel ``key`` is showing, or ``None`` if there is no such panel."""
+    with _lock:
+        entry = _panel_readers.get(key)
+    if entry is None:
+        return None
+    return entry[1]() or ""
+
+
+def set_front_panel(finder: Callable[[], str | None] | None) -> None:
+    """Register how to tell which panel the user has in front."""
+    global _front_panel
+    with _lock:
+        _front_panel = finder
+
+
+def front_panel() -> str | None:
+    """The key of the readable panel in front, or ``None``."""
+    with _lock:
+        finder = _front_panel
+        known = set(_panel_readers)
+    key = finder() if finder is not None else None
+    return key if key in known else None
+
+
 def clear() -> None:
     """Reset all panel state. Primarily used by tests."""
     global _last_review, _last_workflow_run, _last_arduino_state, _terminal_reader, _aws_context
+    global _front_panel
     with _lock:
+        _panel_readers.clear()
+        _front_panel = None
         _aws_context = None
         _last_review = None
         _last_workflow_run = None

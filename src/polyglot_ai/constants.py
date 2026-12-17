@@ -52,6 +52,9 @@ COMMAND_TIMEOUT = 30  # seconds
 EVT_AI_STREAM_CHUNK = "ai:stream_chunk"
 EVT_AI_STREAM_DONE = "ai:stream_done"
 EVT_AI_ERROR = "ai:error"
+# The set of models on offer changed: a provider signed in or out, or a
+# model turned out not to be on the account.
+EVT_AI_MODELS_CHANGED = "ai:models_changed"
 
 # Event names — Files
 EVT_FILE_SAVED = "file:saved"

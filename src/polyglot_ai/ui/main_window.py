@@ -245,6 +245,8 @@ class MainWindow(QMainWindow):
         self._sidebar_normal_sizes: list[int] | None = None
         self._test_panel.expand_requested.connect(self._on_test_panel_expand_requested)
 
+        self._let_the_ai_read_panels()
+
         central_layout.addWidget(self._main_splitter)
         self.setCentralWidget(central)
 
@@ -340,6 +342,40 @@ class MainWindow(QMainWindow):
             self._sidebar_stack.show()
             self._sidebar_visible = True
             self._last_sidebar_view = view_name
+
+    def _let_the_ai_read_panels(self) -> None:
+        """Make each panel's contents available to the AI's ``panel_read`` tool.
+
+        The keys of the side panels are the activity bar's view names,
+        which is how the one in front is told. The terminal has its own
+        tool and the editor's file goes with each message already.
+        """
+        from polyglot_ai.core import panel_state
+        from polyglot_ai.ui.panel_text import describe
+
+        readable = {
+            "files": ("Files", self._file_explorer),
+            "search": ("Search", self._search_panel),
+            "git": ("Git", self._git_panel),
+            "mcp": ("MCP servers", self._mcp_sidebar),
+            "database": ("Database", self._database_panel),
+            "docker": ("Docker", self._docker_panel),
+            "kubernetes": ("Kubernetes", self._k8s_panel),
+            "tests": ("Tests", self._test_panel),
+            "tasks": ("Tasks", self._tasks_panel),
+            "today": ("Today", self._today_panel),
+            "aws": ("AWS", self._aws_panel),
+            "plan": ("Plan", self._plan_panel),
+            "changes": ("Changes", self._changeset_panel),
+            "review": ("Review", self._review_panel),
+            "usage": ("Usage", self._usage_panel),
+            "cicd": ("CI/CD", self._cicd_panel),
+        }
+        for key, (title, panel) in readable.items():
+            panel_state.set_panel_reader(key, title, lambda panel=panel: describe(panel))
+        panel_state.set_front_panel(
+            lambda: self._last_sidebar_view if self._sidebar_visible else None
+        )
 
     def _on_test_panel_expand_requested(self) -> None:
         """Toggle the sidebar between its normal width and an expanded one.
@@ -835,7 +871,7 @@ class MainWindow(QMainWindow):
         self._action_open_file.triggered.connect(lambda: self._editor_panel.open_file())
         self._action_save.triggered.connect(self._editor_panel.save_current)
         self._action_save_all.triggered.connect(self._editor_panel.save_all)
-        self._action_find.triggered.connect(lambda: self._editor_panel.show_find_bar(replace=False))
+        self._action_find.triggered.connect(self._forward_find)
         self._action_replace.triggered.connect(
             lambda: self._editor_panel.show_find_bar(replace=True)
         )
@@ -846,6 +882,7 @@ class MainWindow(QMainWindow):
 
         # Wire file explorer double-click to open file in editor
         self._file_explorer.on_file_double_clicked = self._editor_panel.open_file
+        self._file_explorer.folders_changed.connect(self._chat_panel.refresh_project_files)
 
         # Wire search panel to open files
         self._search_panel.on_file_selected = self._editor_panel.open_file
@@ -891,6 +928,14 @@ class MainWindow(QMainWindow):
         pty = getattr(term, "_pty", None)
         if pty is not None and getattr(pty, "is_running", False):
             pty.write(data)
+
+    def _forward_find(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        if self._chat_panel.isAncestorOf(QApplication.focusWidget()):
+            self._chat_panel.open_transcript_search()
+        else:
+            self._editor_panel.show_find_bar(replace=False)
 
     def _forward_undo(self) -> None:
         # Ctrl+Z in a terminal sends SIGTSTP (suspend foreground job).

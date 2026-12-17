@@ -123,3 +123,85 @@ class TestSorting:
             "gpt-10",
             "gpt-9",
         ]
+
+
+class TestProviderLimits:
+    """What a provider can't do applies whatever the model can."""
+
+    def test_no_sign_in_is_text_only(self):
+        for provider in ("gemini_oauth", "claude_oauth", "anthropic", "openai_oauth"):
+            assert not catalog.is_text_only(provider)
+
+    def test_one_that_passes_on_neither_tools_nor_images_would_be(self, monkeypatch):
+        monkeypatch.setitem(catalog._PROVIDER_LIMITS, "some_cli", frozenset({"tools", "vision"}))
+
+        assert catalog.is_text_only("some_cli")
+        assert catalog.supports_tools("some_cli:any-model") is False
+        assert catalog.supports_tools("any-model", "some_cli") is False
+
+    def test_the_cli_sign_ins_have_tools_but_not_images(self):
+        assert catalog.provider_limits("claude_oauth") == {"vision"}
+        assert catalog.provider_limits("gemini_oauth") == {"vision"}
+
+    def test_the_same_model_differs_by_how_it_is_reached(self):
+        by_key = catalog.capabilities("anthropic:claude-opus-4-8")
+        by_plan = catalog.capabilities("claude_oauth:claude-opus-4-8")
+
+        assert (by_key["vision"], by_key["tools"]) == (True, True)
+        assert (by_plan["vision"], by_plan["tools"]) == (False, True)
+        # What isn't about the route is unchanged.
+        assert by_plan["reasoning"] is True
+
+    def test_which_sign_ins_another_programs_cli_answers_for(self):
+        assert catalog.runs_through_cli("claude_oauth")
+        assert catalog.runs_through_cli("gemini_oauth")
+        assert not catalog.runs_through_cli("openai_oauth")
+        assert not catalog.runs_through_cli("anthropic")
+
+    def test_the_provider_can_be_given_separately(self):
+        assert catalog.capabilities("claude-opus-4-8", "claude_oauth")["vision"] is False
+        assert catalog.capabilities("claude-opus-4-8")["vision"] is True
+
+
+class TestSendingTools:
+    """``supports_tools`` decides what is sent; it must not starve a new model."""
+
+    def test_a_model_the_table_has_never_heard_of_still_gets_tools(self):
+        assert catalog.capabilities("anthropic:claude-opus-9")["tools"] is False  # not advertised
+        assert catalog.supports_tools("anthropic:claude-opus-9") is True  # but sent
+
+    def test_a_model_known_not_to_call_tools_gets_none(self):
+        assert catalog.supports_tools("google:gemini-3.1-flash-lite-preview") is False
+
+    def test_the_cli_sign_ins_get_them_like_the_api_does(self):
+        assert catalog.supports_tools("claude_oauth:claude-opus-4-8") is True
+        assert catalog.supports_tools("claude-opus-9", "claude_oauth") is True
+        assert catalog.supports_tools("gemini_oauth:gemini-4-hydrogen-high") is True
+        assert catalog.supports_tools("gemini-9", "gemini_oauth") is True
+
+
+class TestLearnedModels:
+    """Names and abilities a provider reported for models missing from the table."""
+
+    def test_a_learned_model_has_a_name_and_description(self):
+        catalog.learn("gpt-7-nova", name="GPT-7 Nova", desc="The newest one", vision=True)
+
+        assert catalog.display_name("openai_oauth:gpt-7-nova") == "GPT-7 Nova"
+        assert catalog.description("gpt-7-nova") == "The newest one"
+        assert catalog.capabilities("gpt-7-nova")["vision"] is True
+
+    def test_the_table_wins_for_a_model_it_lists(self):
+        catalog.learn("claude-opus-4-8", name="Something Else", desc="x", vision=False)
+
+        assert catalog.display_name("claude-opus-4-8") == "Claude Opus 4.8"
+        assert catalog.capabilities("claude-opus-4-8")["vision"] is True
+
+    def test_an_unknown_model_without_details_is_still_its_raw_id(self):
+        assert catalog.display_name("mystery-1") == "mystery-1"
+        assert catalog.description("mystery-1") == ""
+
+    def test_the_cheapest_priced_model_is_found(self):
+        assert catalog.cheapest(["claude-opus-4-8", "mystery-1", "claude-sonnet-4-6"]) == (
+            "claude-sonnet-4-6"
+        )
+        assert catalog.cheapest(["mystery-1"]) is None

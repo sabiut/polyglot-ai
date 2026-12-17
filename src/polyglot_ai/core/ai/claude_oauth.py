@@ -1,57 +1,113 @@
-"""Claude OAuth provider — uses Claude subscription via Claude Code credentials.
+"""Claude subscription chat through the user's installed Claude Code CLI.
 
-Reads tokens from ~/.claude/.credentials.json (created by `claude login`).
-Uses the standard Anthropic Messages API with auth_token authentication.
+Claude Code owns the sign-in: it stores and refreshes the credentials,
+and this module never reads them. It asks the CLI three things:
+
+* ``claude auth status``: is a Claude subscription signed in?
+* an ``initialize`` request: which models does this account have?
+  (answered locally by the CLI, no chat request is made)
+* ``claude --print``: answer this conversation, streamed as it is written.
+
+The CLI is started with its own tools switched off, in an empty
+directory, so by itself it can only reply in text.
+
+Polyglot AI's tools (Plan, Agent, web search, files, the shell) reach
+the model without the CLI ever running one. The CLI is shown their
+definitions (see ``claude_tool_bridge``); when the model asks for one,
+the request is read from the CLI's output, the CLI is stopped, and the
+call goes to the chat like any other provider's. The chat runs it, with
+its own approvals, and asks again with the result in the conversation.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import logging
+import os
+import re
 import shutil
 import subprocess
-import time
+import sys
+import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncGenerator
+from typing import AsyncGenerator
 
-if TYPE_CHECKING:
-    from anthropic import AsyncAnthropic
-
-# ``anthropic`` is imported where it's used: this module loads at
-# every startup (to check for subscription credentials) and the SDK
-# import alone costs ~0.5 s.
-from polyglot_ai.constants import (
-    EVT_AI_ERROR,
-    EVT_AI_STREAM_CHUNK,
-    EVT_AI_STREAM_DONE,
-)
+from polyglot_ai.constants import DATA_DIR
+from polyglot_ai.core.ai import claude_tool_bridge as bridge
 from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.models import StreamChunk
-from polyglot_ai.core.ai.provider import AIProvider
+from polyglot_ai.core.ai.provider import PROBE_PROMPT, AIProvider, ModelListCache
 from polyglot_ai.core.bridge import EventBus
 
 logger = logging.getLogger(__name__)
-
-CLAUDE_CREDENTIALS_FILE = Path.home() / ".claude" / ".credentials.json"
-_MODEL_CACHE_TTL = 300  # seconds — cache model list for 5 minutes
-
+_DISABLED = DATA_DIR / "claude-disconnected"
+# Shown only when the CLI can't say which models the account has (an
+# older Claude Code). The CLI's own answer is used whenever it gives one.
 DEFAULT_MODELS = model_catalog.default_models("anthropic")
 
+# Give up when the CLI has printed nothing for this long.
+_IDLE_TIMEOUT = 180
+_DISCOVERY_TIMEOUT = 30
+# One line of the CLI's output can carry the whole reply.
+_LINE_LIMIT = 32 * 1024 * 1024
 
-def _is_oauth_unsupported_error(error_text: str) -> bool:
-    """Detect Anthropic's specific 'OAuth not supported' rejection.
+# What makes the CLI a plain chat endpoint: no customisations, none of
+# its own tools, no MCP servers, nothing written to its session history.
+_CHAT_ONLY = (
+    "--print",
+    "--safe-mode",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+)
+# The same, for a request that offers Polyglot AI's tools. Safe mode
+# would switch off the server that lists them, so what it covers is
+# switched off piece by piece: no settings files (and with them no
+# CLAUDE.md, hooks or installed plugins), no skills or commands, no
+# other MCP servers, none of the CLI's own tools.
+_WITH_TOOLS = (
+    "--print",
+    "--setting-sources",
+    "",
+    "--disable-slash-commands",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+)
+# Every tool is listed to the model up front, never fetched on demand,
+# and the CLI's own memory of earlier sessions stays out of the chat.
+_TOOLS_ENV = {"ENABLE_TOOL_SEARCH": "false", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+# The CLI's own system prompt describes Claude Code in a folder that is
+# not the user's project, so one is always given in its place.
+_DEFAULT_SYSTEM = "You are an AI assistant inside the Polyglot AI desktop app."
+_WITH_TOOLS_INTRO = (
+    "Below is the conversation so far, one turn per block, each a JSON object. "
+    "Continue it as the assistant by answering the last turn. When a tool would "
+    "help, call it through your tool interface; never write a tool call as text."
+)
+# A tool's name as the model sees it is this plus the bridge's prefix,
+# and the two together must fit in 64 characters.
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,48}")
+# Where ``_ask`` notes, beside the usage, why the model's reply ended.
+_ENDED = "stop_reason"
+# The endings that mean the reply is not all there, in the app's words.
+_CUT_SHORT = {
+    "max_tokens": "length",
+    "model_context_window_exceeded": "length",
+    "refusal": "content_filter",
+}
 
-    The exact text Anthropic returns is
-    ``"OAuth authentication is currently not supported."`` inside an
-    HTTP 401 ``authentication_error``. We match on a substring so a
-    minor wording change (capitalisation, trailing punctuation,
-    nested in a wrapper exception's ``str``) doesn't make us miss
-    it. Case-insensitive for the same reason.
-    """
-    if not error_text:
-        return False
-    needle = "oauth authentication is currently not supported"
-    return needle in error_text.lower()
+
+class CliError(Exception):
+    """Claude Code reported a failure, or gave no answer."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def drop_unsupported_stream_kwargs(stream_fn, kwargs: dict) -> dict:
@@ -95,195 +151,645 @@ def _is_temperature_deprecated_error(error_text: str) -> bool:
     return "`temperature`" in lower and "deprecated" in lower
 
 
-def _is_rate_limit_error(error_text: str) -> bool:
-    """Detect Anthropic's 429 ``rate_limit_error``.
+def _status() -> dict:
+    """Leave credential storage, refresh and keychain access to Claude Code."""
+    cli = shutil.which("claude")
+    if not cli:
+        return {}
+    try:
+        result = subprocess.run(
+            [cli, "auth", "status", "--json"],
+            capture_output=True,
+            timeout=5,
+            cwd=tempfile.gettempdir(),
+        )
+        data = json.loads(result.stdout)
+        if (
+            result.returncode == 0
+            and isinstance(data, dict)
+            and data.get("loggedIn") is True
+            and data.get("authMethod") == "claude.ai"
+        ):
+            return data
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        logger.warning("Could not check Claude Code sign-in")
+    return {}
 
-    The body is typically::
 
-        Error code: 429 - {'type': 'error', 'error':
-        {'type': 'rate_limit_error', 'message': 'Error'}, ...}
+def _exposed_tools(
+    tools: list[dict], prefix: str = bridge.PREFIX
+) -> tuple[list[dict], dict[str, str]]:
+    """``tools`` as an MCP server lists them, and {the model's name: ours} for each.
 
-    Anthropic's subscription OAuth tier has tighter per-minute caps
-    than API-key access (subscription traffic on claude.ai already
-    counts against the same budget), so users hit this far more
-    quickly through this provider. We render it specially so users
-    see "wait and retry" instead of a generic ``Error`` dump.
+    ``prefix`` is what the CLI puts in front of a listed tool's name
+    when it shows it to the model.
     """
-    if not error_text:
-        return False
-    lower = error_text.lower()
-    return "429" in lower or "rate_limit_error" in lower or "too many requests" in lower
+    functions = [tool.get("function") if isinstance(tool, dict) else None for tool in tools]
+    functions = [function if isinstance(function, dict) else {} for function in functions]
+    # Every name that is listed as it is, before any stand-in is made
+    # up: a stand-in must not be a name another tool already has.
+    taken = {
+        str(function.get("name") or "")
+        for function in functions
+        if _TOOL_NAME.fullmatch(str(function.get("name") or ""))
+    }
+    listed: list[dict] = []
+    names: dict[str, str] = {}
+    seen: set[str] = set()
+    for number, function in enumerate(functions):
+        name = str(function.get("name") or "")
+        if not name or name in seen:
+            continue  # nameless, or the same tool offered twice
+        seen.add(name)
+        shown = name
+        if not _TOOL_NAME.fullmatch(name):
+            # A name the CLI would not accept is listed under a stand-in.
+            while (shown := f"tool_{number}") in taken:
+                number += 1
+            taken.add(shown)
+        schema = function.get("parameters")
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            schema = {"type": "object", "properties": {}}
+        listed.append(
+            {
+                "name": shown,
+                "description": str(function.get("description") or ""),
+                "inputSchema": schema,
+            }
+        )
+        names[prefix + shown] = name
+    return listed, names
+
+
+_NO_IMAGES = "For image attachments, select Claude with an Anthropic API key."
+
+
+def _turns(
+    messages: list[dict],
+    system_prompt: str | None,
+    names: dict[str, str] | None = None,
+    no_images: str = _NO_IMAGES,
+) -> list[dict]:
+    """The conversation as plain turns, earlier tool calls and results included.
+
+    ``names`` is {the model's name for a tool: ours}; a call made earlier
+    is shown under the name the model would use to make it again.
+    ``no_images`` is what to say when a turn carries an image.
+    """
+    shown = {ours: theirs for theirs, ours in (names or {}).items()}
+    turns = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        if role == "system" and system_prompt:
+            continue
+        if isinstance(content, list):
+            if any(part.get("type") != "text" for part in content):
+                raise ValueError(no_images)
+            content = "\n".join(part["text"] for part in content)
+        turn = {"role": role, "content": content or ""}
+        if role == "assistant" and msg.get("tool_calls"):
+            turn["tool_calls"] = [_earlier_call(call, shown) for call in msg["tool_calls"]]
+        elif role == "tool":
+            turn["tool_call_id"] = msg.get("tool_call_id", "")
+        turns.append(turn)
+    return turns
+
+
+def _earlier_call(call: dict, shown: dict[str, str]) -> dict:
+    function = call.get("function") or {}
+    name = str(function.get("name") or "")
+    arguments = function.get("arguments") or "{}"
+    try:
+        arguments = json.loads(arguments)
+    except (TypeError, ValueError):
+        pass  # shown as the model wrote it
+    return {"id": call.get("id", ""), "name": shown.get(name, name), "arguments": arguments}
+
+
+def _prompt(messages: list[dict], system_prompt: str | None) -> bytes:
+    # Keep project context and chat text out of process arguments.
+    turns = _turns(messages, system_prompt)
+    if system_prompt:
+        turns.insert(0, {"role": "system", "content": system_prompt})
+    return (
+        "Continue this conversation. Answer the latest user message in text. "
+        "You cannot run IDE tools or change files.\n" + json.dumps(turns, ensure_ascii=False)
+    ).encode()
+
+
+def _prompt_with_tools(
+    messages: list[dict], system_prompt: str | None, names: dict[str, str]
+) -> bytes:
+    """The conversation as one message of many blocks, a turn in each.
+
+    A turn is its own block so that the next request, which repeats this
+    one and adds to it, is recognised as a continuation and the part
+    already read is not counted against the plan in full again.
+    """
+    blocks = [_WITH_TOOLS_INTRO]
+    blocks += [
+        json.dumps(turn, ensure_ascii=False) for turn in _turns(messages, system_prompt, names)
+    ]
+    message = {"role": "user", "content": [{"type": "text", "text": block} for block in blocks]}
+    return json.dumps({"type": "user", "message": message}, ensure_ascii=False).encode() + b"\n"
+
+
+def _offer_tools(folder: str, listed: list[dict], system_prompt: str | None) -> tuple[str, ...]:
+    """Write what the CLI needs to list ``listed`` and return the arguments for it.
+
+    Files, not arguments: tool definitions and the system prompt (which
+    carries project context) stay out of the process list.
+    """
+    tools_file = Path(folder, "tools.json")
+    tools_file.write_text(json.dumps(listed), encoding="utf-8")
+    server = {
+        "command": sys.executable,
+        "args": ["-I", "-S", str(Path(bridge.__file__).resolve()), str(tools_file)],
+    }
+    servers_file = Path(folder, "servers.json")
+    servers_file.write_text(
+        json.dumps({"mcpServers": {bridge.SERVER_NAME: server}}), encoding="utf-8"
+    )
+    system_file = Path(folder, "system.txt")
+    system_file.write_text(system_prompt or _DEFAULT_SYSTEM, encoding="utf-8")
+    return (
+        "--mcp-config",
+        str(servers_file),
+        "--allowedTools",
+        f"mcp__{bridge.SERVER_NAME}",
+        "--system-prompt-file",
+        str(system_file),
+        "--input-format",
+        "stream-json",
+    )
+
+
+def _tokens_in(usage: dict) -> int:
+    """Everything the model read: what was sent fresh and what it already held."""
+    return sum(
+        int(usage.get(key) or 0)
+        for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    )
+
+
+async def _feed(stdin, data) -> None:
+    """Write the prompt to the CLI and close its input.
+
+    ``data`` is the prompt, or a future that becomes it: a CLI started
+    ahead of time waits here, input open, until there is one.
+    """
+    try:
+        if not isinstance(data, (bytes, bytearray)):
+            data = await data
+        # Handed over at once (it is buffered, not sent, at this point);
+        # only waiting for the pipe to empty is left to the event loop.
+        stdin.write(data)
+        await stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # the CLI exited early; its exit status says why
+    finally:
+        try:
+            stdin.close()
+        except Exception:
+            pass
+
+
+async def _cli_events(
+    cli: str,
+    args: tuple[str, ...],
+    data,
+    *,
+    idle_timeout: float | None = None,
+    env: dict[str, str] | None = None,
+    ready=None,
+    folder: str | None = None,
+    started=None,
+) -> AsyncGenerator[dict, None]:
+    """Run the CLI and yield each JSON event it prints, as it prints it.
+
+    The last event is ``{"type": "exit", "returncode": ..., "stderr": ...}``.
+    The process is killed if the caller stops listening (Stop pressed,
+    an error) or the CLI goes quiet for ``idle_timeout`` seconds.
+    ``env`` replaces the inherited environment when given. The CLI runs
+    in ``folder``, or in an empty one of its own. ``data`` may be a
+    future for a prompt not written yet (see :func:`_feed`), and
+    ``started`` is called with the process once it exists.
+    """
+    own = tempfile.TemporaryDirectory() if folder is None else contextlib.nullcontext(folder)
+    with own as cwd:
+        proc = await asyncio.create_subprocess_exec(
+            cli,
+            *args,
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=_LINE_LIMIT,
+        )
+        if started is not None:
+            started(proc)
+        # Fed and drained alongside the read loop: a long conversation
+        # is larger than a pipe buffer, and the CLI must never block on
+        # a full stderr while we wait for its stdout.
+        feeder = asyncio.ensure_future(_feed(proc.stdin, data)) if ready is None else None
+        errors = asyncio.ensure_future(proc.stderr.read())
+        timeout = _IDLE_TIMEOUT if idle_timeout is None else idle_timeout
+        try:
+            await asyncio.sleep(0)
+            while True:
+                line = await asyncio.wait_for(
+                    proc.stdout.readline(), timeout=timeout if feeder else min(timeout, 30)
+                )
+                if not line:
+                    break
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    if feeder is None:
+                        ready(event)
+                        feeder = asyncio.ensure_future(_feed(proc.stdin, data))
+                        await asyncio.sleep(0)
+                    yield event
+            returncode = await asyncio.wait_for(proc.wait(), timeout=timeout)
+            stderr = (await errors).decode(errors="replace").strip()
+            yield {"type": "exit", "returncode": returncode, "stderr": stderr}
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            for task in (feeder, errors):
+                if task is not None and not task.done():
+                    task.cancel()
+
+
+def _account_models(response: dict) -> list[tuple[str, str, str, bool]]:
+    """``(model id, name, description, featured)`` from the CLI's answer.
+
+    The CLI lists aliases ("opus", "sonnet") next to the full ids they
+    stand for, plus older models marked ``overflow``. Each model is
+    kept once, under its full id, in the CLI's order: the model it
+    recommends comes first.
+    """
+    found: dict[str, tuple[str, str, bool]] = {}
+    entries = response.get("models")
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        alias = str(entry.get("value") or "")
+        model_id = str(entry.get("resolvedModel") or "")
+        if not model_id and alias.startswith("claude-"):
+            model_id = alias
+        if not model_id:
+            continue
+        name = str(entry.get("displayName") or "")
+        desc = str(entry.get("description") or "")
+        if alias == "default":
+            # "Default (recommended)" / "Opus 5.5 · For complex work…":
+            # the model's own name is in the description.
+            name, _, desc = desc.partition(" · ")
+            if model_id in found:
+                continue
+        elif model_id in found and found[model_id][0] and alias != model_id:
+            continue
+        if name and not name.lower().startswith("claude"):
+            name = f"Claude {name}"
+        featured = not entry.get("overflow")
+        if model_id in found:
+            featured = featured or found[model_id][2]
+        found[model_id] = (name, desc, featured)
+    return [(model_id, *info) for model_id, info in found.items()]
 
 
 class ClaudeOAuthClient(AIProvider):
-    """Claude provider using subscription via OAuth tokens from Claude Code."""
+    """Text chat via Claude Code. The CLI must never execute IDE tools."""
 
-    def __init__(self, event_bus: EventBus) -> None:
-        self._event_bus = event_bus
-        self._access_token: str | None = None
-        self._refresh_token: str | None = None
-        self._expires_at: int | None = None
+    name = "claude_oauth"
+    display_name = "Claude (Subscription)"
+
+    def __init__(self, event_bus: EventBus, *, check: bool = True) -> None:
+        """``check=False`` skips the sign-in check, which runs the CLI.
+
+        Code on the UI thread passes it and awaits :meth:`refresh`
+        instead, so starting the app or opening Settings never waits
+        on a subprocess.
+        """
+        super().__init__(event_bus)
+        self.is_authenticated = False
         self._subscription_type: str | None = None
-        self._client: AsyncAnthropic | None = None
-        # Model list cache — avoids repeated API calls
-        self._cached_models: list[str] | None = None
-        self._models_cached_at: float = 0.0
-        self._load_tokens()
-
-    @property
-    def name(self) -> str:
-        return "claude_oauth"
-
-    @property
-    def display_name(self) -> str:
-        return "Claude (Subscription)"
+        self._account = ""
+        self._model_cache = ModelListCache(DEFAULT_MODELS, self.display_name, keep_order=True)
+        self._featured: dict[str, bool] = {}
+        if check:
+            self.reload_tokens()
 
     def update_api_key(self, api_key: str) -> None:
-        pass  # OAuth — no API key
-
-    @property
-    def is_authenticated(self) -> bool:
-        return self._access_token is not None
-
-    def _ensure_client(self):
-        """Return the SDK client, creating it on first use; None if logged out."""
-        if self._client is None and self._access_token:
-            from anthropic import AsyncAnthropic
-
-            self._client = AsyncAnthropic(auth_token=self._access_token)
-        return self._client
-
-    def _load_tokens(self) -> None:
-        """Load OAuth tokens from Claude Code's credentials file."""
-        if not CLAUDE_CREDENTIALS_FILE.exists():
-            return
-
-        # Security: reject symlinks and files not owned by current user
-        from polyglot_ai.core.security import check_secure_file
-
-        secure, reason = check_secure_file(CLAUDE_CREDENTIALS_FILE)
-        if not secure:
-            logger.warning("Insecure credentials file: %s — %s", CLAUDE_CREDENTIALS_FILE, reason)
-
-            # Reject symlinks and wrong-owner outright — never read these
-            if CLAUDE_CREDENTIALS_FILE.is_symlink() or "not owned" in reason:
-                logger.error("Refusing to read credential file: %s", reason)
-                return
-
-            # Only auto-fix permission issues on regular files we own
-            try:
-                CLAUDE_CREDENTIALS_FILE.chmod(0o600)
-                logger.info("Fixed permissions on %s", CLAUDE_CREDENTIALS_FILE)
-            except OSError:
-                logger.error("Cannot fix permissions on %s — skipping", CLAUDE_CREDENTIALS_FILE)
-                return
-
-            # Re-validate after chmod
-            secure, reason = check_secure_file(CLAUDE_CREDENTIALS_FILE)
-            if not secure:
-                logger.error(
-                    "Credentials file still insecure after chmod: %s — refusing to read", reason
-                )
-                return
-
-        try:
-            data = json.loads(CLAUDE_CREDENTIALS_FILE.read_text(encoding="utf-8"))
-            oauth = data.get("claudeAiOauth", {})
-            if isinstance(oauth, dict):
-                self._access_token = oauth.get("accessToken")
-                self._refresh_token = oauth.get("refreshToken")
-                self._expires_at = oauth.get("expiresAt")
-                self._subscription_type = oauth.get("subscriptionType")
-            if self._access_token:
-                # The SDK client is built on first use (_ensure_client):
-                # constructing it here would pull in ``anthropic`` at
-                # every startup for subscription users.
-                self._client = None
-                logger.info(
-                    "Loaded Claude auth from ~/.claude/.credentials.json (subscription: %s)",
-                    self._subscription_type or "unknown",
-                )
-        except Exception:
-            logger.exception("Failed to load Claude credentials")
-
-    def _is_token_expired(self) -> bool:
-        """Check if the access token has expired (with 60s buffer)."""
-        if self._expires_at is None:
-            return False
-        now_ms = int(time.time() * 1000)
-        return now_ms >= (self._expires_at - 60_000)
-
-    def _try_refresh_token(self) -> bool:
-        """Attempt to refresh by reloading tokens from disk.
-
-        Claude Code CLI manages token refresh automatically, so we simply
-        reload from the credentials file to pick up any updated tokens.
-        """
-        old_token = self._access_token
-        self._access_token = None
-        self._refresh_token = None
-        self._expires_at = None
-        self._client = None
-        self._load_tokens()
-
-        if self._access_token and self._access_token != old_token:
-            logger.info("Claude token refreshed from disk")
-            return True
-        if self._access_token and not self._is_token_expired():
-            return True
-        return False
+        pass
 
     def reload_tokens(self) -> None:
-        """Reload tokens from disk."""
-        self._access_token = None
-        self._refresh_token = None
-        self._expires_at = None
-        self._client = None
-        self._load_tokens()
+        """Ask Claude Code whether a subscription is signed in. Blocks."""
+        status = {} if _DISABLED.exists() else _status()
+        self.is_authenticated = bool(status)
+        self._subscription_type = status.get("subscriptionType")
+        # Signing in to Claude Code as someone else, or moving to another
+        # plan, is another account as far as models go: its list is asked
+        # for again and the last one's refusals don't apply to it.
+        changed = self._credentials_changed(
+            status.get("email"),
+            status.get("orgId"),
+            status.get("subscriptionType"),
+            status.get("planTier"),
+        )
+        if changed:
+            self._account = ""
+            self._featured = {}
+
+    async def refresh(self) -> bool:
+        """The same check, off the calling thread. Returns ``is_authenticated``."""
+        await asyncio.to_thread(self.reload_tokens)
+        return self.is_authenticated
+
+    @property
+    def account_label(self) -> str:
+        if self._account:
+            return self._account
+        plan = self._subscription_type or ""
+        return f"Claude {plan.replace('_', ' ').title()}" if plan else ""
 
     @staticmethod
     def run_claude_login() -> bool:
-        """Run `claude auth login` to authenticate via browser OAuth flow."""
-        claude_path = shutil.which("claude")
-        if not claude_path:
-            logger.error("Claude Code CLI not found. Install from https://claude.ai/download")
+        cli = shutil.which("claude")
+        if not cli:
             return False
         try:
-            result = subprocess.run(
-                [claude_path, "auth", "login", "--claudeai"],
-                timeout=180,
-                capture_output=False,
-            )
-            return result.returncode == 0
-        except subprocess.TimeoutExpired:
-            return False
-        except Exception:
-            logger.exception("Claude login failed")
+            if not _status():
+                subprocess.run([cli, "auth", "login", "--claudeai"], timeout=180, check=True)
+            _DISABLED.unlink(missing_ok=True)
+            return True
+        except (OSError, subprocess.SubprocessError):
             return False
 
     @staticmethod
     def is_claude_available() -> bool:
-        """Check if Claude Code CLI is installed."""
         return shutil.which("claude") is not None
 
-    async def list_models(self) -> list[str]:
-        """List available Claude models (cached for 5 minutes)."""
-        now = time.time()
-        if self._cached_models and (now - self._models_cached_at) < _MODEL_CACHE_TTL:
-            return list(self._cached_models)
+    # ── Models ──────────────────────────────────────────────────────
 
-        if not self._ensure_client():
-            return list(DEFAULT_MODELS)
-        try:
-            response = await self._client.models.list(limit=100)
-            models = [m.id for m in response.data if m.id.startswith("claude")]
-            result = sorted(models) if models else list(DEFAULT_MODELS)
-            self._cached_models = result
-            self._models_cached_at = now
-            return list(result)
-        except Exception:
-            logger.exception("Failed to list Claude models via subscription")
-            return list(DEFAULT_MODELS)
+    async def list_models(self) -> list[str]:
+        """The models Claude Code offers this account, recommended first."""
+        if not self.is_authenticated:
+            return []
+        return await self._model_cache.get(self._fetch_models)
+
+    async def _fetch_models(self) -> list[str]:
+        cli = shutil.which("claude")
+        if not cli:
+            raise CliError("Claude Code CLI not found")
+        request = {
+            "type": "control_request",
+            "request_id": "models",
+            "request": {"subtype": "initialize"},
+        }
+        args = (*_CHAT_ONLY, "--input-format", "stream-json", "--output-format", "stream-json")
+        response: dict = {}
+        # Only the handshake is sent: with no user message after it the
+        # CLI answers from what it already knows and exits, so nothing
+        # is charged to the plan.
+        events = _cli_events(
+            cli,
+            (*args, "--verbose"),
+            json.dumps(request).encode() + b"\n",
+            idle_timeout=_DISCOVERY_TIMEOUT,
+        )
+        async with contextlib.aclosing(events):
+            async for event in events:
+                if event.get("type") != "control_response":
+                    continue
+                outer = event.get("response")
+                inner = outer.get("response") if isinstance(outer, dict) else None
+                if isinstance(inner, dict):
+                    response = inner
+                    break
+        models = _account_models(response)
+        if not models:
+            raise CliError("Claude Code did not list any models. Update Claude Code.")
+        account = response.get("account")
+        if isinstance(account, dict) and account.get("subscriptionType"):
+            self._account = str(account["subscriptionType"])
+        for model_id, name, desc, _featured in models:
+            model_catalog.learn(model_id, name=name, desc=desc)
+        self._featured = {model_id: featured for model_id, _n, _d, featured in models}
+        return [model_id for model_id, *_ in models]
+
+    def is_featured(self, model_id: str) -> bool | None:
+        if self._model_cache.verified and model_id in self._featured:
+            return self._featured[model_id]
+        return None
+
+    async def _probe_models(self) -> list[str]:
+        models = self.visible_models(await self.list_models())
+        # The check is a real request against the plan's allowance:
+        # start with the lightest current model.
+        light = [m for m in models if "haiku" in m and self._featured.get(m, True)]
+        return light + [m for m in models if m not in light]
+
+    async def refresh_models(self) -> list[str]:
+        # The sign-in is looked at again first: the account may be a
+        # different one than when the list was last read.
+        await self.refresh()
+        return await super().refresh_models()
+
+    # ── Sign-in ─────────────────────────────────────────────────────
+
+    async def test_connection(self) -> tuple[bool, str]:
+        """Is a Claude subscription signed in to Claude Code? (No chat request.)"""
+        if await self.refresh():
+            return True, "Signed in through Claude Code"
+        return False, "Not signed in. Sign in to Claude Code with a Claude subscription."
+
+    def logout(self) -> str:
+        _DISABLED.parent.mkdir(parents=True, exist_ok=True)
+        _DISABLED.touch()
+        self.is_authenticated = False
+        self._subscription_type = None
+        self._account = ""
+        self._credentials_changed()
+        self._model_cache.clear()
+        return "Disconnected from Polyglot AI"
+
+    # ── Chat ────────────────────────────────────────────────────────
+
+    async def _ask(
+        self,
+        model: str,
+        prompt: bytes,
+        *,
+        tools: list[dict] | None = None,
+        names: dict[str, str] | None = None,
+        system_prompt: str | None = None,
+    ) -> AsyncGenerator[str | list | dict, None]:
+        """Yield the reply's text as it arrives, then a ``usage`` dict.
+
+        With ``tools`` (as :func:`_exposed_tools` gives them, with their
+        ``names``), the tools the model asks for are yielded too, as one
+        list of tool calls in the chat's own format, and the CLI is
+        stopped: running them is the chat's job. They are yielded only
+        once the model has finished asking. A reply that fails part-way
+        gives none, however much of a request it had written.
+
+        Raises :class:`CliError` when Claude Code reports a failure or
+        gives no answer, and ``ValueError`` when it isn't usable at all.
+        """
+        cli = shutil.which("claude")
+        # Checked before every request, not remembered: if Claude Code
+        # has been switched to an API key since the last message, this
+        # request must not be billed to that key.
+        if not cli or not await self.refresh():
+            raise ValueError(
+                "Not signed in. Sign in with Claude in Settings, check `claude auth status` "
+                "and make sure Claude Code is using your subscription."
+            )
+        names = names or {}
+        streamed = False
+        result: dict = {}
+        finished: dict = {}
+        # The model's tool requests in the message being written, by
+        # block number. Held here until that message has completed.
+        asked: dict[object, dict] = {}
+        complete: list[dict] = []
+        asked_usage: dict | None = None
+        # Why the model's last message ended ("end_turn", "max_tokens").
+        ended = ""
+        with contextlib.ExitStack() as cleanup:
+            mode: tuple[str, ...] = _CHAT_ONLY
+            folder = env = None
+            if tools:
+                folder = cleanup.enter_context(tempfile.TemporaryDirectory())
+                mode = (*_WITH_TOOLS, *_offer_tools(folder, tools, system_prompt))
+                env = {**os.environ, **_TOOLS_ENV}
+            args = (
+                *mode,
+                "--model",
+                model,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+            )
+            # Closed explicitly so the CLI is stopped the moment this stops
+            # listening (Stop pressed, an error, a tool asked for), not
+            # when the garbage collector gets round to it.
+            events = _cli_events(cli, args, prompt, env=env, folder=folder)
+            async with contextlib.aclosing(events):
+                async for event in events:
+                    kind = event.get("type")
+                    if kind == "system" and event.get("subtype") == "init":
+                        if event.get("apiKeySource") not in (None, "", "none"):
+                            # Second line of defence behind the check above.
+                            raise ValueError(
+                                "Claude Code is using an API key, not your subscription. "
+                                "Sign in to Claude Code with your Claude account."
+                            )
+                    elif kind == "stream_event":
+                        inner = event.get("event")
+                        if not isinstance(inner, dict):
+                            continue
+                        what = inner.get("type")
+                        delta = inner.get("delta")
+                        delta = delta if isinstance(delta, dict) else {}
+                        if what == "message_start":
+                            asked = {}
+                        elif what == "content_block_start":
+                            block = inner.get("content_block")
+                            # Only a tool Polyglot AI offered. Anything else
+                            # is the CLI's to refuse, which it does itself.
+                            if (
+                                isinstance(block, dict)
+                                and block.get("type") == "tool_use"
+                                and block.get("name") in names
+                            ):
+                                asked[inner.get("index")] = {
+                                    "index": len(asked),
+                                    "id": str(block.get("id") or ""),
+                                    "function": {
+                                        "name": names[block["name"]],
+                                        "arguments": "",
+                                    },
+                                }
+                        elif what == "content_block_delta":
+                            if delta.get("type") == "text_delta" and delta.get("text"):
+                                streamed = True
+                                yield str(delta["text"])
+                            elif (
+                                delta.get("type") == "input_json_delta"
+                                and delta.get("partial_json")
+                                and inner.get("index") in asked
+                            ):
+                                call = asked[inner.get("index")]["function"]
+                                call["arguments"] += str(delta["partial_json"])
+                        elif what == "message_delta" and not asked:
+                            ended = str(delta.get("stop_reason") or ended)
+                        elif what == "message_delta":
+                            if delta.get("stop_reason") == "tool_use":
+                                # The request is complete. Leaving here
+                                # stops the CLI before it does anything
+                                # about it.
+                                usage = inner.get("usage")
+                                asked_usage = usage if isinstance(usage, dict) else {}
+                                complete = list(asked.values())
+                                break
+                    elif kind == "result":
+                        result = event
+                    elif kind == "exit":
+                        finished = event
+
+        if asked_usage is not None:
+            yield complete
+            yield asked_usage
+            return
+        answer = result.get("result")
+        answer = answer if isinstance(answer, str) else ""
+        # No result at all is a CLI that stopped part-way, whatever it
+        # had written by then: that is not a reply either.
+        if (
+            finished.get("returncode")
+            or not result
+            or result.get("is_error")
+            or not (streamed or answer)
+        ):
+            stderr = str(finished.get("stderr") or "")
+            if "unknown option" in stderr or "unknown argument" in stderr:
+                raise CliError(
+                    "This Claude Code is too old for Polyglot AI. "
+                    f"Update it with `claude update`. ({stderr.splitlines()[0][:120]})"
+                )
+            detail = (answer if result.get("is_error") else stderr) or answer or stderr
+            status = result.get("api_error_status")
+            raise CliError(
+                detail.strip()[:600]
+                or "Claude Code returned no answer. Check the model and update Claude Code.",
+                status if isinstance(status, int) else None,
+            )
+        if not streamed:
+            # A CLI that sends the reply only once it is complete.
+            yield answer
+        usage = result.get("usage")
+        usage = dict(usage) if isinstance(usage, dict) else {}
+        # Carried with the usage: how the reply ended, for stream_chat.
+        usage[_ENDED] = ended
+        yield usage
+
+    async def _probe_chat(self, model: str) -> None:
+        reply = self._ask(model, PROBE_PROMPT.encode())
+        async with contextlib.aclosing(reply):
+            async for _piece in reply:
+                pass
 
     async def stream_chat(
         self,
@@ -294,284 +800,37 @@ class ClaudeOAuthClient(AIProvider):
         max_tokens: int = 4096,
         system_prompt: str | None = None,
     ) -> AsyncGenerator[StreamChunk, None]:
-        if not self._access_token or not self._ensure_client():
+        try:
+            listed, names = _exposed_tools(tools or [])
+            if listed:
+                prompt = _prompt_with_tools(messages, system_prompt, names)
+            else:
+                prompt = _prompt(messages, system_prompt)
+            usage: dict = {}
+            asked = False
+            reply = self._ask(model, prompt, tools=listed, names=names, system_prompt=system_prompt)
+            async with contextlib.aclosing(reply):
+                async for piece in reply:
+                    if isinstance(piece, dict):
+                        usage = piece
+                    elif isinstance(piece, list):
+                        asked = True
+                        yield StreamChunk(tool_calls=piece)
+                    else:
+                        yield self._emit_text_delta(piece)
+            tokens_in = _tokens_in(usage)
+            tokens_out = int(usage.get("output_tokens") or 0)
+            # "stop" for a reply the CLI finished and reported on. One
+            # the model itself had to cut short is passed on as that.
+            finish = _CUT_SHORT.get(str(usage.get(_ENDED) or ""), "stop")
             yield StreamChunk(
-                delta_content="\n\n**Error:** Not logged in to Claude. "
-                "Run 'Sign in with Claude' in Settings."
+                finish_reason="tool_calls" if asked else finish,
+                usage={
+                    "prompt_tokens": tokens_in,
+                    "completion_tokens": tokens_out,
+                    "total_tokens": tokens_in + tokens_out,
+                },
             )
-            return
-
-        # Check token expiration, attempt refresh
-        if self._is_token_expired():
-            if not self._try_refresh_token():
-                yield StreamChunk(
-                    delta_content="\n\n**Error:** Claude session expired. "
-                    "Please sign in again via Settings."
-                )
-                return
-
-        # Rebuild client with fresh token before each request
-        from anthropic import AsyncAnthropic, BadRequestError
-
-        self._client = AsyncAnthropic(auth_token=self._access_token)
-
-        try:
-            # Convert messages: Anthropic doesn't use 'system' role in messages
-            anthropic_messages = []
-            for msg in messages:
-                role = msg.get("role", "user")
-                if role == "system":
-                    if not system_prompt:
-                        system_prompt = msg.get("content", "")
-                    continue
-                if role in ("user", "assistant"):
-                    anthropic_messages.append(
-                        {
-                            "role": role,
-                            "content": msg.get("content", ""),
-                        }
-                    )
-
-            if not anthropic_messages:
-                anthropic_messages = [{"role": "user", "content": "Hello"}]
-
-            kwargs = {
-                "model": model,
-                "messages": anthropic_messages,
-                "max_tokens": max_tokens,
-            }
-
-            if system_prompt:
-                kwargs["system"] = system_prompt
-
-            if temperature is not None:
-                kwargs["temperature"] = temperature
-
-            # Convert OpenAI-style tools to Anthropic format
-            if tools:
-                anthropic_tools = []
-                for tool in tools:
-                    func = tool.get("function", {})
-                    anthropic_tools.append(
-                        {
-                            "name": func.get("name", ""),
-                            "description": func.get("description", ""),
-                            "input_schema": func.get("parameters", {}),
-                        }
-                    )
-                kwargs["tools"] = anthropic_tools
-
-            block_to_tool_idx: dict[int, int] = {}
-            next_tool_idx = 0
-
-            # Newer Claude models (Sonnet 4.5+, Opus 4.7+) reject the
-            # ``temperature`` parameter outright with a 400. The
-            # parameter is set on ``__aenter__`` of the stream context
-            # manager — i.e. before any chunk is yielded — so a clean
-            # one-shot retry without ``temperature`` is safe and
-            # transparent to the caller. Older models still accept it,
-            # so we try with it first.
-            kwargs = drop_unsupported_stream_kwargs(self._client.messages.stream, kwargs)
-            stream_cm = self._client.messages.stream(**kwargs)
-            try:
-                stream = await stream_cm.__aenter__()
-            except BadRequestError as e:
-                from polyglot_ai.core.security import sanitize_error
-
-                if (
-                    _is_temperature_deprecated_error(sanitize_error(str(e)))
-                    and "temperature" in kwargs
-                ):
-                    logger.info("Model rejected temperature parameter; retrying without it")
-                    kwargs.pop("temperature", None)
-                    stream_cm = self._client.messages.stream(**kwargs)
-                    stream = await stream_cm.__aenter__()
-                else:
-                    raise
-
-            try:
-                async for event in stream:
-                    if not hasattr(event, "type"):
-                        continue
-
-                    event_type = event.type
-
-                    if event_type == "content_block_start" and hasattr(event, "index"):
-                        if hasattr(event.content_block, "type"):
-                            if event.content_block.type == "tool_use":
-                                tidx = next_tool_idx
-                                block_to_tool_idx[event.index] = tidx
-                                next_tool_idx += 1
-                                yield StreamChunk(
-                                    tool_calls=[
-                                        {
-                                            "index": tidx,
-                                            "id": event.content_block.id,
-                                            "function": {
-                                                "name": event.content_block.name,
-                                                "arguments": "",
-                                            },
-                                        }
-                                    ]
-                                )
-
-                    elif event_type == "content_block_delta" and hasattr(event, "index"):
-                        delta = event.delta
-                        if hasattr(delta, "text"):
-                            self._event_bus.emit(EVT_AI_STREAM_CHUNK, content=delta.text)
-                            yield StreamChunk(delta_content=delta.text)
-                        elif hasattr(delta, "partial_json"):
-                            tidx = block_to_tool_idx.get(event.index, 0)
-                            yield StreamChunk(
-                                tool_calls=[
-                                    {
-                                        "index": tidx,
-                                        "id": None,
-                                        "function": {
-                                            "name": None,
-                                            "arguments": delta.partial_json,
-                                        },
-                                    }
-                                ]
-                            )
-
-                    elif event_type == "message_delta":
-                        if hasattr(event, "usage") and event.usage:
-                            reason = event.delta.stop_reason
-                            if reason == "tool_use":
-                                reason = "tool_calls"
-                            yield StreamChunk(
-                                finish_reason=reason,
-                                usage={
-                                    "prompt_tokens": 0,
-                                    "completion_tokens": event.usage.output_tokens,
-                                    "total_tokens": event.usage.output_tokens,
-                                },
-                            )
-
-                # Get final usage
-                final_message = await stream.get_final_message()
-                if final_message and final_message.usage:
-                    yield StreamChunk(
-                        usage={
-                            "prompt_tokens": final_message.usage.input_tokens,
-                            "completion_tokens": final_message.usage.output_tokens,
-                            "total_tokens": (
-                                final_message.usage.input_tokens + final_message.usage.output_tokens
-                            ),
-                        }
-                    )
-            finally:
-                # Mirror what ``async with`` would have done — close
-                # the stream and any open HTTP connections regardless
-                # of whether iteration succeeded, raised, or was
-                # cancelled (e.g. user cancelled mid-stream).
-                await stream_cm.__aexit__(None, None, None)
-
-            self._event_bus.emit(EVT_AI_STREAM_DONE)
-
-        except Exception as e:
-            from polyglot_ai.core.security import sanitize_error
-
-            error_msg = sanitize_error(str(e))
-            logger.exception("Claude subscription API error")
-            self._event_bus.emit(EVT_AI_ERROR, error=error_msg)
-
-            # Anthropic's public /v1/messages API rejects OAuth
-            # bearer tokens with HTTP 401 + "OAuth authentication is
-            # currently not supported". The Claude Code CLI uses an
-            # internal Anthropic routing layer that third-party apps
-            # don't have access to. Users see this when they sign
-            # in via the OAuth flow successfully and then send a
-            # message; the credentials are real but the API won't
-            # accept them. Replace the cryptic JSON dump with a
-            # friendly explanation + the workaround.
-            if _is_oauth_unsupported_error(error_msg):
-                yield StreamChunk(
-                    delta_content=(
-                        "\n\n**Claude subscription chat isn't supported on the "
-                        "public Anthropic API yet.**\n\n"
-                        "Your OAuth login (Claude Pro / Max / Team) succeeded — "
-                        "the token in `~/.claude/.credentials.json` is real. "
-                        "But Anthropic's public ``/v1/messages`` endpoint "
-                        "doesn't currently accept OAuth bearer tokens; only "
-                        "Claude Code's internal routing layer does, and that "
-                        "isn't available to third-party apps.\n\n"
-                        "**To keep using Claude:**\n\n"
-                        "**Add an Anthropic API key.** Open **Settings → AI "
-                        "Providers → Anthropic** and paste a key from "
-                        "https://platform.claude.com/settings/keys. Pick a "
-                        "Claude model from the dropdown again and all the "
-                        "IDE features (tool calls, MCP, workflows) keep "
-                        "working. API-key access uses a different billing "
-                        "channel than your Pro / Max / Team subscription, "
-                        "but the friendliest Claude tier (`claude-haiku`) "
-                        "is inexpensive for typical IDE usage."
-                    )
-                )
-                return
-            if _is_rate_limit_error(error_msg):
-                yield StreamChunk(
-                    delta_content=(
-                        "\n\n**Anthropic rate-limited this request (HTTP 429).**\n\n"
-                        "Subscription OAuth has tighter per-minute caps than "
-                        "API-key access — subscription usage on claude.ai counts "
-                        "against the same budget, so heavy chat in either place "
-                        "trips the limit fast.\n\n"
-                        "**Options:**\n\n"
-                        "1. **Wait ~1 minute and retry.** The cap resets on a "
-                        "rolling window.\n"
-                        "2. **Switch to an API key** — Settings → Accounts "
-                        "→ Anthropic, paste a key from "
-                        "https://platform.claude.com/settings/keys. API-key "
-                        "rate limits are much higher than subscription OAuth."
-                    )
-                )
-                return
-            yield StreamChunk(delta_content=f"\n\n**Error:** {error_msg[:200]}")
-
-    async def test_connection(self) -> tuple[bool, str]:
-        if not self._access_token or not self._ensure_client():
-            return False, "Not logged in"
-        try:
-            await self._client.models.list(limit=1)
-            sub = f" ({self._subscription_type})" if self._subscription_type else ""
-            return True, f"Connected via Claude subscription{sub}"
-        except Exception as e:
-            from polyglot_ai.core.security import sanitize_error
-
-            return False, sanitize_error(str(e))
-
-    def logout(self, clear_disk: bool = True) -> str:
-        """Clear tokens from memory and optionally from disk.
-
-        NOTE: This is a local-only sign-out. Tokens are not revoked with
-        Anthropic. If tokens were copied elsewhere, they may remain valid
-        until they expire. Users should rotate credentials if compromise
-        is suspected.
-
-        The credentials file is kept (for Claude Code CLI) but the
-        claudeAiOauth tokens are nulled out.
-
-        Returns:
-            A status message indicating the logout scope.
-        """
-        self._access_token = None
-        self._refresh_token = None
-        self._expires_at = None
-        self._client = None
-
-        if clear_disk and CLAUDE_CREDENTIALS_FILE.exists():
-            try:
-                from polyglot_ai.core.security import secure_write
-
-                data = json.loads(CLAUDE_CREDENTIALS_FILE.read_text(encoding="utf-8"))
-                if "claudeAiOauth" in data and isinstance(data["claudeAiOauth"], dict):
-                    data["claudeAiOauth"]["accessToken"] = None
-                    data["claudeAiOauth"]["refreshToken"] = None
-                    secure_write(CLAUDE_CREDENTIALS_FILE, json.dumps(data, indent=2))
-            except Exception:
-                logger.exception("Failed to clear Claude tokens from disk")
-
-        logger.info("Claude OAuth logged out (local tokens cleared, not revoked remotely)")
-        return "Signed out locally. Tokens were not revoked with Anthropic."
+            self._emit_stream_done()
+        except Exception as exc:
+            yield self._handle_stream_error(exc, model=model)

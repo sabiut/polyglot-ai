@@ -68,6 +68,8 @@ def _describe(tool_name: str, args: dict) -> tuple[str, str, str]:
         from polyglot_ai.core.ai.tools.aws_tools import display_command
 
         return "AWS", "Run AWS command", display_command(args)
+    if tool_name == "panel_read":
+        return "PANEL", "Share panel contents with AI", args.get("panel", "")
     if tool_name == "db_query":
         return "SQL", f"Query {args.get('connection', 'database')}", args.get("sql", "")
     if tool_name == "db_execute":

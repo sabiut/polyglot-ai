@@ -7,7 +7,7 @@ from pathlib import Path
 
 from polyglot_ai.constants import APP_NAME, APP_VERSION, EVT_INDEX_READY
 from polyglot_ai.core.async_utils import safe_task
-from polyglot_ai.startup.services import register_ai_providers
+from polyglot_ai.startup.services import register_ai_providers, sync_cli_subscriptions
 
 logger = logging.getLogger(__name__)
 
@@ -247,10 +247,25 @@ def wire_settings_dialog(
     def open_settings():
         dialog = SettingsDialog(settings, keyring_store, window)
         dialog.set_mcp_client(mcp_client)
-        if dialog.exec():
-            register_ai_providers(provider_manager, keyring_store, event_bus)
-            chat.set_provider_manager(provider_manager)
-            safe_task(chat.populate_models(), name="populate_models")
+        dialog.set_provider_manager(provider_manager)
+        accepted = dialog.exec()
+
+        # Whether or not the dialog was saved: signing in or out there
+        # takes effect at once, so the providers are re-read either way.
+        # (Cancelled key edits never reached the keyring, so nothing
+        # changes for those.)
+        register_ai_providers(provider_manager, keyring_store, event_bus)
+        chat.set_provider_manager(provider_manager)
+
+        async def _refresh_models():
+            # The Claude Code and Antigravity checks run a CLI each:
+            # off the UI thread.
+            await sync_cli_subscriptions(provider_manager, event_bus)
+            await chat.populate_models()
+
+        safe_task(_refresh_models(), name="populate_models")
+
+        if accepted:
             theme_manager.apply_theme(settings.get("theme"))
             # Editor and terminal preferences apply to what's already
             # open — no need to reopen files or restart the shell.
@@ -370,5 +385,8 @@ def run_onboarding(window, settings, keyring_store, provider_manager, event_bus)
                 # up with their key stored under the wrong service
                 # name and the provider never loaded.
                 keyring_store.store_key(onboarding.api_key_provider, onboarding.api_key)
-                register_ai_providers(provider_manager, keyring_store, event_bus)
+            # Also after a sign-in with no key typed: "Sign in with
+            # ChatGPT" in the wizard writes the token file, and without
+            # this it wasn't picked up until the next launch.
+            register_ai_providers(provider_manager, keyring_store, event_bus)
             safe_task(settings.set("app.onboarding_done", True), name="save_onboarding")

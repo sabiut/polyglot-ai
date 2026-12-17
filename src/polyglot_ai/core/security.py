@@ -95,6 +95,12 @@ _REDACT_PATTERNS = [
         re.IGNORECASE,
     ),
     re.compile(r"(sk-)[a-zA-Z0-9]{20,}"),
+    # Current key shapes have a hyphenated prefix and may contain ``-``
+    # and ``_``, which the pattern above stops at: ``sk-proj-…``,
+    # ``sk-ant-api03-…``. Providers echo the key back in "incorrect API
+    # key" errors, so these must not get through to the chat or the log.
+    re.compile(r"\b(sk-(?:proj|ant|svcacct|admin|or)-)[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"\b(AIza)[0-9A-Za-z_\-]{30,}"),  # Google API keys
     re.compile(r"(key-)[a-zA-Z0-9]{20,}"),
     re.compile(r"(ghp_)[a-zA-Z0-9]{36,}"),
     re.compile(r"(gho_)[a-zA-Z0-9]{36,}"),
@@ -241,7 +247,7 @@ def sanitize_error(message: str, max_length: int = 200) -> str:
     return result
 
 
-def redact_sensitive_output(text: str, max_length: int = 10_000) -> str:
+def redact_sensitive_output(text: str, max_length: int | None = 10_000) -> str:
     """Redact secrets from tool output (MCP, shell, etc.).
 
     Uses the same credential patterns as :func:`sanitize_error` but with
@@ -251,7 +257,7 @@ def redact_sensitive_output(text: str, max_length: int = 10_000) -> str:
     result = text
     for pattern in _REDACT_PATTERNS:
         result = pattern.sub(r"\1[REDACTED]", result)
-    if len(result) > max_length:
+    if max_length is not None and len(result) > max_length:
         result = result[:max_length] + "..."
     return result
 
@@ -274,6 +280,11 @@ def redact_secrets_in_content(text: str) -> str:
     for pattern in _CONTENT_SECRET_PATTERNS:
         text = pattern.sub(_redact_match, text)
     return text
+
+
+def redact_panel_text(text: str) -> str:
+    """Mask credentials before clipping a widget or the assembled panel."""
+    return redact_secrets_in_content(redact_sensitive_output(text, max_length=None))
 
 
 def check_secure_file(path: Path) -> tuple[bool, str]:

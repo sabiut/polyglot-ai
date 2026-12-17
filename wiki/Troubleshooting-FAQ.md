@@ -101,6 +101,155 @@ Or call the venv's Python directly: `.venv/bin/python -m polyglot_ai`.
 Open **Settings → Accounts** and set an API key for at least one
 provider. Click **Test**.
 
+### Signed in, but chat doesn't answer
+
+Open **Settings → Accounts → Connection Status** and click **Check**
+on the provider. It signs in, sends one short test message and says
+which step failed: the key or sign-in was rejected, the account has no
+credit, the plan's usage limit is reached, you are being rate limited,
+the account has no access to that model, or there is no connection.
+Hover the result for what to do about it. Errors in the chat use the
+same wording.
+
+### Plan, Agent and web search are greyed out
+
+The selected model can't call tools, and all three work by calling
+tools. Pick any model without the **No tools** mark. Your Plan/Agent
+choice is kept and comes back when you switch. Pressing a greyed-out
+button says which model is the reason.
+
+**Claude (Subscription)** and **Gemini (Google account)** models
+support all three; only image attachments are left out on those routes.
+
+### Agent mode on the Google sign-in uses the weekly allowance quickly
+
+Every step of a task is a separate request through the Antigravity
+CLI, and each carries the CLI's own instructions as well as the
+conversation (15,000 tokens or more before your project is counted).
+On a free or Plus plan a long Agent run can take a noticeable share of
+the week's allowance: `agy usage` shows what is left. For long tasks,
+the **Google** API-key entry is the economical route.
+
+### A Claude (Subscription) reply stops with "too old for Polyglot AI"
+
+Tools on the Claude subscription need a recent Claude Code. Run
+`claude update` and try again.
+
+### Sign in with Google says the Antigravity CLI is not found
+
+Gemini on a Google account runs through Google's Antigravity CLI
+(`agy`). Press **Sign in with Google** and choose **Install**: that
+runs Google's installer, which puts `agy` in `~/.local/bin` (no
+administrator password), then carries on to the sign-in. For manual
+installation, run this in a Bash terminal. It ignores local curl settings
+and waits for the HTTPS download to succeed before running the script.
+
+```bash
+(
+  file=$(mktemp) || exit 1
+  trap 'rm -f "$file"' EXIT
+  curl --disable -fsSL --proto =https --proto-redir =https -o "$file" https://antigravity.google/cli/install.sh &&
+    bash "$file"
+)
+```
+
+Press **Sign in with Google** again without restarting the app. If the install fails, the reason is shown next to the button
+(no network, or `curl` missing). The older Gemini CLI no longer works
+for personal accounts.
+
+### Replies through the Google sign-in take a few seconds to start
+
+Each reply runs in a fresh copy of the Antigravity CLI, and before it
+reads your prompt the CLI signs in and fetches your account's settings
+from Google, which takes three to four seconds. To hide that wait,
+Polyglot AI starts the next copy ahead of time: when you pick a Gemini
+(Google account) model, and again as each reply finishes. With one
+waiting, the first words arrive in three to four seconds instead of
+about seven.
+
+- The waiting copy runs in the same sandbox, with every tool action
+  denied, and is sent nothing until you send a message. It uses none
+  of your allowance.
+- It is signed in as the Google account Antigravity held when it
+  started. Every message first asks Antigravity who is signed in now
+  (about half a second). If that is another account, or nobody, the
+  waiting copy is stopped and never sees the message. Disconnecting
+  while a copy is still starting withholds the message from it too.
+  A copy is only used if Antigravity was also asked while that copy
+  was starting and named the same account. If your Antigravity does
+  not say which account is signed in, no copy is kept waiting and
+  every reply starts the slow way.
+- It is stopped after ten minutes without a message, when you sign
+  out, when you pick another provider's model, and when the app
+  closes. The message after that starts a copy the slow way.
+- A reply that finishes after you have moved to another model or
+  provider starts nothing: only the model you are on has a copy
+  waiting.
+- Changing model, or the set of tools (an MCP server connecting, say),
+  needs a new copy, so the first message afterwards may be slow.
+- The first message after starting the app can still be slow if you
+  send it before the copy has finished signing in.
+
+Where the time of a reply went is in the log
+(`~/.local/share/polyglot-ai/logs/polyglot-ai.log`), one line per
+reply starting `Google sign-in (model):`. It
+says when the CLI was ready, when the first output came, and whether
+the CLI went quiet or had to retry.
+
+### Gemini (Google account) lists fewer models than I expected
+
+The picker shows exactly what `agy models` prints for the signed-in
+account, and that follows your Google plan: an account may be offered a
+single model family at several reasoning levels (Low to XHigh) and
+nothing else. Run `agy models` in a terminal to compare, and
+`agy usage` to see which models your weekly limit covers. If the
+terminal shows more than the picker, press **Refresh models** in
+Settings → Accounts. Models your plan doesn't include are available
+through the **Google** API-key entry.
+
+### Sign in with Google says "Signed in, but: Access denied"
+
+Chat runs the Antigravity CLI inside an isolated sandbox, which needs
+`bubblewrap` and `xdg-dbus-proxy` installed and the desktop keyring
+unlocked. The `.deb` and `.rpm` packages install both; with the
+AppImage or a pip install, run
+`sudo apt install bubblewrap xdg-dbus-proxy` (or your distribution's
+equivalent). Press **Check** in Connection Status for the exact reason.
+
+### Chats through the Google sign-in don't appear in `agy conversations list`
+
+That is intended. The sandboxed CLI is given a temporary home, so its
+history, logs and cache for the run are thrown away when it exits. The
+conversation is kept in Polyglot AI as usual.
+
+### "Antigravity ran a tool even though its tools are switched off"
+
+On the Google sign-in, Antigravity itself is not meant to run anything:
+Polyglot AI runs its own tools and Antigravity's are all denied. Every
+tool action is denied for the run, but it is Antigravity that enforces
+those rules; Polyglot AI can only watch what it reports. If a tool is
+reported to have run, the reply is stopped there. That ends the run. It
+does not undo what the tool did, so check what it was (the message
+names it).
+Please report it, and use the **Google** API-key entry in the meantime.
+
+### A model disappeared from the picker
+
+The provider refused it for your account ("model not found" or "no
+access"), so it was hidden rather than left there to fail again. It is
+tried again after a week, or straight away when a **Check** in
+Connection Status succeeds with it. **Refresh models** in the same card
+brings every hidden model back at once; changing key, account or plan
+does too.
+
+### The model button says "Select model" after I disconnected a subscription
+
+The model you were using ran on that subscription. The app does not
+move you to another model on its own, because the next one on the list
+is usually the same model under an API key, which is billed per use.
+Sign in again in **Settings → Accounts** and the model comes back, or
+pick another model yourself.
+
 ### Chat reply cuts off
 
 - Check the model's context limit vs your conversation length.

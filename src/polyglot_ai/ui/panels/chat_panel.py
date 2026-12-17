@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path  # noqa: F401 — still used by downstream methods we haven't touched
 from typing import TYPE_CHECKING
 
 import json
 
-from PyQt6.QtCore import QPoint, Qt, QTimer
+from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
     QFileDialog,
@@ -21,8 +22,9 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPushButton,
-    QScrollArea,
+    QSizePolicy,
     QSplitter,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +41,8 @@ from polyglot_ai.ui.panels.chat_attachments import AttachmentManager
 from polyglot_ai.ui.panels.chat_commands import handle_slash_command
 from polyglot_ai.ui.panels.chat_input import ChatInput
 from polyglot_ai.ui.panels.chat_message import ChatMessage
+from polyglot_ai.ui.panels.chat_markdown import project_path
+from polyglot_ai.ui.panels.chat_transcript import Transcript, TranscriptSearch, ToolActivity
 
 if TYPE_CHECKING:
     from polyglot_ai.core.ai.context import ContextBuilder
@@ -46,6 +50,9 @@ if TYPE_CHECKING:
     from polyglot_ai.core.database import Database
 
 logger = logging.getLogger(__name__)
+
+# How long after a click on a switched-off button its reason appears.
+_EXPLAIN_DELAY_MS = 120
 
 # Height of the flat buttons in the panel header.
 _HEADER_BUTTON_HEIGHT = 24
@@ -63,6 +70,18 @@ _AGENT_MODE_INSTRUCTION = (
     "other commands still need the user's approval, so only call those when the "
     "task requires them. When you are done, finish with a short summary: what "
     "you changed, what you ran, and anything that still fails or needs a decision."
+)
+
+# Added to the system prompt for a model that can't call tools (or is
+# reached through a provider that can't pass them on). The rest of the
+# prompt describes tools; without this the model writes as if it had
+# used them.
+_NO_TOOLS_INSTRUCTION = (
+    "\n\n[NO TOOLS IN THIS CHAT] You cannot call tools here: you can't read or "
+    "change files, run commands or search the web, whatever the text above says. "
+    "Work from the conversation and the project context you were given. When a "
+    "change is needed, show it as code for the user to apply, and never say you "
+    "ran, edited or checked something."
 )
 
 # Greetings / filler words that produce useless conversation titles when
@@ -293,7 +312,9 @@ def format_tool_activity(label: str, arguments: str, result: str) -> tuple[str, 
     if len(detail) > 100:
         detail = detail[:99] + "…"
 
-    failed = isinstance(result, str) and result.lstrip().lower().startswith("error")
+    failed = isinstance(result, str) and result.lstrip().lower().startswith(
+        ("error", "failed", "user rejected", "✗")
+    )
     mark = "✗" if failed else "✓"
     text = f"{mark} {_html.escape(label)}"
     if failed:
@@ -304,6 +325,27 @@ def format_tool_activity(label: str, arguments: str, result: str) -> tuple[str, 
             f"padding: 0 4px; border-radius: 3px;'>{_html.escape(detail)}</span>"
         )
     return text, failed
+
+
+_tool_done_labels = {
+    "web_search": "Searched the web",
+    "file_read": "Read file",
+    "file_search": "Searched files",
+    "list_directory": "Listed directory",
+    "git_status": "Checked git status",
+    "git_diff": "Got git diff",
+    "git_log": "Got git log",
+    "git_show_file": "Read file from git",
+    "shell_exec": "Ran command",
+    "file_write": "Wrote file",
+    "file_patch": "Patched file",
+    "file_delete": "Deleted file",
+    "dir_create": "Created directory",
+    "dir_delete": "Deleted directory",
+    "git_commit": "Committed changes",
+    "aws_cli": "Ran AWS command",
+    "aws_logs_tail": "Fetched CloudWatch logs",
+}
 
 
 class ChatPanel(QWidget):
@@ -332,12 +374,21 @@ class ChatPanel(QWidget):
         # Model the user picked this session (or that came back with a
         # reopened conversation); it survives list refreshes, where the
         # Settings default would otherwise win.
+        self._model_refresh = 0
         self._session_model: str | None = None
         # Model of a reopened conversation that the list doesn't offer
         # yet: at startup the providers haven't reported in, so a
         # subscription model isn't there to select. Applied as soon as
         # it appears; dropped when the user moves on.
         self._pending_model: str | None = None
+        # Why no model is selected, when a subscription went away; said
+        # when a message is sent without one.
+        self._model_notice = ""
+        self._tool_restriction = ""
+        self._restriction_timer = QTimer(self)
+        self._restriction_timer.setSingleShot(True)
+        self._restriction_timer.timeout.connect(self._show_tool_restriction)
+        self._restriction_button: QPushButton | None = None
         # Agent mode: the AI edits project files and runs tests, linters
         # and builds without an approval card for each step. The saved
         # preference is read once, when the panel can first see Settings.
@@ -376,8 +427,18 @@ class ChatPanel(QWidget):
         header_layout.setContentsMargins(12, 6, 8, 6)
         header_layout.setSpacing(2)
         self._header_label = QLabel("AI ASSISTANT")
-        header_layout.addWidget(self._header_label)
-        header_layout.addStretch()
+        self._header_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._header_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header_layout.addWidget(self._header_label, 1)
+        self._rename_btn = QPushButton("✎")
+        self._rename_btn.setToolTip("Rename conversation")
+        self._rename_btn.setFixedWidth(28)
+        self._rename_btn.clicked.connect(self._rename_current)
+        self._rename_btn.hide()
+        header_layout.addWidget(self._rename_btn)
+        self._find_btn = QPushButton("Find")
+        self._find_btn.setToolTip("Find in chat or browse bookmarks (Ctrl+F)")
+        header_layout.addWidget(self._find_btn)
 
         # Bootstrap-mode toggle. When enabled, shell_exec is auto-
         # approved for 15 minutes so `npm install` / `pip install` /
@@ -521,7 +582,10 @@ class ChatPanel(QWidget):
         msg_layout.setContentsMargins(0, 0, 0, 0)
         msg_layout.setSpacing(0)
 
-        self._scroll = QScrollArea()
+        self._transcript_search = TranscriptSearch(self)
+        msg_layout.addWidget(self._transcript_search)
+        self._find_btn.clicked.connect(self.open_transcript_search)
+        self._scroll = Transcript()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._message_widget = QWidget()
@@ -614,11 +678,29 @@ class ChatPanel(QWidget):
         self._model_picker.setup_requested.connect(lambda _family: self._open_settings_from_menu())
         self._model_picker.about_to_open.connect(self._sync_model_prefs)
         toolbar_layout.addWidget(self._model_picker)
+        self._context_info = QPushButton("Context")
+        self._context_info.setToolTip(
+            "Inspect the last request's estimated input and project files"
+        )
+        self._context_info.clicked.connect(self._show_context)
+        self._context_rules: dict[str, dict[str, str]] = {}
+        self._files_root: Path | None = None
+        self._manage_btn = QPushButton("Files")
+        self._manage_btn.setToolTip("Pin or exclude automatic project excerpts")
+        self._manage_btn.clicked.connect(self._manage_context)
+        self._chat_btn = QPushButton("Chat")
+        self._chat_btn.setCheckable(True)
+        self._chat_btn.setChecked(True)
+        self._chat_btn.setFixedHeight(24)
+        self._chat_btn.clicked.connect(self._select_chat)
+        toolbar_layout.addWidget(self._chat_btn)
+        self._last_context = "No request yet."
 
         # Plan mode toggle (small pill)
         self._plan_btn = QPushButton("Plan")
         self._plan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._plan_btn.setToolTip("Ask AI to plan before coding")
+        self._plan_tip = "Ask AI to plan before coding"
+        self._plan_btn.setToolTip(self._plan_tip)
         self._plan_btn.setFixedHeight(24)
         self._plan_btn.setCheckable(True)
         self._plan_btn.clicked.connect(self._toggle_plan_mode)
@@ -629,13 +711,14 @@ class ChatPanel(QWidget):
         # verification commands run without an approval card.
         self._agent_btn = QPushButton("Agent")
         self._agent_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._agent_btn.setToolTip(
+        self._agent_tip = (
             "Agent mode: the AI works through the task on its own. It edits "
             "project files and runs tests, linters and builds without asking.\n"
             "Deleting files, committing, installing packages and anything "
             "outside the project still ask first.\n"
             "Every edit is listed in the Changes tab, where you can roll it back."
         )
+        self._agent_btn.setToolTip(self._agent_tip)
         self._agent_btn.setFixedHeight(24)
         self._agent_btn.setCheckable(True)
         self._agent_btn.toggled.connect(self.set_agent_mode)
@@ -652,6 +735,8 @@ class ChatPanel(QWidget):
         self._search_btn.clicked.connect(self._toggle_search_mode)
         self._search_mode = False
         toolbar_layout.addWidget(self._search_btn)
+        for button in (self._plan_btn, self._agent_btn, self._search_btn):
+            button.installEventFilter(self)  # see ``eventFilter``
 
         # Templates button — painted icon
         self._template_btn = QPushButton()
@@ -674,6 +759,9 @@ class ChatPanel(QWidget):
 
         self._streaming_dot = QLabel("●")
         self._streaming_dot.hide()
+        status_layout.addWidget(self._context_info)
+        status_layout.addWidget(self._manage_btn)
+        status_layout.addStretch()
         status_layout.addWidget(self._streaming_dot)
 
         self._token_label = QLabel("")
@@ -681,7 +769,7 @@ class ChatPanel(QWidget):
 
         self._cap_label = QLabel("")
         status_layout.addWidget(self._cap_label)
-        toolbar_layout.addWidget(self._status_widget)
+        card_layout.insertWidget(0, self._status_widget)
 
         # Send / Stop button (transforms during streaming)
         self._stop_btn = QPushButton("■ Stop")
@@ -857,19 +945,6 @@ class ChatPanel(QWidget):
             }}
             #toolbarIconBtn:hover {{ background-color: {tc.get("bg_hover")}; }}
         """)
-        if not self._plan_mode:
-            self._plan_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: transparent; color: {tc.get("text_tertiary")};
-                    font-size: {tc.FONT_SM}px; border: 1px solid {tc.get("border_card")};
-                    border-radius: {tc.RADIUS_LG}px; padding: 2px 10px;
-                }}
-                QPushButton:hover {{ color: {tc.get("text_heading")}; border-color: {tc.get("border_input")}; }}
-                QPushButton:checked {{
-                    background: {tc.get("accent_primary")}; color: {tc.get("text_on_accent")};
-                    border-color: {tc.get("accent_primary")};
-                }}
-            """)
         self._agent_btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent; color: {tc.get("text_tertiary")};
@@ -882,6 +957,10 @@ class ChatPanel(QWidget):
                 border-color: {tc.get("accent_primary")}; font-weight: 600;
             }}
         """)
+        self._chat_btn.setStyleSheet(self._agent_btn.styleSheet())
+        self._plan_btn.setStyleSheet(self._agent_btn.styleSheet())
+        for button in (self._find_btn, self._rename_btn, self._manage_btn, self._context_info):
+            button.setStyleSheet(self._chrome_button_style())
         self._search_btn.setStyleSheet(f"""
             #toolbarSearchBtn {{
                 background-color: transparent; border: none;
@@ -941,7 +1020,9 @@ class ChatPanel(QWidget):
 
         self._model_picker.set_options(default_options())
         self._sync_model_prefs()
-        self._select_preferred_model()
+        # A placeholder list: nothing is known yet about which
+        # subscriptions are connected, so nothing is said about them.
+        self._select_preferred_model(announce=False)
 
     def _sync_model_prefs(self) -> None:
         """Load the starred default and the recent list from Settings."""
@@ -949,7 +1030,9 @@ class ChatPanel(QWidget):
         recent = self._setting("ai.recent_models")
         self._model_picker.set_recent(recent if isinstance(recent, list) else [])
 
-    def _select_preferred_model(self) -> None:
+    def _select_preferred_model(
+        self, previous: str | None = None, *, announce: bool = True
+    ) -> None:
         """Pick the model the panel should be on after the list changed.
 
         A reopened conversation's model that was waiting for its
@@ -958,36 +1041,204 @@ class ChatPanel(QWidget):
         be a bare name ("gpt-5.5") or provider-qualified
         ("openai:gpt-5.5"). Otherwise whatever is still selected, and
         failing all of that the first model in the list.
+
+        One case selects nothing: the model in use (or the default) ran
+        on a subscription that is no longer connected. Falling back
+        would land on the same model name under an API key, or another
+        paid model, and start spending credit without anyone choosing
+        to. ``previous`` is what was selected before the list changed.
         """
         picker = self._model_picker
         if self._pending_model and picker.select(self._pending_model):
             self._session_model = picker.current_id()
             self._pending_model = None
-        candidates = [
-            self._session_model,
-            str(self._setting("ai.default_model") or ""),
-            picker.current_id(),
-        ]
-        if not any(candidate and picker.select(candidate) for candidate in candidates):
-            picker.select_first()
+        lost = self._restore_selection(previous)
+        if lost:
+            # Remember even an automatically selected subscription across
+            # subsequent refreshes, when the picker is already empty.
+            if announce:
+                self._session_model = lost
+            picker.clear_selection()
+            self._set_model_notice(lost if announce else "")
+            return
         # The selection may not have changed (so no signal), but the
         # label can still be blank from before the status bar existed.
         if getattr(self, "_cap_label", None) is not None and picker.current_id():
             self._on_model_changed(picker.current_id())
 
+    def _restore_selection(self, previous: str | None) -> str | None:
+        """Select the preferred model that is on offer.
+
+        Returns the subscription model that should have been selected
+        and can't be, when there is one; nothing is selected then.
+        """
+        picker = self._model_picker
+
+        def gone_subscription(full_id: str) -> bool:
+            provider = model_catalog.provider_of(full_id)
+            return model_catalog.is_subscription(provider) and picker.resolve(full_id) is None
+
+        session = self._session_model
+        if session:
+            if picker.select(session):
+                return None
+            if gone_subscription(session):
+                return session
+        # What was on screen a moment ago, chosen or not.
+        shown = picker.current_id() or previous
+        if shown and gone_subscription(shown):
+            return shown
+        default = str(self._setting("ai.default_model") or "")
+        if default:
+            if picker.select(default):
+                return None
+            if gone_subscription(default):
+                return default
+        if not (shown and picker.select(shown)):
+            picker.select_first()
+        return None
+
+    def _set_model_notice(self, lost: str) -> None:
+        """Say why no model is selected (``lost``: the subscription model that went away)."""
+        if not lost:
+            self._model_notice = ""
+            if getattr(self, "_cap_label", None) is not None:
+                self._cap_label.setText("")
+                self._cap_label.setToolTip("")
+            return
+        which = model_catalog.subscription_label(model_catalog.provider_of(lost))
+        name = model_catalog.display_name(lost)
+        self._model_notice = (
+            f"No model is selected. {name} runs on your {which}, which isn't connected. "
+            "Sign in again in Settings → Accounts, or choose another model. "
+            "Models under an API key are billed per use, so one wasn't picked for you."
+        )
+        if getattr(self, "_cap_label", None) is not None:
+            self._cap_label.setText(f"{which[0].upper()}{which[1:]} not connected · choose a model")
+            self._cap_label.setToolTip(self._model_notice)
+
     def _on_model_changed(self, full_id: str) -> None:
-        """Update capability label when model changes."""
-        caps = model_catalog.capabilities(full_id)
-        parts = []
-        if caps["vision"]:
-            parts.append("Vision")
-        if caps["tools"]:
-            parts.append("Tools")
-        if caps["reasoning"]:
-            parts.append("Reasoning")
-        if caps["fast"]:
-            parts.append("Fast")
-        self._cap_label.setText(" · ".join(parts))
+        """The selected model changed: show what it can do, switch off what it can't."""
+        self._model_notice = ""
+        self._cap_label.setToolTip("")
+        provider = model_catalog.provider_of(full_id)
+        if model_catalog.is_text_only(provider):
+            self._cap_label.setText("Text chat only")
+        else:
+            caps = model_catalog.capabilities(full_id)
+            parts = []
+            if caps["vision"]:
+                parts.append("Vision")
+            if caps["tools"]:
+                parts.append("Tools")
+            if caps["reasoning"]:
+                parts.append("Reasoning")
+            if caps["fast"]:
+                parts.append("Fast")
+            self._cap_label.setText(" · ".join(parts))
+        self._apply_model_limits(full_id)
+        self._get_ready_for(full_id)
+
+    def _get_ready_for(self, full_id: str | None) -> None:
+        """Let a provider that is slow to start prepare for the next message.
+
+        The Google sign-in starts a CLI for every reply, which spends
+        seconds signing in before it reads the prompt. Told which model
+        and tools are coming, it does that now. Other providers have
+        no ``warm_up`` and nothing happens.
+        """
+        manager = getattr(self, "_provider_manager", None)
+        if not manager or not full_id:
+            return
+        try:
+            found = manager.get_provider_for_model(full_id)
+            chosen = found[0] if found else None
+            # A provider the chat has moved away from stops waiting.
+            for other in getattr(manager, "get_all_providers", list)():
+                release = getattr(other, "release", None)
+                if other is not chosen and callable(release):
+                    release()
+            warm_up = getattr(chosen, "warm_up", None)
+            if callable(warm_up):
+                provider, model_id = found
+                warm_up(model_id, self._tools_for(model_id, getattr(provider, "name", "")))
+        except Exception:
+            logger.debug("Could not prepare %s ahead of the next message", full_id, exc_info=True)
+
+    def _no_tools_reason(self, full_id: str) -> str:
+        """Why the selected model can't use tools, in a sentence."""
+        provider = model_catalog.provider_of(full_id)
+        name = model_catalog.display_name(full_id)
+        if "tools" in model_catalog.provider_limits(provider):
+            which = model_catalog.subscription_label(provider)
+            other = model_catalog.paid_alternative(provider)
+            return (
+                f"{name} is running through your {which}, which is text "
+                f"chat only. Pick {other} to use this."
+            )
+        return f"{name} can't call tools. Pick another model to use this."
+
+    def _apply_model_limits(self, full_id: str) -> None:
+        """Disable Plan, Agent and web search for a model that can't call tools.
+
+        All three work by the model calling tools. Left enabled, they
+        would look switched on while doing nothing. The choices
+        themselves are kept, so switching back to a capable model
+        restores them.
+        """
+        can_use_tools = model_catalog.supports_tools(full_id)
+        self._restriction_timer.stop()
+        self._restriction_button = None
+        # Qt shares a tooltip across widgets. Leave unrelated tips alone.
+        if self._tool_restriction and QToolTip.text() == self._tool_restriction:
+            QToolTip.hideText()
+        self._tool_restriction = "" if can_use_tools else self._no_tools_reason(full_id)
+        for button, tip in (
+            (self._plan_btn, self._plan_tip),
+            (self._agent_btn, self._agent_tip),
+            (getattr(self, "_search_btn", None), None),
+        ):
+            if button is None:
+                continue
+            if tip is None:
+                # Remember this button's own tooltip the first time.
+                tip = button.property("_normal_tip")
+                if tip is None:
+                    tip = button.toolTip()
+                    button.setProperty("_normal_tip", tip)
+            button.setEnabled(can_use_tools)
+            button.setToolTip(tip if can_use_tools else self._tool_restriction)
+
+    def eventFilter(self, watched, event) -> bool:
+        """Explain tool restrictions on release, after Qt dismisses any hover tip."""
+        if (
+            event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+            and self._tool_restriction
+            and self.isEnabled()
+            and watched in (self._plan_btn, self._agent_btn, self._search_btn)
+            and not watched.isEnabled()
+            and watched.rect().contains(event.position().toPoint())
+        ):
+            # A moment later, not now. Qt hides any tooltip on a mouse
+            # release, and on the window becoming active, which the same
+            # click causes when the app was in the background.
+            self._restriction_button = watched
+            self._restriction_timer.start(_EXPLAIN_DELAY_MS)
+        return super().eventFilter(watched, event)
+
+    def _show_tool_restriction(self) -> None:
+        """Say why ``button`` is off, if the selected model is still the reason."""
+        button, self._restriction_button = self._restriction_button, None
+        if button is None or not self._tool_restriction:
+            return
+        try:
+            if not button.isVisible() or button.isEnabled() or not self.isEnabled():
+                return
+            where = button.mapToGlobal(QPoint(0, button.height()))
+            QToolTip.showText(where, self._tool_restriction, button)
+        except RuntimeError:
+            pass  # the panel was closed in the meantime
 
     def _on_model_picked(self, full_id: str) -> None:
         """The user chose a model: keep it for the session, remember it as recent."""
@@ -1113,33 +1364,23 @@ class ChatPanel(QWidget):
 
     # ─── Stop generation ────────────────────────────────────────────
 
+    def _select_chat(self):
+        if self._plan_mode:
+            self._toggle_plan_mode()
+        self.set_agent_mode(False)
+
     def _toggle_plan_mode(self) -> None:
         """Toggle plan mode — AI plans before coding."""
         self._plan_mode = not self._plan_mode
+        self._plan_btn.setChecked(self._plan_mode)
         if self._plan_mode:
-            self._plan_btn.setText("▾ Plan ✓")
-            self._plan_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {tc.get("bg_feedback_pos")}; color: {tc.get("accent_success_muted")}; font-size: {tc.FONT_MD}px;
-                    border: 1px solid {tc.get("border_feedback_pos")}; border-radius: {tc.RADIUS_LG}px;
-                    padding: 4px 12px;
-                    font-family: -apple-system, 'Segoe UI', sans-serif;
-                }}
-                QPushButton:hover {{ background: {tc.get("bg_feedback_pos_hover")}; }}
-            """)
-            self._input.setPlaceholderText("Ask a question with /plan...")
-        else:
-            self._plan_btn.setText("▾ Plan")
-            self._plan_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: transparent; color: {tc.get("text_tertiary")}; font-size: {tc.FONT_MD}px;
-                    border: 1px solid {tc.get("border_card")}; border-radius: {tc.RADIUS_LG}px;
-                    padding: 4px 12px;
-                    font-family: -apple-system, 'Segoe UI', sans-serif;
-                }}
-                QPushButton:hover {{ background: {tc.get("bg_user_bubble_long")}; color: {tc.get("text_heading")}; border-color: {tc.get("text_muted")}; }}
-            """)
-            self._input.setPlaceholderText("Reply... (Shift+Enter for new line)")
+            self.set_agent_mode(False)
+        self._chat_btn.setChecked(not self._agent_mode and not self._plan_mode)
+        self._input.setPlaceholderText(
+            "Ask AI to plan before coding…"
+            if self._plan_mode
+            else "Reply... (Shift+Enter for new line)"
+        )
 
     # ─── Agent mode ─────────────────────────────────────────────────
 
@@ -1156,6 +1397,9 @@ class ChatPanel(QWidget):
         enabled = bool(enabled)
         changed = enabled != self._agent_mode
         self._agent_mode = enabled
+        if enabled and self._plan_mode:
+            self._toggle_plan_mode()
+        self._chat_btn.setChecked(not enabled and not self._plan_mode)
         if self._agent_btn.isChecked() != enabled:
             self._agent_btn.blockSignals(True)
             self._agent_btn.setChecked(enabled)
@@ -1381,6 +1625,13 @@ class ChatPanel(QWidget):
 
         provider, model_id = result
 
+        if not model_catalog.supports_tools(model_id, getattr(provider, "name", "")):
+            # A plan is carried out by the model calling tools.
+            self._add_system_message(
+                "This plan can't be run with the selected model. " + self._no_tools_reason(full_id)
+            )
+            return
+
         # Build system prompt (inform the builder which tools are registered
         # right now so tool-dependent directives like sequential-thinking are
         # only emitted when the corresponding tool actually exists).
@@ -1390,9 +1641,9 @@ class ChatPanel(QWidget):
                 self._context_builder.set_available_tools(
                     [t.get("name", "") for t in self._tools if isinstance(t, dict)]
                 )
-            from polyglot_ai.core.async_utils import run_blocking
-
-            system_prompt = await run_blocking(self._context_builder.build_system_prompt)
+            system_prompt = await self._project_prompt(
+                plan.summary, str(self._setting("ai.system_prompt") or "")
+            )
 
         # Create executor — on the app-wide bus, where the Plan panel's
         # plan:* subscriptions (startup/ui_wiring.py) live. A private bus
@@ -1411,7 +1662,9 @@ class ChatPanel(QWidget):
         # executing model supports vision — without this the plan
         # executor silently dropped every attached image.
         if self._current_conversation:
-            has_vision = model_catalog.capabilities(model_id)["vision"]
+            has_vision = model_catalog.capabilities(model_id, getattr(provider, "name", ""))[
+                "vision"
+            ]
             messages = self._current_conversation.get_api_messages(include_images=has_vision)
             executor.set_messages(messages)
 
@@ -1628,7 +1881,9 @@ class ChatPanel(QWidget):
 
         full_id, display_model = self._get_selected_model()
         if not full_id:
-            self._add_system_message("Please select a model from the dropdown.")
+            self._add_system_message(
+                self._model_notice or "Please select a model from the dropdown."
+            )
             return
 
         result = self._provider_manager.get_provider_for_model(full_id)
@@ -1659,15 +1914,19 @@ class ChatPanel(QWidget):
 
         content = text
         if mentioned_files:
-            for mf in mentioned_files:
-                try:
-                    fc = (Path(project_root) / mf).read_text(encoding="utf-8", errors="replace")
-                    content += f"\n\n--- {mf} ---\n```\n{fc}\n```"
-                except OSError as exc:
+            from polyglot_ai.core.context_files import read_mentioned
+
+            for mf in dict.fromkeys(mentioned_files):
+                fc, note = read_mentioned(Path(project_root), mf)
+                if fc is None:
                     # Don't silently send the prompt without the file —
                     # the model would answer as if it had seen it.
-                    content += f"\n\n--- {mf} --- (could not be read: {exc})"
-                    self._add_system_message(f"Couldn't attach @{mf}: {exc}")
+                    content += f"\n\n--- {mf} --- (not attached: {note})"
+                    self._add_system_message(f"@{mf} was not attached: {note}.")
+                    continue
+                content += f"\n\n--- {mf} ---\n```\n{fc}\n```"
+                if note:
+                    self._add_system_message(f"@{mf}: {note}.")
         attachment_info = []
         message_attachments: list[Attachment] = []
 
@@ -1718,31 +1977,19 @@ class ChatPanel(QWidget):
                     )
                 ):
                     try:
-                        file_content = Path(att["path"]).read_text(
-                            encoding="utf-8", errors="replace"
-                        )
-                        # Scan for secrets before sending to AI provider
-                        from polyglot_ai.core.security import (
-                            scan_content_for_secrets,
-                            is_secret_file,
-                        )
+                        path = Path(att["path"])
+                        from polyglot_ai.core.context_files import read_mentioned
 
-                        if is_secret_file(Path(att["filename"])):
-                            content += (
-                                f"\n\nSkipped attachment **{att['filename']}** "
-                                "— file name matches a known secret pattern "
-                                "(e.g. .env, credentials). Remove secrets before attaching."
-                            )
+                        root = (
+                            Path(project_root)
+                            if project_root and path.is_relative_to(project_root)
+                            else path.parent
+                        )
+                        file_content, note = read_mentioned(root, path.relative_to(root).as_posix())
+                        if note:
+                            self._add_system_message(f"{att['filename']}: {note}")
+                        if file_content is None:
                             continue
-                        secret_hits = scan_content_for_secrets(file_content)
-                        if secret_hits:
-                            content += (
-                                f"\n\nSkipped attachment **{att['filename']}** "
-                                f"— detected {len(secret_hits)} secret pattern(s). "
-                                "Remove secrets before attaching."
-                            )
-                            continue
-
                         content += f"\n\n--- {att['filename']} ---\n```\n{file_content}\n```"
                     except Exception:
                         content += f"\n\n[Attached: {att['filename']}]"
@@ -1763,6 +2010,22 @@ class ChatPanel(QWidget):
             chips = "Attached: " + ", ".join(a["filename"] for a in attachment_info)
             display_text = f"{chips}\n\n{text}" if text else chips
         self._add_message_widget("user", display_text)
+
+        if message_attachments and not model_catalog.capabilities(full_id)["vision"]:
+            # Images are left out of the request for a model that can't
+            # read them. Say so, rather than let the reply ignore them.
+            provider = model_catalog.provider_of(full_id)
+            if "vision" in model_catalog.provider_limits(provider):
+                which = model_catalog.subscription_label(provider)
+                other = model_catalog.paid_alternative(provider)
+                why = f"your {which} can't take images here"
+                fix = f"Pick {other} to send images."
+            else:
+                why = f"{display_model} can't read images"
+                fix = "Pick a model marked Vision to send them."
+            count = len(message_attachments)
+            what = "The image wasn't sent" if count == 1 else f"The {count} images weren't sent"
+            self._add_system_message(f"{what}: {why}. {fix}")
 
         self._start_stream_task()
 
@@ -1790,29 +2053,15 @@ class ChatPanel(QWidget):
         # is open. Was saved by the dialog but never read until now.
         custom_prompt = str(self._setting("ai.system_prompt") or "").strip()
         if self._context_builder and self._context_builder._project_root:
-            # Offload to thread pool — both builders walk the
-            # filesystem and read source files, which can block the Qt
-            # event loop for 1-5s on large projects and trigger the OS
-            # "not responding" dialog.
-            from polyglot_ai.core.async_utils import run_blocking
-
-            user_text = ""
-            for msg in reversed(self._current_conversation.messages):
-                if msg.role == "user" and isinstance(msg.content, str):
-                    user_text = msg.content
-                    break
-            if user_text and self._auto_context_enabled():
-                # RAG path: the TF-IDF indexer picks files relevant to
-                # this message and build_augmented_prompt appends them
-                # (budgeted, secret-scanned). Falls back to the plain
-                # prompt internally when the index isn't ready.
-                system_prompt = await run_blocking(
-                    self._context_builder.build_augmented_prompt, user_text, custom_prompt
-                )
-            else:
-                system_prompt = await run_blocking(
-                    self._context_builder.build_system_prompt, custom_prompt
-                )
+            user_text = next(
+                (
+                    m.content
+                    for m in reversed(self._current_conversation.messages)
+                    if m.role == "user" and isinstance(m.content, str)
+                ),
+                "",
+            )
+            system_prompt = await self._project_prompt(user_text, custom_prompt)
         if not system_prompt:
             system_prompt = (
                 "You are Polyglot AI, a helpful general-purpose assistant. "
@@ -1824,8 +2073,15 @@ class ChatPanel(QWidget):
             if custom_prompt:
                 system_prompt += "\n\n" + custom_prompt
 
+        # What this model, through this provider, can do. Plan mode,
+        # Agent mode and web search all work by calling tools, so none
+        # of them is switched on for a model that can't.
+        can_use_tools = model_catalog.supports_tools(model_id, getattr(provider, "name", ""))
+
         # Plan mode: instruct AI to use create_plan tool
-        if self._plan_mode:
+        if not can_use_tools:
+            system_prompt = (system_prompt or "") + _NO_TOOLS_INSTRUCTION
+        elif self._plan_mode:
             plan_instruction = (
                 "\n\n[PLAN MODE ACTIVE] You MUST call the `create_plan` tool before "
                 "writing any code. Analyze the user's request and create a structured "
@@ -1840,7 +2096,7 @@ class ChatPanel(QWidget):
             system_prompt = (system_prompt or "") + _AGENT_MODE_INSTRUCTION
 
         # Web search mode: instruct AI to use web_search tool
-        if getattr(self, "_search_mode", False):
+        if can_use_tools and getattr(self, "_search_mode", False):
             search_instruction = (
                 "\n\n[WEB SEARCH ENABLED] You have access to the web_search tool. "
                 "When the user asks about recent events, current information, documentation, "
@@ -1850,10 +2106,9 @@ class ChatPanel(QWidget):
             system_prompt = (system_prompt or "") + search_instruction
 
         # Check if model supports vision for image attachments
-        has_vision = model_catalog.capabilities(model_id)["vision"]
+        has_vision = model_catalog.capabilities(model_id, getattr(provider, "name", ""))["vision"]
         messages = self._current_conversation.get_api_messages(include_images=has_vision)
 
-        self._add_separator()
         model_label = f"{display_model} ({provider.display_name})"
 
         # Show thinking indicator while waiting for first token
@@ -1862,9 +2117,9 @@ class ChatPanel(QWidget):
         self._scroll_to_bottom()
         first_token_received = False
 
-        self._current_assistant_msg = ChatMessage("assistant", "", model=model_label)
-        self._current_assistant_msg.on_apply_code = self._apply_code_blocks
-        self._current_assistant_msg.on_run_command = self._run_command
+        self._current_assistant_msg = self._make_message("assistant", "", model_label)
+        self._current_assistant_msg.on_apply_code = self._approve_and_apply
+        self._current_assistant_msg.on_run_command = self._approve_and_run
         self._current_assistant_msg.on_regenerate = lambda: self._regenerate_last()
 
         full_content = ""
@@ -1883,10 +2138,11 @@ class ChatPanel(QWidget):
         assistant_committed = False
 
         try:
+            request, tools = self._prepare_request(messages, system_prompt, provider, model_id)
             async for chunk in provider.stream_chat(
-                messages=messages,
+                messages=request.messages,
                 model=model_id,
-                tools=self._tools,
+                tools=tools,
                 system_prompt=system_prompt,
                 **self._generation_params(),
             ):
@@ -1910,7 +2166,7 @@ class ChatPanel(QWidget):
                     if self._current_assistant_msg:
                         self._current_assistant_msg.append_reasoning(chunk.delta_reasoning)
 
-                tool_acc.add_chunk(chunk.tool_calls)
+                tool_acc.take(chunk)
 
                 if chunk.usage:
                     usage_info = chunk.usage
@@ -1922,9 +2178,15 @@ class ChatPanel(QWidget):
             tool_calls_list = None
             if not tool_acc.empty:
                 logger.info("Tool calls accumulated: %s", tool_acc.summary())
-                tool_calls_list = tool_acc.build() or None
-                if tool_calls_list is None:
+                # Only from a reply that ended by asking for them. One
+                # that failed, was cut short or just stopped gives none.
+                tool_calls_list = tool_acc.finished_calls() or None
+                if tool_acc.unfinished:
+                    self._say_tools_were_not_run(tool_acc.unfinished)
+                elif tool_calls_list is None:
                     logger.warning("All tool calls filtered out (empty names)")
+            elif full_content and tool_acc.stopped_early:
+                self._say_reply_was_not_whole(tool_acc.stopped_early)
 
             assistant_msg = Message(
                 role="assistant",
@@ -1941,6 +2203,15 @@ class ChatPanel(QWidget):
             # A tool-only turn has no text: without this the transcript
             # showed an empty assistant bubble (with copy/regenerate
             # icons) above the approval card.
+            if self._current_assistant_msg:
+                self._current_assistant_msg.source_message = self._current_conversation.messages[-1]
+                usage = usage_info or {}
+                self._current_assistant_msg.set_usage(
+                    usage.get("prompt_tokens"),
+                    usage.get("completion_tokens"),
+                    interim=bool(tool_calls_list),
+                    complete=tool_acc.whole and tool_acc.empty,
+                )
             if tool_calls_list and not full_content and self._current_assistant_msg:
                 self._current_assistant_msg.hide()
 
@@ -1962,8 +2233,16 @@ class ChatPanel(QWidget):
                         tool_calls_list, provider, model_id, display_model, system_prompt
                     )
 
-            if full_content and not (
-                tool_calls_list and any(tc.function_name == "create_plan" for tc in tool_calls_list)
+            # Only a reply its provider called complete is offered as
+            # changes to apply or commands to run. One that failed, was
+            # cut short or just stopped coming is half a job.
+            if (
+                full_content
+                and not tool_acc.incomplete
+                and not (
+                    tool_calls_list
+                    and any(tc.function_name == "create_plan" for tc in tool_calls_list)
+                )
             ):
                 await self._auto_apply(full_content)
 
@@ -2045,6 +2324,7 @@ class ChatPanel(QWidget):
         ):
             self._current_conversation.messages.pop()
 
+        self._transcript_search.reset()
         # Remove last assistant widget from UI
         for i in range(self._message_layout.count() - 1, -1, -1):
             widget = self._message_layout.itemAt(i).widget()
@@ -2052,12 +2332,6 @@ class ChatPanel(QWidget):
                 widget.deleteLater()
                 self._message_layout.takeAt(i)
                 break
-            elif widget and widget is not self._welcome:
-                # Remove separator too
-                if widget.maximumHeight() <= 2:
-                    widget.deleteLater()
-                    self._message_layout.takeAt(i)
-                    break
 
         # Re-stream
         self._start_stream_task()
@@ -2098,11 +2372,13 @@ class ChatPanel(QWidget):
         self._current_conversation.messages = self._current_conversation.messages[:message_index]
 
         # Clear UI from that point
+        title = self._header_label.text() if self._current_conversation.id else ""
         self._clear_messages()
+        self._set_title(title)
         self._welcome.hide()
+        calls = {}
         for m in self._current_conversation.messages:
-            if m.role in ("user", "assistant", "tool"):
-                self._add_message_widget(m.role, m.content or "")
+            self._display_stored(m, calls)
 
         # Add edited message and resend
         user_msg = Message(role="user", content=new_text.strip())
@@ -2117,7 +2393,6 @@ class ChatPanel(QWidget):
         self, error_text: str, provider=None, model_id=None, display_model=None, system_prompt=None
     ) -> None:
         """Show error with retry button."""
-        self._add_separator()
         error_widget = QWidget()
         error_widget.setStyleSheet("background: transparent;")
         error_layout = QVBoxLayout(error_widget)
@@ -2235,7 +2510,6 @@ class ChatPanel(QWidget):
         """
         logger.info("Agent loop paused: %s", reason)
         conversation = self._current_conversation
-        self._add_separator()
         notice = QWidget()
         notice.setObjectName("agentPauseNotice")
         notice.setStyleSheet("background: transparent;")
@@ -2370,11 +2644,19 @@ class ChatPanel(QWidget):
             # are pinned once, here.
             from polyglot_ai.core.ai.tools import parse_arguments, prepare_arguments
 
-            arguments = (
-                tool_call.arguments
-                if is_mcp
-                else prepare_arguments(tool_call.function_name, tool_call.arguments)
-            )
+            try:
+                arguments = (
+                    tool_call.arguments
+                    if is_mcp
+                    else prepare_arguments(tool_call.function_name, tool_call.arguments)
+                )
+            except ValueError as exc:
+                result = f"Error: {exc}"
+                self._add_tool_activity(tool_call.function_name, "", result)
+                self._current_conversation.messages.append(
+                    Message(role="tool", content=result, tool_call_id=tool_call.id)
+                )
+                continue
 
             if is_mcp:
                 needs_approval = self._mcp_client.tool_needs_approval(tool_call.function_name)
@@ -2400,7 +2682,6 @@ class ChatPanel(QWidget):
             if needs_approval:
                 approved = await self._request_tool_approval(tool_call.function_name, arguments)
                 if not approved:
-                    self._add_separator()
                     self._add_message_widget(
                         "tool", f"**{tool_call.function_name}** rejected by user."
                     )
@@ -2413,6 +2694,7 @@ class ChatPanel(QWidget):
                     )
                     continue
 
+            started = time.monotonic()
             if is_mcp:
                 import json as _json
 
@@ -2446,29 +2728,10 @@ class ChatPanel(QWidget):
             else:
                 result = f"Error: Open a project to use '{tool_call.function_name}'"
             # Show compact tool status — not the raw output
-            _tool_done_labels = {
-                "web_search": "Searched the web",
-                "file_read": "Read file",
-                "file_search": "Searched files",
-                "list_directory": "Listed directory",
-                "git_status": "Checked git status",
-                "git_diff": "Got git diff",
-                "git_log": "Got git log",
-                "git_show_file": "Read file from git",
-                "shell_exec": "Ran command",
-                "file_write": "Wrote file",
-                "file_patch": "Patched file",
-                "file_delete": "Deleted file",
-                "dir_create": "Created directory",
-                "dir_delete": "Deleted directory",
-                "git_commit": "Committed changes",
-                "aws_cli": "Ran AWS command",
-                "aws_logs_tail": "Fetched CloudWatch logs",
-            }
             done_label = _tool_done_labels.get(
                 tool_call.function_name, f"Ran {tool_call.function_name}"
             )
-            self._add_tool_activity(done_label, arguments, result)
+            self._add_tool_activity(done_label, arguments, result, time.monotonic() - started)
 
             self._current_conversation.messages.append(
                 Message(role="tool", content=result, tool_call_id=tool_call.id)
@@ -2544,14 +2807,13 @@ class ChatPanel(QWidget):
         # Keep image parts through tool-call follow-ups for vision
         # models — the first stream sent them, so dropping them here
         # made the model lose sight of the image mid-conversation.
-        has_vision = model_catalog.capabilities(model_id)["vision"]
+        has_vision = model_catalog.capabilities(model_id, getattr(provider, "name", ""))["vision"]
         messages = self._current_conversation.get_api_messages(include_images=has_vision)
 
-        self._add_separator()
         model_label = f"{display_model} ({provider.display_name})"
-        self._current_assistant_msg = ChatMessage("assistant", "", model=model_label)
-        self._current_assistant_msg.on_apply_code = self._apply_code_blocks
-        self._current_assistant_msg.on_run_command = self._run_command
+        self._current_assistant_msg = self._make_message("assistant", "", model_label)
+        self._current_assistant_msg.on_apply_code = self._approve_and_apply
+        self._current_assistant_msg.on_run_command = self._approve_and_run
         self._current_assistant_msg.on_regenerate = lambda: self._regenerate_last()
         self._message_layout.addWidget(self._current_assistant_msg)
 
@@ -2561,14 +2823,16 @@ class ChatPanel(QWidget):
         # so DeepSeek-class providers accept the next turn.
         full_reasoning = ""
         tool_acc = ToolCallAccumulator()
+        usage_info = {}
         # True once this follow-up's assistant message has been appended and
         # its tool calls (if any) dispatched — see the cancel handler below.
         followup_committed = False
         try:
+            request, tools = self._prepare_request(messages, system_prompt, provider, model_id)
             async for chunk in provider.stream_chat(
-                messages=messages,
+                messages=request.messages,
                 model=model_id,
-                tools=self._tools,
+                tools=tools,
                 system_prompt=system_prompt,
                 **self._generation_params(),
             ):
@@ -2580,9 +2844,15 @@ class ChatPanel(QWidget):
                     full_reasoning += chunk.delta_reasoning
                     if self._current_assistant_msg:
                         self._current_assistant_msg.append_reasoning(chunk.delta_reasoning)
-                tool_acc.add_chunk(chunk.tool_calls)
+                tool_acc.take(chunk)
+                if chunk.usage:
+                    usage_info = chunk.usage
 
-            tool_calls_list = tool_acc.build() or None
+            tool_calls_list = tool_acc.finished_calls() or None
+            if tool_acc.unfinished:
+                self._say_tools_were_not_run(tool_acc.unfinished)
+            elif full_content and tool_acc.stopped_early:
+                self._say_reply_was_not_whole(tool_acc.stopped_early)
             logger.info(
                 "Follow-up stream done, content length: %d, tool_calls: %d",
                 len(full_content),
@@ -2600,6 +2870,8 @@ class ChatPanel(QWidget):
                     content=full_content if full_content else None,
                     tool_calls=tool_calls_list,
                     model=model_id,
+                    tokens_in=usage_info.get("prompt_tokens"),
+                    tokens_out=usage_info.get("completion_tokens"),
                     reasoning_content=full_reasoning if full_reasoning else None,
                 )
             )
@@ -2607,6 +2879,15 @@ class ChatPanel(QWidget):
             # during the nested tool execution below) must not re-append it.
             followup_committed = True
 
+            if self._current_assistant_msg:
+                self._current_assistant_msg.source_message = self._current_conversation.messages[-1]
+                usage = usage_info or {}
+                self._current_assistant_msg.set_usage(
+                    usage.get("prompt_tokens"),
+                    usage.get("completion_tokens"),
+                    interim=bool(tool_calls_list),
+                    complete=tool_acc.whole and tool_acc.empty,
+                )
             if tool_calls_list and not full_content and self._current_assistant_msg:
                 self._current_assistant_msg.hide()
 
@@ -2614,7 +2895,7 @@ class ChatPanel(QWidget):
             if tool_calls_list:
                 self._current_assistant_msg = None
                 return tool_calls_list
-            if full_content:
+            if full_content and not tool_acc.incomplete:
                 await self._auto_apply(full_content)
             return None
         except asyncio.CancelledError:
@@ -2679,6 +2960,7 @@ class ChatPanel(QWidget):
             conv.id = await self._db.create_conversation(
                 title, conv.model, project_root=str(root) if root else None
             )
+            self._set_title(title)
             item = QListWidgetItem(title)
             item.setData(Qt.ItemDataRole.UserRole, conv.id)
             item.setToolTip(title)
@@ -2697,23 +2979,28 @@ class ChatPanel(QWidget):
                     logger.exception("chat_panel: could not bind conversation to task")
 
         new_messages = conv.messages[self._persisted_message_count :]
+        widgets = {}
+        for i in range(self._message_layout.count()):
+            widget = self._message_layout.itemAt(i).widget()
+            source = getattr(widget, "source_message", None)
+            if source is not None:
+                widgets[id(source)] = widget
         for msg in new_messages:
-            await self._db.insert_message(
+            db_id = await self._db.insert_message(
                 conv.id,
                 msg.role,
                 content=msg.content,
-                tool_calls=[
-                    {"id": tc.id, "function": {"name": tc.function_name, "arguments": tc.arguments}}
-                    for tc in msg.tool_calls
-                ]
-                if msg.tool_calls
-                else None,
+                tool_calls=[tc.as_dict() for tc in msg.tool_calls] if msg.tool_calls else None,
                 tool_call_id=msg.tool_call_id,
                 model=msg.model,
                 tokens_in=msg.tokens_in,
                 tokens_out=msg.tokens_out,
                 reasoning_content=msg.reasoning_content,
             )
+            widget = widgets.get(id(msg))
+            if widget and db_id and self._current_conversation is conv:
+                widget.source_message = None
+                self._bind_bookmark(widget, db_id)
         # Append a single rolled-up note per persist call so the task
         # timeline doesn't get spammed with one entry per token. We log
         # how many user/assistant messages were just persisted plus the
@@ -2787,8 +3074,8 @@ class ChatPanel(QWidget):
         # user would rather use for actual chat. Skip the classifier
         # for that provider — the conversation just stays in "all"
         # until the user picks a category manually.
-        if getattr(provider, "name", "") == "claude_oauth":
-            logger.debug("Auto-classify: skipping for claude_oauth provider (rate-limit-sensitive)")
+        if model_catalog.runs_through_cli(getattr(provider, "name", "")):
+            logger.debug("Auto-classify: skipping for a CLI sign-in (rate-limit-sensitive)")
             return
 
         category = await _classify_conversation_category(messages, provider, model)
@@ -2982,6 +3269,26 @@ class ChatPanel(QWidget):
             ),
         )
 
+    def open_transcript_search(self) -> None:
+        self._transcript_search.open_search()
+
+    def _rename_current(self):
+        conv = self._current_conversation
+        if conv and conv.id:
+            for i in range(self._conv_list.count()):
+                item = self._conv_list.item(i)
+                if item.data(Qt.ItemDataRole.UserRole) == conv.id:
+                    conv_list_actions.rename(self, item, conv.id)
+                    return
+            conv_list_actions.rename(self, QListWidgetItem(self._header_label.text()), conv.id)
+
+    def _set_title(self, title):
+        if title and self._current_conversation:
+            self._current_conversation.title = title
+        self._header_label.setText(title or "AI ASSISTANT")
+        self._header_label.setToolTip(title or "")
+        self._rename_btn.setVisible(bool(title))
+
     def _new_conversation(self) -> None:
         self._pending_model = None
         full_id, display = self._get_selected_model()
@@ -2995,6 +3302,12 @@ class ChatPanel(QWidget):
         logger.info("Started new conversation")
 
     def _clear_messages(self) -> None:
+        self._transcript_search.close_search()
+        self._scroll.resume()
+        self._set_title("")
+        self._context_info.setText("Context")
+        self._last_context = "No request yet."
+        self._token_label.clear()
         while self._message_layout.count() > 0:
             item = self._message_layout.takeAt(0)
             widget = item.widget()
@@ -3018,7 +3331,7 @@ class ChatPanel(QWidget):
         if not self._db:
             return
         conv_data = await self._db.fetchone(
-            "SELECT model FROM conversations WHERE id = ?", (conv_id,)
+            "SELECT model, title FROM conversations WHERE id = ?", (conv_id,)
         )
         stored_model = conv_data["model"] if conv_data else "gpt-5.5"
         messages = await self._db.get_messages(conv_id)
@@ -3027,9 +3340,7 @@ class ChatPanel(QWidget):
 
         self._current_conversation = Conversation(id=conv_id, model=stored_model)
         self._persisted_message_count = 0
-        # Back on the model this conversation was using. If that model
-        # is no longer offered (key removed, model retired) the current
-        # selection stays and the next message uses it.
+        # Keep the current selection for retired API models only.
         if self._model_picker.select(stored_model):
             self._session_model = self._model_picker.current_id()
             self._pending_model = None
@@ -3038,7 +3349,13 @@ class ChatPanel(QWidget):
             # the providers haven't loaded; ``populate_models`` selects
             # it when they have.
             self._pending_model = stored_model
+            if model_catalog.is_subscription(model_catalog.provider_of(stored_model)):
+                self._session_model = stored_model
+                self._model_picker.clear_selection()
+                self._set_model_notice(stored_model)
 
+        self._set_title(dict(conv_data).get("title") if conv_data else "")
+        calls = {}
         for msg_data in messages:
             role = msg_data["role"]
             content = msg_data.get("content", "")
@@ -3050,17 +3367,12 @@ class ChatPanel(QWidget):
                         id=tc.get("id", ""),
                         function_name=tc.get("function", {}).get("name", ""),
                         arguments=tc.get("function", {}).get("arguments", ""),
+                        gemini_signature=tc.get("gemini_signature"),
+                        gemini_id=tc.get("gemini_id"),
                     )
                     for tc in tool_calls
                 ]
             if role in ("user", "assistant", "tool", "system"):
-                if role in ("user", "assistant", "tool"):
-                    msg_widget = ChatMessage(role, content or "")
-                    msg_widget.message_db_id = msg_data.get("id")
-                    msg_widget.on_fork = self._fork_from_message
-                    if role == "assistant":
-                        msg_widget.on_regenerate = lambda: self._regenerate_last()
-                    self._message_layout.addWidget(msg_widget)
                 self._current_conversation.messages.append(
                     Message(
                         role=role,
@@ -3074,8 +3386,36 @@ class ChatPanel(QWidget):
                     )
                 )
 
+                self._display_stored(
+                    self._current_conversation.messages[-1], calls, msg_data.get("id")
+                )
         self._persisted_message_count = len(self._current_conversation.messages)
         self._scroll_to_bottom()
+
+    def _display_stored(self, message, calls, db_id=None):
+        if message.tool_calls:
+            calls.update({call.id: call for call in message.tool_calls})
+        if message.role == "tool":
+            call = calls.get(message.tool_call_id)
+            name = call.function_name if call else "tool"
+            self._add_tool_activity(
+                _tool_done_labels.get(name, f"Ran {name}"),
+                call.arguments if call else "",
+                message.content or "",
+            )
+        elif message.role in ("user", "assistant") and (message.content or not message.tool_calls):
+            widget = self._make_message(message.role, message.content or "", message.model)
+            widget.message_db_id = db_id
+            widget.on_fork = self._fork_from_message
+            if message.role == "assistant":
+                self._bind_bookmark(widget, db_id)
+                widget.set_usage(
+                    message.tokens_in, message.tokens_out, interim=bool(message.tool_calls)
+                )
+                widget.on_regenerate = self._regenerate_last
+            else:
+                widget.on_edit = self._edit_and_resend
+            self._message_layout.addWidget(widget)
 
     # ─── Model selection ────────────────────────────────────────────
 
@@ -3100,6 +3440,17 @@ class ChatPanel(QWidget):
                 self._db.set_conversation_model(conv.id, full_id),
                 name="db_set_conversation_model",
             )
+
+    def _tools_for(self, model_id: str, provider_name: str) -> list[dict] | None:
+        """The tool definitions to send with a request, or None for a model that can't use them.
+
+        Sending tools to a model or provider that can't call them gets
+        the request refused, or (for the Claude subscription) quietly
+        ignored while the reply talks as if it had run them.
+        """
+        if not model_catalog.supports_tools(model_id, provider_name):
+            return None
+        return self._tools
 
     def _get_selected_model(self) -> tuple[str | None, str]:
         """``(full id, friendly name)`` of the selected model."""
@@ -3135,6 +3486,19 @@ class ChatPanel(QWidget):
 
     # ─── Auto-apply ─────────────────────────────────────────────────
 
+    def _say_tools_were_not_run(self, why: str) -> None:
+        """The model began asking for a tool and the request never completed."""
+        self._add_system_message(
+            f"The AI started to ask for a tool, but {why}, so nothing was run. "
+            "Send your message again to retry."
+        )
+
+    def _say_reply_was_not_whole(self, why: str) -> None:
+        self._add_system_message(
+            f"{why[0].upper()}{why[1:]}, so no changes or commands are offered from it. "
+            "Ask the AI to continue, or send your message again."
+        )
+
     async def _auto_apply(self, content: str) -> None:
         import re
         from polyglot_ai.core.ai.code_applier import parse_code_blocks
@@ -3143,20 +3507,15 @@ class ChatPanel(QWidget):
         if not project_root:
             return
 
-        blocks = parse_code_blocks(content)
+        blocks = [
+            block
+            for block in parse_code_blocks(content)
+            if project_path(project_root, block["path"])
+        ]
         commands = re.findall(r"^\$ (.+)$", content, re.MULTILINE)
 
         if not blocks and not commands:
             return
-
-        if self._current_assistant_msg:
-            clean = content
-            clean = re.sub(r"```\w+\s+[\w./\-]+(?:\.\w+)?\s*\n.*?```", "", clean, flags=re.DOTALL)
-            clean = re.sub(r"^\$ .+$", "", clean, flags=re.MULTILINE)
-            clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
-            if not clean:
-                clean = "I've prepared the changes."
-            self._current_assistant_msg.set_final_content(clean)
 
         # Send proposed changes to the Changes panel for review
         if blocks:
@@ -3165,8 +3524,10 @@ class ChatPanel(QWidget):
                 for block in blocks:
                     original = ""
                     if project_root:
-                        target = project_root / block["path"]
-                        if target.exists():
+                        target = project_path(project_root, block["path"])
+                        if not target:
+                            continue
+                        if target.is_file():
                             try:
                                 original = target.read_text(encoding="utf-8", errors="replace")
                             except OSError:
@@ -3174,8 +3535,6 @@ class ChatPanel(QWidget):
                     window._changeset_panel.add_change(
                         block["path"], original, block.get("content", "")
                     )
-
-        self._add_separator()
 
         prompt_parts = []
         if blocks:
@@ -3205,7 +3564,12 @@ class ChatPanel(QWidget):
                 }}
                 QPushButton:hover {{ background-color: {tc.get("accent_primary_hover")}; }}
             """)
-            apply_btn.clicked.connect(lambda: self._approve_and_apply(blocks, btn_bar))
+            apply_btn.clicked.connect(
+                lambda: (
+                    self._get_project_root() == project_root
+                    and self._approve_and_apply(blocks, btn_bar)
+                )
+            )
             btn_layout.addWidget(apply_btn)
 
         if commands:
@@ -3221,7 +3585,11 @@ class ChatPanel(QWidget):
                     }}
                     QPushButton:hover {{ background-color: {tc.get("bg_hover")}; }}
                 """)
-                run_btn.clicked.connect(lambda checked, c=cmd: self._approve_and_run(c))
+                run_btn.clicked.connect(
+                    lambda checked, c=cmd: (
+                        self._get_project_root() == project_root and self._approve_and_run(c)
+                    )
+                )
                 btn_layout.addWidget(run_btn)
 
         no_btn = QPushButton("No, skip")
@@ -3241,7 +3609,7 @@ class ChatPanel(QWidget):
         self._message_layout.addWidget(btn_bar)
         self._scroll_to_bottom()
 
-    def _approve_and_apply(self, blocks: list[dict], bar: QWidget) -> None:
+    def _approve_and_apply(self, blocks: list[dict], bar: QWidget | None = None) -> None:
         from polyglot_ai.core.ai.code_applier import apply_code_block
 
         project_root = self._get_project_root()
@@ -3263,15 +3631,16 @@ class ChatPanel(QWidget):
                     },
                 )
 
-        bar.setParent(None)
-        bar.deleteLater()
-        self._add_system_message("**Changes applied:**\n" + "\n".join(results))
+        if bar is not None:
+            bar.setParent(None)
+            bar.deleteLater()
+        self._add_system_message("**Change results:**\n" + "\n".join(results))
 
         window = self.window()
         if hasattr(window, "editor_panel"):
             for block in blocks:
-                file_path = project_root / block["path"]
-                if file_path.exists():
+                file_path = project_path(project_root, block["path"])
+                if file_path and file_path.is_file():
                     window.editor_panel.open_file(file_path)
 
     def _approve_and_run(self, command: str) -> None:
@@ -3301,45 +3670,6 @@ class ChatPanel(QWidget):
         window = self.window()
         if hasattr(window, "audit"):
             window.audit.log("changes_rejected")
-
-    def _apply_code_blocks(self, blocks: list[dict]) -> None:
-        from polyglot_ai.core.ai.code_applier import apply_code_block
-
-        project_root = self._get_project_root()
-        if not project_root:
-            self._add_system_message("No project open. Open a project first (File → Open Project).")
-            return
-        results = []
-        for block in blocks:
-            ok, msg = apply_code_block(project_root, block)
-            results.append(f"{'✓' if ok else '✗'} {msg}")
-        self._add_system_message("\n".join(results))
-        window = self.window()
-        if hasattr(window, "editor_panel"):
-            for block in blocks:
-                file_path = project_root / block["path"]
-                if file_path.exists():
-                    window.editor_panel.open_file(file_path)
-
-    def _run_command(self, command: str) -> None:
-        from polyglot_ai.core.ai.code_applier import run_command_safe
-
-        project_root = self._get_project_root()
-        if not project_root:
-            self._add_system_message("No project open.")
-            return
-        self._add_system_message(f"Running: `{command}`...")
-
-        async def do_run():
-            # user_approved=True — the user clicked the "Run" button,
-            # which is explicit approval. Skip the command allowlist.
-            output, code = await run_command_safe(project_root, command, user_approved=True)
-            status = "✓" if code == 0 else f"✗ Exit {code}"
-            self._add_system_message(f"**{status}**\n```\n{output}\n```")
-
-        from polyglot_ai.core.async_utils import safe_task
-
-        safe_task(do_run(), name="run_install_command")
 
     # ─── UI helpers ─────────────────────────────────────────────────
 
@@ -3404,11 +3734,23 @@ class ChatPanel(QWidget):
 
         return widget
 
-    def _add_separator(self) -> None:
-        sep = QWidget()
-        sep.setFixedHeight(1)
-        sep.setStyleSheet(f"background-color: {tc.get('bg_card')}; margin: 0px 40px;")
-        self._message_layout.addWidget(sep)
+    def _bind_bookmark(self, widget, db_id):
+        if not db_id:
+            return
+        widget.message_db_id = db_id
+        key = f"chat.bookmark.{db_id}"
+        if widget.bookmark.isChecked():
+            self._save_setting(key, True)
+        else:
+            widget.bookmark.setChecked(bool(self._setting(key)))
+        widget.bookmark.toggled.connect(lambda checked: self._save_setting(key, checked))
+
+    def _make_message(self, role, content, model=None):
+        root = self._get_project_root()
+        msg = ChatMessage(role, content, model=model, project_root=root)
+        if root:
+            msg.on_pin = lambda name: self._pin_context(root, name)
+        return msg
 
     def _add_message_widget(
         self,
@@ -3417,53 +3759,43 @@ class ChatPanel(QWidget):
         model: str | None = None,
         db_id: int | None = None,
     ) -> None:
-        if self._message_layout.count() > 1:
-            self._add_separator()
-        widget = ChatMessage(role, content, model=model)
+        if role == "user":
+            self._scroll.resume()
+        widget = self._make_message(role, content, model)
         widget.message_db_id = db_id
         widget.on_fork = self._fork_from_message
         if role == "assistant":
-            widget.on_apply_code = self._apply_code_blocks
-            widget.on_run_command = self._run_command
+            widget.on_apply_code = self._approve_and_apply
+            widget.on_run_command = self._approve_and_run
             widget.on_regenerate = lambda: self._regenerate_last()
         elif role == "user":
             widget.on_edit = lambda w, c: self._edit_and_resend(w, c)
         self._message_layout.addWidget(widget)
         self._scroll_to_bottom()
 
-    def _add_tool_activity(self, label: str, arguments: str, result: str) -> None:
-        """Append a compact activity line for a finished tool call.
-
-        Shows *what* ran (the command / path in monospace) and whether
-        it failed — the old plain "Ran command" gave no way to tell
-        which of several calls a line referred to.
-        """
+    def _add_tool_activity(self, label, arguments, result, elapsed=None):
         html, failed = format_tool_activity(label, arguments, result)
-        line = QLabel(html)
-        line.setTextFormat(Qt.TextFormat.RichText)
-        line.setWordWrap(True)
-        line.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        colour = tc.get("accent_error") if failed else tc.get("text_tertiary")
-        line.setStyleSheet(
-            f"color: {colour}; font-size: {tc.FONT_SM}px; padding: 1px 0 1px 6px; "
-            "background: transparent;"
-        )
-        self._message_layout.addWidget(line)
+        activity = None
+        for i in reversed(range(self._message_layout.count())):
+            last = self._message_layout.itemAt(i).widget()
+            if isinstance(last, ChatMessage) and last.isHidden() and not last.content:
+                continue
+            if isinstance(last, ToolActivity):
+                activity = last
+            break
+        if activity is None:
+            activity = ToolActivity()
+            self._message_layout.addWidget(activity)
+        activity.add(html, failed, arguments or "", result or "", elapsed)
+        self._scroll_to_bottom()
 
     def _add_system_message(self, text: str) -> None:
-        if self._message_layout.count() > 1:
-            self._add_separator()
         widget = ChatMessage("system", text)
         self._message_layout.addWidget(widget)
         self._scroll_to_bottom()
 
     def _scroll_to_bottom(self) -> None:
-        QTimer.singleShot(
-            50,
-            lambda: self._scroll.verticalScrollBar().setValue(
-                self._scroll.verticalScrollBar().maximum()
-            ),
-        )
+        self._scroll.request_scroll()
 
     # ─── Conversation forking ────────────────────────────────────────
 
@@ -3734,27 +4066,44 @@ class ChatPanel(QWidget):
         """Rebuild the model dropdown from providers' live model lists.
 
         The catalogue defaults from ``_populate_default_models`` stay
-        in place when no provider is registered or every fetch fails
-        (offline launch, bad keys) — a usable list beats an empty
-        one. On success the picker shows what the user's keys actually
-        grant instead of a static list that drifts with every model
-        release.
+        in place when every fetch fails (offline launch, bad keys) — a
+        usable list beats an empty one. On success the picker shows
+        what the user's keys actually grant instead of a static list
+        that drifts with every model release. With no provider set up
+        at all the list is emptied and nothing is selected.
         """
         self._load_agent_pref()
         if not self._provider_manager:
             return
+        self._model_refresh += 1
+        refresh = self._model_refresh
         try:
             entries = await self._provider_manager.get_all_models()
         except Exception:
             logger.exception("live model fetch failed; keeping default model list")
             return
+        if refresh != self._model_refresh:
+            return  # A newer refresh owns the picker.
+        previous = self._model_picker.current_id()
         if not entries:
+            if getattr(self._provider_manager, "has_providers", True):
+                return
+            if previous and model_catalog.is_subscription(model_catalog.provider_of(previous)):
+                self._session_model = previous
+            self._model_picker.set_options([], list(model_catalog.PROVIDERS))
+            self._sync_model_prefs()
+            self._set_model_notice("")
             return
 
         from polyglot_ai.ui.widgets.model_picker import ModelOption
 
         options = [
-            ModelOption(entry.provider_name, entry.provider_display, entry.model_id)
+            ModelOption(
+                entry.provider_name,
+                entry.provider_display,
+                entry.model_id,
+                getattr(entry, "featured", None),
+            )
             for entry in entries
         ]
         # Provider families with nothing registered: offered at the
@@ -3763,7 +4112,7 @@ class ChatPanel(QWidget):
         unconfigured = [family for family in model_catalog.PROVIDERS if family not in served]
         self._model_picker.set_options(options, unconfigured)
         self._sync_model_prefs()
-        self._select_preferred_model()
+        self._select_preferred_model(previous)
 
     def set_provider_manager(self, pm: ProviderManager) -> None:
         self._provider_manager = pm
@@ -3807,25 +4156,161 @@ class ChatPanel(QWidget):
             pass
         return params
 
-    def _auto_context_enabled(self) -> bool:
-        """Read ``ai.auto_context`` from the app settings.
+    def _prepare_request(self, messages, system_prompt, provider, model_id):
+        from polyglot_ai.core.ai.context_budget import prepare
 
-        The SettingsManager lives on the main window (this panel has
-        no direct reference); headless tests and detached panels get
-        the DEFAULTS value (on).
-        """
-        settings = getattr(self.window(), "_settings", None)
-        if settings is None:
-            return True
-        try:
-            return bool(settings.get("ai.auto_context"))
-        except Exception:
-            return True
+        tools = self._tools_for(model_id, getattr(provider, "name", ""))
+        request = prepare(
+            messages,
+            system_prompt,
+            tools,
+            model_id,
+            self._generation_params().get("max_tokens", 4096),
+        )
+        self._last_context = request.describe()
+        files = "1 file" if len(request.sources) == 1 else f"{len(request.sources)} files"
+        self._context_info.setText(f"Context · {files} · ~{request.estimated:,} tokens")
+        self._context_info.setToolTip(
+            f"Inspect last request · {request.limit:,} input token budget"
+        )
+        index = getattr(self._context_builder, "_indexer", None)
+        if (
+            index
+            and hasattr(index, "build_seconds")
+            and self._setting("ai.auto_context") is not False
+        ):
+            self._last_context += (
+                f"\n\nProject index · {index._doc_count:,} files, "
+                f"{index.reused:,} cached · {index.build_seconds:.2f} s"
+            )
+            if self._setting("ai.context_mode") == "deep" and getattr(index, "neural", None):
+                self._last_context += f"\nLocal neural search · {index.neural.status}"
+        return request, tools
+
+    @staticmethod
+    def _context_key(root: Path) -> str:
+        # The explorer can open a symlink while the context builder uses
+        # its target. Keep both on one key without logging the full path.
+        import hashlib
+        import os
+
+        digest = hashlib.sha256(os.fsencode(Path(root).resolve())).hexdigest()
+        return f"chat.context_rules.{digest}"
+
+    def _rules_for(self, root: Path | None) -> dict[str, str]:
+        if not root:
+            return {}
+        key = self._context_key(root)
+        if key not in self._context_rules:
+            saved = self._setting(key)
+            if not isinstance(saved, dict):
+                saved = {}
+            self._context_rules[key] = {
+                name: mode
+                for name, mode in saved.items()
+                if isinstance(name, str)
+                and name
+                and "\x00" not in name
+                and not Path(name).is_absolute()
+                and ".." not in Path(name).parts
+                and mode in ("Pin", "Exclude")
+            }
+        return self._context_rules[key]
+
+    def _save_context_rules(self, root, rules):
+        key = self._context_key(root)
+        self._context_rules[key] = rules
+        # Settings writes are asynchronous. Keep each snapshot independent.
+        self._save_setting(key, rules.copy())
+        self._update_file_count()
+
+    def _pin_context(self, root, name):
+        if self._get_project_root() == root:
+            rules = self._rules_for(root)
+            if rules.get(name) != "Pin":
+                self._save_context_rules(root, {**rules, name: "Pin"})
+
+    def _update_file_count(self):
+        count = len(self._rules_for(self._get_project_root()))
+        self._manage_btn.setText(f"Files ({count})" if count else "Files")
+
+    def _manage_context(self):
+        from .chat_context_dialog import edit_rules
+
+        root = self._get_project_root()
+        if root:
+            rules = self._rules_for(root)
+            pending = edit_rules(self, self._input._project_files, rules)
+            if pending is not None and pending != rules:
+                self._save_context_rules(root, pending)
+        else:
+            self._add_system_message("Open a project to manage automatic context.")
+
+    def _show_context(self):
+        from PyQt6.QtWidgets import QMessageBox
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Project context")
+        box.finished.connect(box.deleteLater)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(self._last_context)
+        if self._input.toPlainText().strip() and self._context_builder:
+            from polyglot_ai.core.async_utils import safe_task
+
+            async def preview():
+                prompt = await self._project_prompt(
+                    self._input.toPlainText(), str(self._setting("ai.system_prompt") or "")
+                )
+                try:
+                    if box.isVisible():
+                        box.setDetailedText(prompt)
+                except RuntimeError:
+                    pass  # Closed before retrieval finished.
+
+            safe_task(preview(), name="preview_context")
+        box.open()
+
+    async def _project_prompt(self, query, custom):
+        from copy import copy
+        from polyglot_ai.core.async_utils import run_blocking
+
+        builder = copy(self._context_builder)
+        mode = self._setting("ai.context_mode") or "smart"
+        if self._setting("ai.auto_context") is False:
+            mode = "off"
+        active, line, selection = "", None, ""
+        panel = getattr(self.window(), "editor_panel", None)
+        if mode != "off" and panel and builder._project_root:
+            tab = panel.get_current_tab()
+            path = getattr(tab, "file_path", None)
+            if path and Path(path).is_relative_to(builder._project_root):
+                active = Path(path).relative_to(builder._project_root).as_posix()
+                editor = getattr(tab, "editor", None)
+                if editor and hasattr(editor, "getCursorPosition"):
+                    start = editor.getSelection()[0]
+                    if start >= 0:
+                        selection = editor.selectedText()[:12000]
+                    line = (start if start >= 0 else editor.getCursorPosition()[0]) + 1
+        rules = self._rules_for(getattr(builder, "_project_root", None))
+        pinned = tuple(k for k, v in rules.items() if v == "Pin")
+        excluded = frozenset(k for k, v in rules.items() if v == "Exclude")
+        return await run_blocking(
+            lambda: builder.build_augmented_prompt(
+                query,
+                custom,
+                mode=mode,
+                active=active,
+                line=line,
+                selection=selection,
+                pinned=pinned,
+                excluded=excluded,
+            )
+        )
 
     def set_context_builder(self, cb: ContextBuilder) -> None:
         self._context_builder = cb
         # Scan project files for @mention
-        self._refresh_project_files()
+        self.refresh_project_files()
 
     def set_event_bus(self, event_bus) -> None:
         """Wire the chat panel into the task lifecycle.
@@ -3847,6 +4332,17 @@ class ChatPanel(QWidget):
             self._on_active_task_changed(task)
 
         event_bus.subscribe(EVT_TASK_CHANGED, _on_task_changed)
+
+        # A model turned out not to be on the account, or one came back
+        # after a successful check: rebuild the picker to match.
+        from polyglot_ai.constants import EVT_AI_MODELS_CHANGED
+
+        def _on_models_changed(**_):
+            from polyglot_ai.core.async_utils import safe_task
+
+            safe_task(self.populate_models(), name="populate_models")
+
+        event_bus.subscribe(EVT_AI_MODELS_CHANGED, _on_models_changed)
 
     def _on_active_task_changed(self, task) -> None:
         """Switch the chat to the task's conversation and update the prompt.
@@ -3894,9 +4390,14 @@ class ChatPanel(QWidget):
 
             safe_task(self._load_conversation(conv_id), name="task_conv_load")
 
-    def _refresh_project_files(self) -> None:
+    def refresh_project_files(self) -> None:
         """Scan project for files and feed to @mention popup (non-blocking)."""
         project_root = self._get_project_root()
+        self._update_file_count()
+        if project_root == self._files_root:
+            return
+        self._files_root = project_root
+        self._input.set_project_files([])
         if not project_root:
             return
 
@@ -3940,7 +4441,9 @@ class ChatPanel(QWidget):
             return found
 
         files = await asyncio.to_thread(_scan)
-        self._input.set_project_files(files)
+        if self._get_project_root() == root:
+            self._input.set_project_files(files)
+            self._update_file_count()
 
     def set_tools(self, tools: list[dict], registry) -> None:
         self._tools = tools
@@ -4013,7 +4516,11 @@ class ChatPanel(QWidget):
             return
         builtin = self._tool_registry.get_tool_definitions()
         mcp_defs = mcp_client.get_tool_definitions() if mcp_client else []
+        changed = builtin + mcp_defs != getattr(self, "_tools", None)
         self._tools = builtin + mcp_defs
+        if changed and getattr(self, "_model_picker", None) is not None:
+            # Anything started ahead was started with the old tools.
+            self._get_ready_for(self._model_picker.current_id())
         logger.debug(
             "chat_panel: refreshed tool list (%d builtin + %d mcp)",
             len(builtin),

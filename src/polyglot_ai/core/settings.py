@@ -54,6 +54,7 @@ DEFAULTS = {
     # AI features
     "editor.ai_completions": True,
     "ai.auto_context": True,
+    "ai.context_mode": "smart",
     # Notifications — see core/notifications.py for the policy.
     # ``ai_long_response_seconds`` controls the threshold below which a
     # successfully-finished AI stream is considered "fast enough that

@@ -293,12 +293,13 @@ def main() -> None:
     from polyglot_ai.core.ai.context import ContextBuilder
     from polyglot_ai.core.ai.provider_manager import ProviderManager
     from polyglot_ai.core.file_ops import FileOperations
+    from polyglot_ai.core.embeddings import NeuralSearch
     from polyglot_ai.core.indexer import ProjectIndexer
     from polyglot_ai.core.mcp_client import MCPClient, load_mcp_config
 
     provider_manager = ProviderManager()
     context_builder = ContextBuilder()
-    indexer = ProjectIndexer()
+    indexer = ProjectIndexer(DATA_DIR / "code-index", neural=NeuralSearch(DATA_DIR))
     context_builder.set_indexer(indexer)
     # Providers are registered after the window is up (post_show_init):
     # the SDK imports behind them are the single biggest startup cost.
@@ -373,43 +374,9 @@ def main() -> None:
 
     # Minimal tools for standalone chat (no project needed)
     from polyglot_ai.core.ai.tools import ToolRegistry
-    from polyglot_ai.core.ai.tools.definitions import TOOL_DEFINITIONS
 
-    # Tools available without a project open: web/plan + docker/k8s/db
-    _STANDALONE_NAMES = {
-        "web_search",
-        "create_plan",
-        # Docker read-only
-        "docker_list_containers",
-        "docker_list_images",
-        "docker_container_logs",
-        "docker_inspect",
-        # Docker mutating (require approval)
-        "docker_restart",
-        "docker_stop",
-        "docker_start",
-        "docker_remove",
-        # Kubernetes read-only
-        "k8s_current_context",
-        "k8s_list_pods",
-        "k8s_list_deployments",
-        "k8s_list_services",
-        "k8s_pod_logs",
-        "k8s_describe",
-        # Kubernetes mutating (require approval)
-        "k8s_delete_pod",
-        "k8s_restart_deployment",
-        "k8s_scale_deployment",
-        "k8s_apply",
-        # Database
-        "db_list_connections",
-        "db_get_schema",
-        "db_query",
-        "db_execute",
-    }
-    standalone_tools = [t for t in TOOL_DEFINITIONS if t["function"]["name"] in _STANDALONE_NAMES]
     standalone_registry = ToolRegistry()
-    chat.set_tools(standalone_tools, registry=standalone_registry)
+    chat.set_tools(standalone_registry.get_tool_definitions(), registry=standalone_registry)
     window.mcp_sidebar.set_mcp_client(mcp_client)
     window.database_panel.set_mcp_client(mcp_client)
     window._file_explorer.set_event_bus(event_bus)
@@ -585,10 +552,18 @@ def main() -> None:
         if not measuring:
             run_onboarding(window, settings, keyring_store, provider_manager, event_bus)
 
-        if provider_manager.has_providers:
-            await chat.populate_models()
-            startup_timer.mark("post-show: model list")
-        else:
+        # The Claude subscription and the Google sign-in are checked by
+        # running their CLIs (Claude Code, Antigravity). Awaited on
+        # worker threads, after onboarding (which may have just signed
+        # in), so the window never waits on them.
+        from polyglot_ai.startup.services import sync_cli_subscriptions
+
+        await sync_cli_subscriptions(provider_manager, event_bus)
+        startup_timer.mark("post-show: CLI sign-in checks")
+
+        await chat.populate_models()
+        startup_timer.mark("post-show: model list")
+        if not provider_manager.has_providers:
             # No providers configured — user either skipped
             # onboarding or has no keys / OAuth tokens. Without
             # this nudge the chat panel just sits there with an
@@ -626,6 +601,7 @@ def main() -> None:
     try:
         with loop:
             loop.run_forever()
+            indexer.neural.invalidate()
 
             # Save session before cleanup
             try:

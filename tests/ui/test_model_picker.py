@@ -193,8 +193,8 @@ class TestResolveAndFind:
     def test_resolve_full_id(self):
         assert resolve(self.BOTH, "claude_oauth:claude-opus-4-8") == "claude_oauth:claude-opus-4-8"
 
-    def test_resolve_bare_name_prefers_the_api_key_entry(self):
-        assert resolve(self.BOTH, "claude-opus-4-8") == "anthropic:claude-opus-4-8"
+    def test_resolve_bare_name_prefers_the_subscription(self):
+        assert resolve(self.BOTH, "claude-opus-4-8") == "claude_oauth:claude-opus-4-8"
 
     def test_resolve_unknown(self):
         assert resolve(self.BOTH, "gpt-5.5") is None
@@ -204,10 +204,10 @@ class TestResolveAndFind:
     def test_find_by_part_of_a_name(self):
         assert find(self.BOTH, "sonnet") == "anthropic:claude-sonnet-5"
 
-    def test_find_prefers_exact_then_api_key(self):
+    def test_find_prefers_exact_then_subscription(self):
         options = _api("claude-opus-4-8", "claude-opus-4-8-20260115")
         assert find(options, "claude-opus-4-8") == "anthropic:claude-opus-4-8"
-        assert find(self.BOTH, "opus") == "anthropic:claude-opus-4-8"
+        assert find(self.BOTH, "opus") == "claude_oauth:claude-opus-4-8"
 
     def test_find_by_provider_qualified_id(self):
         assert find(self.BOTH, "anthropic:claude-opus-4-8") == "anthropic:claude-opus-4-8"
@@ -390,3 +390,139 @@ class TestPopup:
     def test_popup_is_no_taller_than_its_limit(self, picker):
         picker.open_popup()
         assert picker.popup.list.height() <= 440
+
+
+class TestProviderCuratedLists:
+    """A provider that lists the account's models, best first, is believed."""
+
+    def _claude(self):
+        # As Claude Code reports them: current models, then older ones.
+        # None of the current ones is in the hand-edited catalogue.
+        return [
+            ModelOption("claude_oauth", "Claude (Subscription)", "claude-opus-5-5", True),
+            ModelOption("claude_oauth", "Claude (Subscription)", "claude-haiku-5-5", True),
+            ModelOption("claude_oauth", "Claude (Subscription)", "claude-opus-4-8", False),
+            ModelOption("claude_oauth", "Claude (Subscription)", "claude-opus-4-7", False),
+            ModelOption("claude_oauth", "Claude (Subscription)", "claude-sonnet-4-6", False),
+        ]
+
+    def test_current_models_lead_even_when_the_catalogue_has_not_caught_up(self):
+        rows = build_rows(self._claude())
+
+        assert [(r.kind, r.full_id or r.title) for r in rows] == [
+            ("header", "Claude (Subscription)"),
+            ("model", "claude_oauth:claude-opus-5-5"),
+            ("model", "claude_oauth:claude-haiku-5-5"),
+            ("more", "Show 3 more models"),
+        ]
+
+    def test_unfolding_shows_the_older_ones_in_the_providers_order(self):
+        rows = build_rows(self._claude(), expanded={"claude_oauth"})
+
+        assert [r.full_id for r in rows if r.kind == "model"][2:] == [
+            "claude_oauth:claude-opus-4-8",
+            "claude_oauth:claude-opus-4-7",
+            "claude_oauth:claude-sonnet-4-6",
+        ]
+
+    def test_names_come_from_what_the_provider_reported(self):
+        from polyglot_ai.core.ai import model_catalog
+
+        model_catalog.learn("claude-opus-5-5", name="Claude Opus 5.5", desc="For complex work")
+
+        row = next(r for r in build_rows(self._claude()) if r.kind == "model")
+
+        assert (row.title, row.detail) == ("Claude Opus 5.5", "For complex work")
+
+    def test_a_provider_without_an_opinion_is_sorted_by_the_catalogue(self):
+        options = [
+            ModelOption("anthropic", "Anthropic", "claude-opus-4-6"),
+            ModelOption("anthropic", "Anthropic", "claude-opus-4-8"),
+        ]
+
+        rows = build_rows(options)
+
+        assert [r.full_id for r in rows if r.kind == "model"] == [
+            "anthropic:claude-opus-4-8",
+            "anthropic:claude-opus-4-6",
+        ]
+
+
+class TestWhatAModelCanDoHere:
+    def test_the_claude_subscription_shows_what_it_can_do_minus_images(self):
+        rows = build_rows(
+            [
+                ModelOption("anthropic", "Anthropic", "claude-opus-4-8"),
+                ModelOption("claude_oauth", "Claude (Subscription)", "claude-opus-4-8"),
+            ]
+        )
+        by_key, by_plan = (r for r in rows if r.kind == "model")
+
+        assert "Vision" in by_key.chips and by_key.warning == ""
+        # Tools work there, so no warning; images are the difference.
+        assert "Vision" not in by_plan.chips and "Reasoning" in by_plan.chips
+        assert by_plan.warning == ""
+
+    def test_the_google_sign_in_carries_no_warning(self):
+        rows = build_rows(
+            [ModelOption("gemini_oauth", "Gemini (Google account)", "gemini-4-hydrogen-high")]
+        )
+        (by_sign_in,) = (r for r in rows if r.kind == "model")
+
+        assert by_sign_in.warning == "" and "Vision" not in by_sign_in.chips
+
+    def test_a_route_with_neither_tools_nor_images_is_marked_text_only(self, monkeypatch):
+        from polyglot_ai.core.ai import model_catalog
+
+        monkeypatch.setitem(
+            model_catalog._PROVIDER_LIMITS, "gemini_oauth", frozenset({"tools", "vision"})
+        )
+        rows = build_rows(
+            [ModelOption("gemini_oauth", "Gemini (Google account)", "gemini-4-hydrogen-high")]
+        )
+        (by_sign_in,) = (r for r in rows if r.kind == "model")
+
+        assert by_sign_in.chips == () and by_sign_in.warning == "Text chat only"
+
+    def test_a_new_model_is_not_labelled_as_unable_to_use_tools(self):
+        """Unknown to the catalogue is not the same as known to lack tools."""
+        rows = build_rows([ModelOption("anthropic", "Anthropic", "claude-opus-9")])
+
+        assert next(r for r in rows if r.kind == "model").warning == ""
+
+    def test_what_a_subscription_backend_reported_is_shown(self):
+        from polyglot_ai.core.ai import model_catalog
+
+        model_catalog.learn("gpt-7-nova", name="GPT-7 Nova", vision=True, tools=True)
+
+        rows = build_rows(
+            [ModelOption("openai_oauth", "OpenAI (Subscription)", "gpt-7-nova", True)]
+        )
+        row = next(r for r in rows if r.kind == "model")
+
+        assert (row.title, row.chips, row.warning) == ("GPT-7 Nova", ("Vision",), "")
+
+
+class TestGoogleSignIn:
+    def _options(self):
+        return [
+            ModelOption("gemini_oauth", "Gemini (Google account)", "gemini-4-neon-xhigh", True),
+            ModelOption("google", "Google", "gemini-3.1-pro-preview"),
+        ]
+
+    def test_it_is_included_next_to_the_paid_key(self):
+        from polyglot_ai.core.ai import model_catalog
+
+        model_catalog.learn("gemini-4-neon-xhigh", name="Gemini 4 Neon (XHigh)")
+
+        rows = [r for r in build_rows(self._options()) if r.kind == "model"]
+        signed_in, paid = rows
+
+        assert (signed_in.title, signed_in.warning) == ("Gemini 4 Neon (XHigh)", "")
+        assert signed_in.price == "Included"
+        assert "Vision" in paid.chips and paid.price != "Included"
+
+    def test_google_no_longer_shows_as_not_set_up(self):
+        rows = build_rows(self._options()[:1], unconfigured=["openai", "anthropic", "deepseek"])
+
+        assert "Google" not in [r.title for r in rows if r.kind == "setup"]

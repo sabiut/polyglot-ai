@@ -11,6 +11,20 @@ class ToolCall:
     id: str
     function_name: str
     arguments: str  # JSON string
+    gemini_signature: str | None = None
+    gemini_id: str | None = None
+
+    def as_dict(self):
+        call = {
+            "id": self.id,
+            "type": "function",
+            "function": {"name": self.function_name, "arguments": self.arguments},
+        }
+        if self.gemini_signature:
+            call["gemini_signature"] = self.gemini_signature
+        if self.gemini_id:
+            call["gemini_id"] = self.gemini_id
+        return call
 
 
 @dataclass
@@ -84,17 +98,7 @@ class Message:
             msg["content"] = self.content
 
         if self.tool_calls:
-            msg["tool_calls"] = [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function_name,
-                        "arguments": tc.arguments,
-                    },
-                }
-                for tc in self.tool_calls
-            ]
+            msg["tool_calls"] = [tc.as_dict() for tc in self.tool_calls]
         if self.tool_call_id:
             msg["tool_call_id"] = self.tool_call_id
         # Echo back reasoning_content on assistant turns. Required by
@@ -119,6 +123,31 @@ class Conversation:
     def get_api_messages(self, include_images: bool = False) -> list[dict]:
         """Get all messages in OpenAI API format."""
         return [m.to_api_dict(include_images=include_images) for m in self.messages]
+
+
+#: ``finish_reason`` of the chunk a failed reply ends with. Its
+#: ``delta_content`` is the error as shown in the chat. Tool calls
+#: streamed before it belong to a reply that never completed and must
+#: not be run.
+FINISH_ERROR = "error"
+#: The ``finish_reason`` values that say a reply ended, whole, by asking
+#: for tools. Tool calls are run after one of these and after nothing
+#: else: not a reply cut short ("length"), stopped by a filter, failed,
+#: or one whose stream simply ended.
+FINISH_TOOL_CALLS = frozenset({"tool_calls", "tool_use"})
+#: A reply that ended early for a reason that is not an error.
+FINISH_CUT_SHORT = frozenset({"length", "max_tokens", "content_filter"})
+#: The ``finish_reason`` of a reply that ended, whole, without asking
+#: for anything. Every provider ends a completed text reply with it:
+#: a stream that just stops, with no finish at all, was interrupted.
+FINISH_STOP = "stop"
+#: Other spellings of the same, from servers that have their own.
+_STOP_SPELLINGS = frozenset({"stop", "end_turn", "stop_sequence", "eos", "eos_token"})
+
+
+def plain_finish(reason: str | None) -> str | None:
+    """``reason`` with every spelling of a normal ending turned into "stop"."""
+    return FINISH_STOP if reason in _STOP_SPELLINGS else reason
 
 
 @dataclass

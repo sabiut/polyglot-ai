@@ -394,3 +394,22 @@ def test_packaging_scripts_parse():
             ["bash", "-n", str(_REPO_ROOT / "packaging" / name)], capture_output=True, text=True
         )
         assert result.returncode == 0, f"{name}: {result.stderr}"
+
+
+def test_packages_depend_on_what_the_google_sign_in_sandbox_runs():
+    """Gemini on a Google account runs the Antigravity CLI inside
+    bubblewrap, reaching the keyring through xdg-dbus-proxy
+    (``core/ai/agy_sandbox.py``). On a machine without either, signing
+    in worked and every chat then failed with "Access denied". Hard
+    dependencies, not Recommends: ``--no-install-recommends`` must not
+    produce that.
+    """
+    depends = {d.strip() for d in _extract_field(_load_debian_control(), "Depends").split(",")}
+    assert {"bubblewrap", "xdg-dbus-proxy"} <= depends
+
+    requires = {
+        line.split(":", 1)[1].strip()
+        for line in _load_rpm_spec().splitlines()
+        if line.startswith("Requires:")
+    }
+    assert {"bubblewrap", "xdg-dbus-proxy"} <= requires

@@ -9,7 +9,7 @@ from openai import AsyncOpenAI
 
 from polyglot_ai.constants import EVT_AI_ERROR, EVT_AI_STREAM_CHUNK
 from polyglot_ai.core.ai import model_catalog
-from polyglot_ai.core.ai.models import StreamChunk
+from polyglot_ai.core.ai.models import FINISH_ERROR, StreamChunk, plain_finish
 from polyglot_ai.core.ai.provider import AIProvider, ModelListCache
 from polyglot_ai.core.bridge import EventBus
 
@@ -49,6 +49,7 @@ class OpenAIClient(AIProvider):
         self._reasoning_prefixes = reasoning_prefixes
         self._client = self._make_client(api_key)
         self._model_cache = ModelListCache(self._default_models, provider_display_name)
+        self._credentials_changed(api_key)
 
     def _make_client(self, api_key: str) -> AsyncOpenAI:
         kwargs = {"api_key": api_key, "timeout": 120}
@@ -66,6 +67,9 @@ class OpenAIClient(AIProvider):
 
     def update_api_key(self, api_key: str) -> None:
         self._client = self._make_client(api_key)
+        # Another key may be another account: its models are asked for
+        # again rather than read from the previous key's cached list.
+        self._credentials_changed(api_key)
 
     async def list_models(self) -> list[str]:
         async def _fetch() -> list[str]:
@@ -86,7 +90,15 @@ class OpenAIClient(AIProvider):
         system_prompt: str | None = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         try:
-            all_messages = list(messages)
+            all_messages = []
+            for msg in messages:
+                if msg.get("tool_calls"):
+                    calls = [
+                        {k: v for k, v in tc.items() if k not in ("gemini_signature", "gemini_id")}
+                        for tc in msg["tool_calls"]
+                    ]
+                    msg = {**msg, "tool_calls": calls}
+                all_messages.append(msg)
             if system_prompt:
                 all_messages.insert(0, {"role": "system", "content": system_prompt})
 
@@ -126,6 +138,7 @@ class OpenAIClient(AIProvider):
             # from the log whether thinking-mode capture is working
             # without sprinkling per-chunk DEBUG lines.
             reasoning_total = 0
+            asked_for_tools = False
             try:
                 async for chunk in stream:
                     if not chunk.choices and chunk.usage:
@@ -142,7 +155,8 @@ class OpenAIClient(AIProvider):
                         continue
 
                     delta = chunk.choices[0].delta
-                    finish = chunk.choices[0].finish_reason
+                    # "stop" whatever this server calls a normal ending.
+                    finish = plain_finish(chunk.choices[0].finish_reason)
 
                     # Some OpenAI-compatible providers (DeepSeek's
                     # thinking-mode models, primarily) extend the chunk
@@ -157,6 +171,15 @@ class OpenAIClient(AIProvider):
                         reasoning_delta = delta.model_extra.get("reasoning_content")
                     if reasoning_delta:
                         reasoning_total += len(reasoning_delta)
+
+                    if delta.tool_calls:
+                        asked_for_tools = True
+                    if asked_for_tools and finish in ("stop", "function_call"):
+                        # Some OpenAI-compatible servers end a reply that
+                        # asked for tools with a plain "stop". The server
+                        # said the reply is whole, which is what matters:
+                        # tools are not run on anything less.
+                        finish = "tool_calls"
 
                     sc = StreamChunk(
                         delta_content=delta.content if delta.content else None,
@@ -242,113 +265,23 @@ class OpenAIClient(AIProvider):
                     EVT_AI_ERROR,
                     error="conversation incompatible with thinking-mode model",
                 )
-                yield StreamChunk(delta_content=friendly)
+                yield StreamChunk(delta_content=friendly, finish_reason=FINISH_ERROR)
                 return
 
-            # Network errors during a streaming request leak out
-            # as raw ``httpx`` exceptions: the OpenAI SDK wraps
-            # request-time failures into ``APIConnectionError`` /
-            # ``APITimeoutError``, but once the stream is open,
-            # mid-stream drops bubble up unwrapped. We saw this
-            # with DeepSeek (200 OK followed by a mid-stream
-            # ``httpx.ReadError`` with a 30-line stack trace in
-            # the log). Catch both the request-side OpenAI wraps
-            # and the response-side raw httpx errors here so the
-            # user gets a friendly "try again" message; real bugs
-            # (auth failures, protocol errors, etc.) still fall
-            # through to ``_handle_stream_error``.
-            #
-            # Imports are module-level deps (``openai`` is the
-            # whole point of this file; ``httpx`` is its transport)
-            # so we import them inline here without a guard — both
-            # are required by ``pyproject.toml`` and any import
-            # failure would have killed the module load far above.
-            import httpx
-            from openai import APIConnectionError, APITimeoutError, RateLimitError
+            # Everything else (a dropped connection, a rate limit, a
+            # rejected key, no credit, a model the account doesn't
+            # have) is worded in one place: core/ai/errors.py.
+            yield self._handle_stream_error(e, model=model)
 
-            network_errors: tuple[type, ...] = (
-                APIConnectionError,
-                APITimeoutError,
-                httpx.ReadError,
-                httpx.ConnectError,
-                httpx.TimeoutException,
-                httpx.RemoteProtocolError,
-            )
+    async def _probe_chat(self, model: str) -> None:
+        from polyglot_ai.core.ai.provider import PROBE_PROMPT
 
-            if isinstance(e, network_errors):
-                # Sanitised summary, not the raw exception text —
-                # ``str(e)`` for httpx errors can include request
-                # URLs, header values, and internal paths that
-                # don't belong in the UI's event bus. The friendly
-                # markdown body below is what the user actually
-                # sees; the log line keeps the type name + a
-                # trimmed-and-sanitised message for diagnostics.
-                from polyglot_ai.core.security import sanitize_error
-
-                sanitised = sanitize_error(err_text)[:200]
-                # Logged at WARNING (not ERROR) because transient
-                # network blips are expected and resolve on
-                # retry. ERROR-level entries imply "user must
-                # act" which isn't the case here.
-                logger.warning(
-                    "%s: streaming connection dropped (%s) — %s",
-                    self._provider_display_name,
-                    type(e).__name__,
-                    sanitised,
-                )
-                self._event_bus.emit(
-                    EVT_AI_ERROR,
-                    error=f"{self._provider_display_name} connection dropped",
-                )
-                yield StreamChunk(
-                    delta_content=(
-                        f"\n\n**Couldn't finish reading the response from "
-                        f"{self._provider_display_name}.**\n\n"
-                        "The streaming connection dropped before the model "
-                        "finished. Any text above this line is what made it "
-                        "through before the drop; the rest didn't arrive. "
-                        "Usually a transient blip — the provider timed out, "
-                        "the network hiccupped, or their edge had a bad "
-                        "second.\n\n"
-                        "**Try:**\n\n"
-                        "1. Send the prompt again — your previous turn is "
-                        "preserved in the conversation.\n"
-                        "2. If it keeps failing, switch to a different "
-                        "provider in the model dropdown."
-                    )
-                )
-                return
-
-            # Rate limit — same pattern, separate friendly message.
-            # OpenAI / DeepSeek surface this as ``RateLimitError``
-            # at request time (it's an HTTP 429 with a JSON body,
-            # so the SDK gets to wrap it before the stream opens).
-            if isinstance(e, RateLimitError):
-                from polyglot_ai.core.security import sanitize_error
-
-                sanitised = sanitize_error(err_text)[:200]
-                logger.warning(
-                    "%s: rate limit hit — %s",
-                    self._provider_display_name,
-                    sanitised,
-                )
-                self._event_bus.emit(
-                    EVT_AI_ERROR,
-                    error=f"{self._provider_display_name} rate limit reached",
-                )
-                yield StreamChunk(
-                    delta_content=(
-                        f"\n\n**{self._provider_display_name} rate limit "
-                        "reached.**\n\n"
-                        "Wait a minute and try again, or switch to a "
-                        "different provider in the model dropdown for now. "
-                        "If you hit this often, the provider's pricing page "
-                        "covers tier upgrades."
-                    )
-                )
-                return
-
-            yield self._handle_stream_error(e)
+        # No token cap: the parameter's name differs between model
+        # families, and the reply to this prompt is one word anyway.
+        await self._client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": PROBE_PROMPT}],
+        )
 
     async def test_connection(self) -> tuple[bool, str]:
         return await self._test_connection_via_list(self._client.models.list)

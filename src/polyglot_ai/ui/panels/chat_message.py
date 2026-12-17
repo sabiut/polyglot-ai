@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-import re
+from html import escape
+from pathlib import Path
+from .chat_markdown import ChatMarkdown, project_path
+from .chat_snippets import handle_snippet
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter
 from PyQt6.QtWidgets import (
     QHBoxLayout,
+    QLabel,
+    QApplication,
+    QGraphicsOpacityEffect,
     QSizePolicy,
     QTextBrowser,
     QToolButton,
@@ -49,9 +55,14 @@ class ChatMessage(QWidget):
         content: str = "",
         model: str | None = None,
         parent: QWidget | None = None,
+        *,
+        project_root=None,
     ) -> None:
         super().__init__(parent)
         self._role = role
+        self.markdown = ChatMarkdown(project_root)
+        self._model = model
+        self.on_pin = None
         self._content = content
         # Collapsible "thinking" panel — built lazily the first time a
         # reasoning delta arrives (only assistant messages ever get one).
@@ -83,7 +94,7 @@ class ChatMessage(QWidget):
 
         # Outer layout — minimal margins so text uses full width
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(4, 3, 4, 3)
+        outer.setContentsMargins(4, 12 if is_user else 3, 4, 3)
         outer.setSpacing(0)
 
         if is_user:
@@ -113,7 +124,7 @@ class ChatMessage(QWidget):
             self._content_label.setOpenExternalLinks(False)
             self._content_label.setFrameShape(QTextBrowser.Shape.NoFrame)
             self._content_label.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self._content_label.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._content_label.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self._content_label.setSizePolicy(
                 QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
             )
@@ -125,7 +136,7 @@ class ChatMessage(QWidget):
                 "border: none; padding: 0px; font-family: -apple-system, 'Segoe UI', sans-serif; "
                 "line-height: 145%; }"
             )
-            self._content_label.anchorClicked.connect(self._on_link_clicked)
+            self._connect_browser()
             self._content_label.document().contentsChanged.connect(self._resize_content)
             if content:
                 self._set_content(content)
@@ -155,7 +166,7 @@ class ChatMessage(QWidget):
             self._content_label.setOpenExternalLinks(False)
             self._content_label.setFrameShape(QTextBrowser.Shape.NoFrame)
             self._content_label.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self._content_label.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._content_label.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self._content_label.setSizePolicy(
                 QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
             )
@@ -165,13 +176,13 @@ class ChatMessage(QWidget):
                 "line-height: 150%; }"
                 f"QTextBrowser a {{ color: {tc.get('text_link')}; text-decoration: none; }}"
             )
-            self._content_label.anchorClicked.connect(self._on_link_clicked)
+            self._connect_browser()
             self._content_label.document().contentsChanged.connect(self._resize_content)
             if content:
                 self._set_content(content)
             content_col.addWidget(self._content_label)
 
-            # Bottom action icons — show on hover only
+            # Emphasize actions on hover and keyboard focus
             if role == "assistant":
                 action_widget = QWidget()
                 action_widget.setStyleSheet("background: transparent;")
@@ -190,8 +201,26 @@ class ChatMessage(QWidget):
                 self._action_bar.addWidget(
                     self._make_icon_btn("regenerate", "Regenerate", self._on_regenerate)
                 )
+                self._copy_btn = self._action_bar.itemAt(0).widget()
+                self.bookmark = QToolButton()
+                self.bookmark.setText("☆")
+                self.bookmark.setCheckable(True)
+                self.bookmark.setToolTip("Bookmark response")
+                self.bookmark.toggled.connect(self._toggle_bookmark)
+                self._action_bar.addWidget(self.bookmark)
                 self._action_bar.addStretch()
+                self._meta = QLabel()
+                self._meta.setTextFormat(Qt.TextFormat.PlainText)
+                self._meta.setStyleSheet(f"color:{tc.get('text_primary')};font-size:{tc.FONT_SM}px")
+                self._meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                self._action_bar.addWidget(self._meta, 2)
+                self._effect = QGraphicsOpacityEffect(action_widget)
+                action_widget.setGraphicsEffect(self._effect)
+                self._effect.setOpacity(0.75)
+                for child in action_widget.findChildren(QWidget):
+                    child.installEventFilter(self)
                 self._action_widget = action_widget
+                self.set_usage()
                 content_col.addWidget(action_widget)
 
             outer.addLayout(content_col, stretch=1)
@@ -204,12 +233,111 @@ class ChatMessage(QWidget):
         self.on_fork = None  # Called with (message_widget) to fork conversation from this point
         self.message_db_id: int | None = None  # DB id set by chat panel for forking
 
+    def _toggle_bookmark(self, checked):
+        self.bookmark.setText("★" if checked else "☆")
+        self._refresh_actions()
+
+    def _refresh_actions(self):
+        if hasattr(self, "_action_widget"):
+            focused = self._action_widget.isAncestorOf(QApplication.focusWidget())
+            self._effect.setOpacity(
+                1 if focused or self.underMouse() or self.bookmark.isChecked() else 0.75
+            )
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self._refresh_actions()
+        return super().eventFilter(watched, event)
+
+    def enterEvent(self, event):
+        self._refresh_actions()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._refresh_actions()
+        super().leaveEvent(event)
+
+    def set_usage(self, incoming=None, outgoing=None, *, interim=False, complete=False):
+        self._action_widget.setHidden(interim)
+        fields = [self._model] if self._model else []
+        if incoming is not None:
+            fields.append(f"{incoming:,} in")
+        if outgoing is not None:
+            fields.append(f"{outgoing:,} out")
+        self._meta.setText(" · ".join(fields))
+        self._meta.setToolTip(self._meta.text())
+        self.markdown.actions = complete and not interim
+        if self.markdown.actions and self.markdown.snippets:
+            self._set_content(self._content)
+
+    def _connect_browser(self):
+        browser = self._content_label
+        browser.setOpenLinks(False)
+        browser.anchorClicked.connect(self._on_link_clicked)
+        browser.highlighted.connect(self._preview_link)
+        browser.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        browser.customContextMenuRequested.connect(self._context_menu)
+
+    def current_root(self):
+        explorer = getattr(self.window(), "file_explorer", None)
+        root = getattr(explorer, "project_root", None)
+        return Path(root) if root else None
+
+    def _reference(self, key):
+        ref = self.markdown.refs.get(key)
+        if ref and self.current_root() == self.markdown.root:
+            name, line = ref
+            path = project_path(self.markdown.root, name)
+            if path and path.exists():
+                return path, line
+        return None, None
+
+    def _preview_link(self, url):
+        from polyglot_ai.core.context_files import read_source
+
+        path, line = self._reference(url.toString())
+        tip = ""
+        if path:
+            tip = str(path)
+            if path.is_file():
+                source = read_source(path, self.markdown.root, any_type=True)
+                if source:
+                    start = (line or 1) - 1
+                    tip += "\n" + "\n".join(source.splitlines()[start : start + 4])[:400]
+        elif url.scheme() in ("http", "https"):
+            tip = url.toString()
+        self._content_label.viewport().setToolTip("<pre>" + escape(tip) + "</pre>" if tip else "")
+
+    def _context_menu(self, pos):
+        browser = self._content_label
+        key = browser.anchorAt(pos)
+        path, _ = self._reference(key)
+        menu = browser.createStandardContextMenu()
+        if path:
+            name = path.relative_to(self.markdown.root).as_posix()
+            menu.addAction("Copy relative path", lambda: QApplication.clipboard().setText(name))
+            if path.is_file() and self.on_pin:
+                menu.addAction("Pin to project context", lambda: self.on_pin(name))
+        menu.exec(browser.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
     def _on_link_clicked(self, url) -> None:
         """Prompt user before opening external links from AI output."""
         from PyQt6.QtWidgets import QMessageBox
         from PyQt6.QtGui import QDesktopServices
 
         url_str = url.toString()
+        if url_str in self.markdown.snippets:
+            handle_snippet(self, *self.markdown.snippets[url_str])
+            return
+        path, line = self._reference(url_str)
+        if path:
+            window = self.window()
+            if path.is_dir():
+                window.file_explorer.reveal_path(path)
+            elif hasattr(window, "editor_panel"):
+                window.editor_panel.open_file_at(path, line)
+            return
         # Only allow http/https — block file://, javascript:, data:, etc.
         if not url_str.startswith(("http://", "https://")):
             return
@@ -224,10 +352,9 @@ class ChatMessage(QWidget):
             QDesktopServices.openUrl(url)
 
     def _set_content(self, content: str) -> None:
-        html = self._markdown_to_html(content)
+        html = self.markdown.render(content)
         self._content_label.setHtml(html)
         self._resize_content()
-        self._update_action_buttons(content)
 
     def _resize_content(self) -> None:
         """Resize the text browser to exactly fit its content — no scrollbar."""
@@ -241,15 +368,13 @@ class ChatMessage(QWidget):
                 p = p.parentWidget()
             available = (p.width() - 40) if p else 800
         # Account for margins/padding
-        text_width = max(available - 8, 300)
+        text_width = max(available - 8, 100)
         doc.setTextWidth(text_width)
         doc_height = int(doc.size().height()) + 4
+        if doc.size().width() > available:
+            doc_height += self._content_label.horizontalScrollBar().sizeHint().height()
         self._content_label.setMinimumHeight(doc_height)
         self._content_label.setMaximumHeight(doc_height)
-
-    def _update_action_buttons(self, content: str) -> None:
-        """No per-message buttons — approval is handled by the chat panel."""
-        pass
 
     def _make_icon_btn(self, icon_type: str, tooltip: str, callback) -> QWidget:
         """Create a small icon button for the action bar."""
@@ -566,377 +691,6 @@ class ChatMessage(QWidget):
         self._render_dirty = False
         self._content = content
         self._set_content(content)
-
-    # Language display names
-    _LANG_NAMES = {
-        "py": "Python",
-        "python": "Python",
-        "js": "JavaScript",
-        "javascript": "JavaScript",
-        "ts": "TypeScript",
-        "typescript": "TypeScript",
-        "jsx": "JSX",
-        "tsx": "TSX",
-        "html": "HTML",
-        "css": "CSS",
-        "scss": "SCSS",
-        "json": "JSON",
-        "yaml": "YAML",
-        "yml": "YAML",
-        "toml": "TOML",
-        "xml": "XML",
-        "sql": "SQL",
-        "sh": "Bash",
-        "bash": "Bash",
-        "shell": "Shell",
-        "zsh": "Zsh",
-        "fish": "Fish",
-        "rust": "Rust",
-        "rs": "Rust",
-        "go": "Go",
-        "golang": "Go",
-        "java": "Java",
-        "c": "C",
-        "cpp": "C++",
-        "cs": "C#",
-        "csharp": "C#",
-        "rb": "Ruby",
-        "ruby": "Ruby",
-        "php": "PHP",
-        "swift": "Swift",
-        "kotlin": "Kotlin",
-        "kt": "Kotlin",
-        "dart": "Dart",
-        "lua": "Lua",
-        "r": "R",
-        "perl": "Perl",
-        "scala": "Scala",
-        "groovy": "Groovy",
-        "dockerfile": "Dockerfile",
-        "docker": "Dockerfile",
-        "makefile": "Makefile",
-        "cmake": "CMake",
-        "diff": "Diff",
-        "patch": "Patch",
-        "md": "Markdown",
-        "markdown": "Markdown",
-        "ini": "INI",
-        "cfg": "Config",
-        "env": "Env",
-        "txt": "Text",
-        "plaintext": "Text",
-        "graphql": "GraphQL",
-        "proto": "Protobuf",
-    }
-
-    # Syntax keywords for basic highlighting per language family
-    _KW_PATTERNS = {
-        "python": {
-            "keywords": (
-                r"\b(def|class|import|from|return|if|elif|else|for|while|"
-                r"try|except|finally|with|as|yield|async|await|raise|pass|"
-                r"break|continue|lambda|and|or|not|in|is|True|False|None|"
-                r"self|print|len|range|list|dict|set|tuple|str|int|float|"
-                r"bool|open|super|isinstance|type|assert)\b"
-            ),
-            "strings": r'("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
-            "comments": r"(#.*$)",
-            "decorators": r"(@\w+)",
-            "numbers": r"\b(\d+\.?\d*)\b",
-        },
-        "javascript": {
-            "keywords": (
-                r"\b(function|const|let|var|return|if|else|for|while|do|"
-                r"switch|case|break|continue|new|this|class|extends|"
-                r"import|export|from|default|async|await|try|catch|finally|"
-                r"throw|typeof|instanceof|null|undefined|true|false|"
-                r"console|require|module|process)\b"
-            ),
-            "strings": r'("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`(?:[^`\\]|\\.)*`)',
-            "comments": r"(//.*$)",
-            "numbers": r"\b(\d+\.?\d*)\b",
-        },
-        "bash": {
-            "keywords": (
-                r"\b(if|then|else|elif|fi|for|while|do|done|case|esac|"
-                r"function|return|exit|echo|export|source|alias|sudo|"
-                r"cd|ls|grep|find|cat|rm|cp|mv|mkdir|chmod|chown|curl|wget|"
-                r"git|npm|pip|python|node|docker|make)\b"
-            ),
-            "strings": r'("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')',
-            "comments": r"(#.*$)",
-            "flags": r"(\s--?[\w-]+)",
-        },
-    }
-
-    # Map language aliases to highlighting family
-    _LANG_FAMILY = {
-        "py": "python",
-        "python": "python",
-        "js": "javascript",
-        "javascript": "javascript",
-        "ts": "javascript",
-        "typescript": "javascript",
-        "jsx": "javascript",
-        "tsx": "javascript",
-        "sh": "bash",
-        "bash": "bash",
-        "shell": "bash",
-        "zsh": "bash",
-    }
-
-    @classmethod
-    def _highlight_code(cls, code: str, lang: str) -> str:
-        """Apply basic syntax highlighting to code."""
-        family = cls._LANG_FAMILY.get(lang.lower(), "")
-        patterns = cls._KW_PATTERNS.get(family)
-        if not patterns:
-            return code
-
-        # Apply highlighting in order: comments, strings, decorators, keywords, numbers, flags
-        # Use placeholders to avoid double-highlighting
-        replacements: list[tuple[str, str]] = []
-
-        def stash(match, color: str) -> str:
-            idx = len(replacements)
-            replacements.append(
-                (f"\x01H{idx}\x01", f'<span style="color:{color};">{match.group(0)}</span>')
-            )
-            return f"\x01H{idx}\x01"
-
-        # Process multiline — handle line by line for comment patterns
-        lines = code.split("\n")
-        result_lines = []
-
-        for line in lines:
-            # Comments first (so they don't get inner-highlighted)
-            if "comments" in patterns:
-                line = re.sub(patterns["comments"], lambda m: stash(m, tc.get("syn_comment")), line)
-
-            # Strings
-            if "strings" in patterns:
-                line = re.sub(patterns["strings"], lambda m: stash(m, tc.get("syn_string")), line)
-
-            # Decorators
-            if "decorators" in patterns:
-                line = re.sub(
-                    patterns["decorators"], lambda m: stash(m, tc.get("syn_decorator")), line
-                )
-
-            # Flags (bash)
-            if "flags" in patterns:
-                line = re.sub(patterns["flags"], lambda m: stash(m, tc.get("syn_identifier")), line)
-
-            # Keywords
-            if "keywords" in patterns:
-                line = re.sub(patterns["keywords"], lambda m: stash(m, tc.get("syn_keyword")), line)
-
-            # Numbers
-            if "numbers" in patterns:
-                line = re.sub(patterns["numbers"], lambda m: stash(m, tc.get("syn_number")), line)
-
-            result_lines.append(line)
-
-        result = "\n".join(result_lines)
-
-        # Restore stashed highlights
-        for placeholder, html in replacements:
-            result = result.replace(placeholder, html)
-
-        return result
-
-    @classmethod
-    def _markdown_to_html(cls, text: str) -> str:
-        """Convert markdown to ChatGPT-style HTML with code block headers."""
-        # Preserve code blocks before escaping
-        code_blocks: list[str] = []
-
-        def stash_code_block(match):
-            lang = match.group(1) or ""
-            code = match.group(2).strip()
-            # Escape inside code block
-            code = code.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-            # Apply syntax highlighting
-            highlighted = cls._highlight_code(code, lang)
-
-            # Language display name
-            display_lang = cls._LANG_NAMES.get(lang.lower(), lang.capitalize() if lang else "Code")
-
-            # Build ChatGPT-style code block with header bar
-            html = (
-                # Outer container with rounded corners
-                f'<div style="border-radius:8px; overflow:hidden; margin:8px 0; '
-                f'border:1px solid {tc.get("border_code")};">'
-                # Header bar — dark with language label and copy icon
-                f'<div style="background:{tc.get("bg_code_header")}; padding:6px 12px; '
-                f"display:flex; font-size:{tc.FONT_MD}px; color:{tc.get('text_secondary')}; "
-                f'border-bottom:1px solid {tc.get("border_code")};">'
-                f'<span style="font-family:sans-serif; font-size:{tc.FONT_MD}px; color:{tc.get("text_secondary")};">'
-                f"{display_lang}</span>"
-                f"</div>"
-                # Code content
-                f'<div style="background:{tc.get("bg_code_block")}; padding:12px 16px; '
-                f"font-family:'Consolas','Monaco','Courier New',monospace; "
-                f"font-size:{tc.FONT_BASE}px; color:{tc.get('text_primary')}; line-height:155%; "
-                f'white-space:pre-wrap; overflow-x:auto;">'
-                f"{highlighted}</div>"
-                f"</div>"
-            )
-            code_blocks.append(html)
-            return f"\x00CODE{len(code_blocks) - 1}\x00"
-
-        text = re.sub(r"```(\w*)\n(.*?)```", stash_code_block, text, flags=re.DOTALL)
-
-        # Escape HTML in remaining text
-        text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-        # Inline code — dark pill, warm accent like Claude
-        text = re.sub(
-            r"`([^`]+)`",
-            r'<code style="background:rgba(255,255,255,0.06); padding:2px 7px; '
-            r"border-radius:6px; font-family:'Consolas','Monaco','SF Mono',monospace; "
-            rf'font-size:{tc.FONT_BASE}px; color:{tc.get("text_inline_code")}; border:1px solid rgba(255,255,255,0.08);">'
-            r"\1</code>",
-            text,
-        )
-
-        # Bold — bright white for emphasis
-        text = re.sub(
-            r"\*\*(.+?)\*\*",
-            rf'<b style="color:{tc.get("text_heading")}; font-weight:600;">\1</b>',
-            text,
-        )
-
-        # Italic
-        text = re.sub(
-            r"(?<!\*)\*([^*]+?)\*(?!\*)",
-            rf'<i style="color:{tc.get("text_primary")};">\1</i>',
-            text,
-        )
-
-        # Links — underline on hover feel
-        text = re.sub(
-            r"\[(.+?)\]\((.+?)\)",
-            rf'<a href="\2" style="color:{tc.get("text_link")}; text-decoration:none; '
-            r'border-bottom:1px solid rgba(124,172,248,0.3);">\1</a>',
-            text,
-        )
-
-        # Process line by line
-        lines = text.split("\n")
-        html_lines: list[str] = []
-        in_list = False
-        prev_empty = False
-
-        # Table-based list items give proper hanging indent in QTextBrowser.
-        # The marker goes in a fixed-width left cell, content wraps in the right cell.
-        def _bullet_item(content: str) -> str:
-            return (
-                '<table cellspacing="0" cellpadding="0" style="margin:3px 0;">'
-                "<tr>"
-                '<td style="width:8px;"></td>'
-                f'<td style="vertical-align:top; padding-right:8px; color:{tc.get("text_tertiary")}; width:12px;">•</td>'
-                f'<td style="vertical-align:top;">{content}</td>'
-                "</tr></table>"
-            )
-
-        def _numbered_item(num: str, content: str) -> str:
-            return (
-                '<table cellspacing="0" cellpadding="0" style="margin:3px 0;">'
-                "<tr>"
-                '<td style="width:6px;"></td>'
-                f'<td style="vertical-align:top; padding-right:6px; color:{tc.get("text_tertiary")}; '
-                f'font-weight:600; width:18px; text-align:right;">{num}.</td>'
-                f'<td style="vertical-align:top;">{content}</td>'
-                "</tr></table>"
-            )
-
-        for line in lines:
-            stripped = line.strip()
-
-            # Empty line = paragraph break
-            if not stripped:
-                if not prev_empty:
-                    if in_list:
-                        in_list = False
-                    html_lines.append('<div style="height:6px;"></div>')
-                prev_empty = True
-                continue
-            prev_empty = False
-
-            # Code block placeholder
-            if stripped.startswith("\x00CODE") and stripped.endswith("\x00"):
-                idx = int(stripped.replace("\x00CODE", "").replace("\x00", ""))
-                html_lines.append(code_blocks[idx])
-                in_list = False
-                continue
-
-            # Headers
-            if stripped.startswith("### "):
-                in_list = False
-                html_lines.append(
-                    f'<div style="font-size:{tc.FONT_LG}px; font-weight:600; '
-                    f'margin:10px 0 3px 0; color:{tc.get("text_heading")};">{stripped[4:]}</div>'
-                )
-                continue
-            if stripped.startswith("## "):
-                in_list = False
-                html_lines.append(
-                    f'<div style="font-size:15px; font-weight:700; '
-                    f"margin:12px 0 4px 0; padding-bottom:3px; "
-                    f"border-bottom:1px solid rgba(255,255,255,0.08); "
-                    f'color:{tc.get("text_heading")};">{stripped[3:]}</div>'
-                )
-                continue
-            if stripped.startswith("# "):
-                in_list = False
-                html_lines.append(
-                    f'<div style="font-size:{tc.FONT_XL}px; font-weight:700; '
-                    f"margin:14px 0 4px 0; padding-bottom:4px; "
-                    f"border-bottom:1px solid rgba(255,255,255,0.1); "
-                    f'color:{tc.get("text_heading")};">{stripped[2:]}</div>'
-                )
-                continue
-
-            # Horizontal rule
-            if re.match(r"^---+$", stripped):
-                in_list = False
-                html_lines.append(
-                    '<hr style="border:none; border-top:1px solid rgba(255,255,255,0.08); '
-                    'margin:8px 0;">'
-                )
-                continue
-
-            # Bullet list items — table layout for proper hanging indent
-            m = re.match(r"^[-*•]\s+(.+)$", stripped)
-            if m:
-                in_list = True
-                html_lines.append(_bullet_item(m.group(1)))
-                continue
-
-            # Numbered list items — table layout
-            m = re.match(r"^(\d+)[.)]\s+(.+)$", stripped)
-            if m:
-                in_list = True
-                html_lines.append(_numbered_item(m.group(1), m.group(2)))
-                continue
-
-            # Blockquote
-            if stripped.startswith("&gt; "):
-                in_list = False
-                html_lines.append(
-                    f'<div style="margin:4px 0; padding:3px 12px; '
-                    f"border-left:3px solid rgba(124,172,248,0.4); "
-                    f'color:{tc.get("text_secondary")}; font-style:italic;">{stripped[5:]}</div>'
-                )
-                continue
-
-            # Regular text
-            in_list = False
-            html_lines.append(f'<div style="margin:2px 0;">{stripped}</div>')
-
-        return "\n".join(html_lines)
 
     @property
     def content(self) -> str:

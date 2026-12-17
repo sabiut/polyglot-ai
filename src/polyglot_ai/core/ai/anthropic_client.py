@@ -5,17 +5,10 @@ from __future__ import annotations
 import logging
 from typing import AsyncGenerator
 
-from anthropic import (
-    APIConnectionError,
-    APITimeoutError,
-    AsyncAnthropic,
-    BadRequestError,
-    RateLimitError,
-)
+from anthropic import AsyncAnthropic, BadRequestError
 
-from polyglot_ai.constants import EVT_AI_ERROR
 from polyglot_ai.core.ai import model_catalog
-from polyglot_ai.core.ai.models import StreamChunk
+from polyglot_ai.core.ai.models import StreamChunk, plain_finish
 from polyglot_ai.core.ai.provider import AIProvider, ModelListCache
 from polyglot_ai.core.bridge import EventBus
 
@@ -131,6 +124,7 @@ class AnthropicClient(AIProvider):
         super().__init__(event_bus)
         self._client = AsyncAnthropic(api_key=api_key)
         self._model_cache = ModelListCache(DEFAULT_MODELS, "Anthropic")
+        self._credentials_changed(api_key)
 
     @property
     def name(self) -> str:
@@ -142,6 +136,9 @@ class AnthropicClient(AIProvider):
 
     def update_api_key(self, api_key: str) -> None:
         self._client = AsyncAnthropic(api_key=api_key)
+        # Another key may be another account: its models are asked for
+        # again rather than read from the previous key's cached list.
+        self._credentials_changed(api_key)
 
     async def list_models(self) -> list[str]:
         async def _fetch() -> list[str]:
@@ -392,10 +389,18 @@ class AnthropicClient(AIProvider):
                         # prompt_tokens and completion_tokens. Emitting partial usage
                         # here (prompt_tokens=0) caused double-counting of completion
                         # tokens in any consumer that sums usage across chunks.
+                        # In the words every provider here uses: "stop"
+                        # for a reply that ended whole, "tool_calls" for
+                        # one that asked for tools. Anything else is
+                        # passed on and nothing in the reply is acted on.
                         reason = event.delta.stop_reason
                         if reason == "tool_use":
                             reason = "tool_calls"
-                        yield StreamChunk(finish_reason=reason)
+                        elif reason == "refusal":
+                            reason = "content_filter"
+                        elif reason == "model_context_window_exceeded":
+                            reason = "length"
+                        yield StreamChunk(finish_reason=plain_finish(reason))
 
                 # Get final usage while stream is still open
                 final_message = await stream.get_final_message()
@@ -414,53 +419,19 @@ class AnthropicClient(AIProvider):
 
             self._emit_stream_done()
 
-        except (APITimeoutError, APIConnectionError) as e:
-            # Transient network blip — DNS, TLS handshake, edge
-            # outage, captive portal. Don't dump a 30-line stack
-            # trace into the user's chat for something that almost
-            # always resolves on retry.
-            from polyglot_ai.core.security import sanitize_error
-
-            logger.info("Anthropic transient network issue: %s", sanitize_error(str(e))[:200])
-            self._event_bus.emit(EVT_AI_ERROR, error=sanitize_error(str(e)))
-            yield StreamChunk(
-                delta_content=(
-                    "\n\n**Couldn't reach Anthropic just now.**\n\n"
-                    "The connection to ``api.anthropic.com`` timed out or "
-                    "was refused. Almost always transient — try the prompt "
-                    "again. If it keeps failing, check your network or "
-                    "switch to a different provider in the model dropdown."
-                )
-            )
-            return
-        except RateLimitError as e:
-            # Show a friendly explanation instead of the raw 429
-            # JSON dump. API-key quotas are per-organization and
-            # reset on a sliding window — Retry-After tells us how
-            # long, when present.
-            from polyglot_ai.core.ai.claude_oauth import _retry_after_hint
-            from polyglot_ai.core.security import sanitize_error
-
-            logger.warning("Anthropic rate limit hit: %s", sanitize_error(str(e))[:200])
-            self._event_bus.emit(EVT_AI_ERROR, error=sanitize_error(str(e)))
-            wait_hint = _retry_after_hint(e)
-            yield StreamChunk(
-                delta_content=(
-                    "\n\n**Anthropic rate limit reached.**\n\n"
-                    f"Your API key has hit its per-minute quota{wait_hint}. "
-                    "Anthropic enforces these per organization; bursts add up "
-                    "across every app on the same key.\n\n"
-                    "**What to do:**\n\n"
-                    "1. Wait a minute and retry the same prompt.\n"
-                    "2. Switch to a different provider in the model dropdown "
-                    "for now.\n"
-                    "3. If you hit this often, your tier may need a bump — "
-                    "see https://platform.claude.com/settings/limits."
-                )
-            )
-            return
         except Exception as e:
-            yield self._handle_stream_error(e)
+            # Network blips, rate limits, a rejected key, no credit and
+            # the rest are all worded in one place (core/ai/errors.py).
+            yield self._handle_stream_error(e, model=model)
+
+    async def _probe_chat(self, model: str) -> None:
+        from polyglot_ai.core.ai.provider import PROBE_PROMPT
+
+        await self._client.messages.create(
+            model=model,
+            max_tokens=16,
+            messages=[{"role": "user", "content": PROBE_PROMPT}],
+        )
 
     async def test_connection(self) -> tuple[bool, str]:
         return await self._test_connection_via_list(lambda: self._client.models.list(limit=1))

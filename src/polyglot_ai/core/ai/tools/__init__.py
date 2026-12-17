@@ -26,10 +26,8 @@ from polyglot_ai.core.sandbox import Sandbox
 logger = logging.getLogger(__name__)
 
 
-#: Tools that can run in "standalone" mode without a Sandbox/FileOperations.
-#: When the registry is constructed without those (e.g. before a project is
-#: opened), only these names can be dispatched.
-_STANDALONE_TOOL_NAMES = frozenset(
+#: Tools advertised to chat before a project is opened.
+_STANDALONE_CHAT_NAMES = frozenset(
     {
         "web_search",
         "create_plan",
@@ -43,6 +41,7 @@ _STANDALONE_TOOL_NAMES = frozenset(
         "docker_remove",
         "docker_list_images",
         # Kubernetes
+        "k8s_current_context",
         "k8s_list_pods",
         "k8s_list_deployments",
         "k8s_list_services",
@@ -57,7 +56,14 @@ _STANDALONE_TOOL_NAMES = frozenset(
         "db_get_schema",
         "db_query",
         "db_execute",
-        # Panel state (reads in-process dict, no sandbox needed)
+        "panel_read",
+    }
+)
+
+#: The registry can also dispatch tools for dedicated features without
+#: advertising extra access to a standalone chat.
+_STANDALONE_TOOL_NAMES = _STANDALONE_CHAT_NAMES | frozenset(
+    {
         "get_review_findings",
         "terminal_read",
         # Arduino — read panel state and run arduino-cli / mpremote.
@@ -98,6 +104,13 @@ def prepare_arguments(tool_name: str, arguments: str) -> str:
     selection change while a card is waiting, so the command that
     ran would not be the one that was approved.
     """
+    if tool_name == "panel_read":
+        from .panel_tools import parse_panel_arguments, resolve_panel
+
+        args = parse_panel_arguments(arguments)
+        # Keep unknown names for the tool's help message. If no sidebar
+        # is open, pin that too so a later switch cannot reveal data.
+        return json.dumps({"panel": resolve_panel(args) or args.get("panel", "")})
     if tool_name not in ("aws_cli", "aws_logs_tail"):
         return arguments
     try:
@@ -203,9 +216,12 @@ class ToolRegistry:
         # the Changes tab so they can be reviewed and rolled back.
         self._agent_edit_listener = None
 
-    @staticmethod
-    def get_tool_definitions() -> list[dict]:
-        return TOOL_DEFINITIONS
+    def get_tool_definitions(self) -> list[dict]:
+        if self._sandbox is not None or self._file_ops is not None:
+            return TOOL_DEFINITIONS
+        return [
+            tool for tool in TOOL_DEFINITIONS if tool["function"]["name"] in _STANDALONE_CHAT_NAMES
+        ]
 
     def set_agent_mode(self, enabled: bool) -> None:
         """Turn Agent mode on or off for this registry."""
@@ -359,6 +375,8 @@ class ToolRegistry:
             return False
         if self._is_aws_read_only(tool_name, args):
             return False
+        if self._is_open_panel_read(tool_name, args):
+            return False
         return tool_name not in AUTO_APPROVE
 
     def is_auto_approved(self, tool_name: str, args: dict | None = None) -> bool:
@@ -373,7 +391,26 @@ class ToolRegistry:
             return True
         if self._is_aws_read_only(tool_name, args):
             return True
+        if self._is_open_panel_read(tool_name, args):
+            return True
         return tool_name in AUTO_APPROVE
+
+    @staticmethod
+    def _is_open_panel_read(tool_name: str, args: dict | None) -> bool:
+        """``panel_read`` looks at what is already on the user's screen
+        and runs without a prompt, except for a panel that shows the
+        user's own data (the Database panel's query results), which
+        asks first as ``db_query`` does."""
+        if (
+            tool_name != "panel_read"
+            or not isinstance(args, dict)
+            or set(args) != {"panel"}
+            or not isinstance(args["panel"], str)
+        ):
+            return False
+        from .panel_tools import ASKS_FIRST, resolve_panel
+
+        return resolve_panel(args) not in ASKS_FIRST
 
     @staticmethod
     def _is_aws_read_only(tool_name: str, args: dict | None) -> bool:
@@ -564,6 +601,15 @@ class ToolRegistry:
         # Reject oversized payloads
         if arguments and len(arguments) > self._MAX_ARGS_SIZE:
             return f"Error: Arguments too large ({len(arguments)} bytes, max {self._MAX_ARGS_SIZE})"
+
+        if tool_name == "panel_read":
+            from .panel_tools import parse_panel_arguments
+
+            try:
+                args = parse_panel_arguments(arguments)
+            except ValueError as exc:
+                return f"Error: {exc}"
+            return await self._execute_single(tool_name, args)
 
         try:
             args = json.loads(arguments) if arguments else {}
@@ -789,6 +835,10 @@ class ToolRegistry:
                 from .panel_tools import terminal_read
 
                 return await terminal_read(args)
+            elif tool_name == "panel_read":
+                from .panel_tools import panel_read
+
+                return await panel_read(args)
 
             # Arduino panel tools
             elif tool_name == "arduino_get_state":

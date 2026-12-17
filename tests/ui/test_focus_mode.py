@@ -124,3 +124,41 @@ class TestOnDemandTerminal:
         window._action_toggle_terminal.setChecked(False)
         window.restore_session({"session.terminal_visible": True})  # stale key from old builds
         assert not window._action_toggle_terminal.isChecked()
+
+
+# ── The AI can read the window's panels ──────────────────────────────
+
+
+def test_every_side_panel_and_right_hand_tab_is_readable_by_the_ai(window, qapp):
+    from polyglot_ai.core import panel_state
+
+    readable = panel_state.panels()
+
+    assert list(readable)[:11] == [
+        "files",
+        "search",
+        "git",
+        "mcp",
+        "database",
+        "docker",
+        "kubernetes",
+        "tests",
+        "tasks",
+        "today",
+        "aws",
+    ]
+    assert {"plan", "changes", "review", "usage", "cicd"} <= set(readable)
+    for key in readable:
+        assert isinstance(panel_state.read_panel(key), str)
+
+
+def test_the_panel_in_front_follows_the_sidebar(window, qapp):
+    from polyglot_ai.core import panel_state
+
+    assert panel_state.front_panel() == "files"
+
+    window._on_activity_changed("docker")
+    assert panel_state.front_panel() == "docker"
+
+    window._on_activity_changed("docker")  # the same again hides the sidebar
+    assert panel_state.front_panel() is None

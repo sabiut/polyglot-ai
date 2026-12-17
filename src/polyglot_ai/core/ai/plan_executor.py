@@ -105,7 +105,12 @@ class PlanExecutor:
             full_content = ""
             tool_acc = ToolCallAccumulator()
             finish_reason = None
+            failure = ""
 
+            from polyglot_ai.core.ai.context_budget import prepare
+
+            request = prepare(self._messages, self._system_prompt, tools, self._model_id)
+            messages = ([messages[0]] if self._system_prompt else []) + request.messages
             async for chunk in self._provider.stream_chat(
                 messages=messages,
                 model=self._model_id,
@@ -116,12 +121,34 @@ class PlanExecutor:
                     if on_stream:
                         on_stream(step.index, chunk.delta_content)
 
-                tool_acc.add_chunk(chunk.tool_calls)
+                tool_acc.take(chunk)
 
                 if chunk.finish_reason:
                     finish_reason = chunk.finish_reason
+                    if tool_acc.failed:
+                        failure = chunk.delta_content or ""
 
-            tool_calls = tool_acc.build()
+            if tool_acc.failed:
+                # Raised so execute() fails the step and pauses the plan.
+                # Carrying on would count a reply that never finished as
+                # the step's result, and its tool calls are gone.
+                raise RuntimeError(failure.strip() or "The AI's reply failed.")
+            if tool_acc.unfinished:
+                # It began asking for a tool and never finished: the step
+                # is not done, and there is nothing whole to run.
+                raise RuntimeError(f"The AI started to ask for a tool, but {tool_acc.unfinished}.")
+            if tool_acc.cut_short:
+                raise RuntimeError(
+                    f"The AI's reply was cut short ({finish_reason}) before the step was done."
+                )
+            if tool_acc.stopped_early:
+                # No error, no tool, and no word that it was finished: a
+                # stream that was interrupted. Half a reply is not the
+                # step's result.
+                why = tool_acc.stopped_early
+                raise RuntimeError(f"{why[0].upper()}{why[1:]}, so the step is not done.")
+
+            tool_calls = tool_acc.finished_calls()
 
             # Normalize missing ids once — the id stored in the assistant
             # message must match the tool_call_id of the corresponding
@@ -132,15 +159,7 @@ class PlanExecutor:
             assistant_msg = {"role": "assistant", "content": full_content}
             if tool_calls:
                 assistant_msg["tool_calls"] = [
-                    {
-                        "id": tool_call_ids[i],
-                        "type": "function",
-                        "function": {
-                            "name": tc.function_name,
-                            "arguments": tc.arguments,
-                        },
-                    }
-                    for i, tc in enumerate(tool_calls)
+                    {**tc.as_dict(), "id": tool_call_ids[i]} for i, tc in enumerate(tool_calls)
                 ]
             self._messages.append(assistant_msg)
 
@@ -170,6 +189,8 @@ class PlanExecutor:
                 needs_approval = self._tools and not self._tools.is_auto_approved(
                     tool_name, parse_arguments(arguments)
                 )
+                if needs_approval and tool_name == "panel_read" and not on_tool_approval:
+                    raise RuntimeError("Reading this panel requires approval")
                 if needs_approval and on_tool_approval:
                     approved = await on_tool_approval(tool_name, arguments)
                     if not approved:

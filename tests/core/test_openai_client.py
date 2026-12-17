@@ -391,3 +391,63 @@ async def test_unknown_exception_falls_through_to_generic_handler():
     # signal we hit the fallback path, not one of the friendly
     # branches.
     assert "**Error:**" in body
+
+
+# ── The finish reason a reply that asked for tools ends with ─────────
+
+
+async def _tool_reply_finishes(ending) -> list[str]:
+    chunks = [_chunk(tool_calls=[_tc(0, tc_id="call_1", name="edit_file", arguments="{}")])]
+    if ending is not None:
+        chunks.append(_chunk(finish_reason=ending))
+    client, _ = _make_client(chunks)
+    out = [c async for c in client.stream_chat(messages=[], model="gpt-5.4")]
+    assert any(c.tool_calls for c in out)
+    return [c.finish_reason for c in out if c.finish_reason]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ending", "finish"),
+    [
+        ("tool_calls", ["tool_calls"]),
+        # Some compatible servers end a tool request with a plain stop.
+        ("stop", ["tool_calls"]),
+        ("function_call", ["tool_calls"]),
+        # Cut short: passed on as it is, so the calls are not run.
+        ("length", ["length"]),
+        ("content_filter", ["content_filter"]),
+        # The stream just ended: no completion signal is made up.
+        (None, []),
+    ],
+)
+async def test_only_a_reply_the_server_called_whole_ends_as_a_tool_request(ending, finish):
+    assert await _tool_reply_finishes(ending) == finish
+
+
+@pytest.mark.asyncio
+async def test_a_plain_text_stop_is_not_turned_into_a_tool_request():
+    client, _ = _make_client([_chunk(content="Hi"), _chunk(finish_reason="stop")])
+
+    out = [c async for c in client.stream_chat(messages=[], model="gpt-5.4")]
+
+    assert [c.finish_reason for c in out if c.finish_reason] == ["stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", ["stop", "end_turn", "stop_sequence", "eos_token"])
+async def test_a_text_reply_ends_with_stop_however_the_server_spells_it(spelling):
+    client, _ = _make_client([_chunk(content="Hi"), _chunk(finish_reason=spelling)])
+
+    out = [c async for c in client.stream_chat(messages=[], model="gpt-5.4")]
+
+    assert [c.finish_reason for c in out if c.finish_reason] == ["stop"]
+
+
+@pytest.mark.asyncio
+async def test_a_text_stream_that_just_ends_gets_no_finish():
+    client, _ = _make_client([_chunk(content="Hi")])
+
+    out = [c async for c in client.stream_chat(messages=[], model="gpt-5.4")]
+
+    assert not any(c.finish_reason for c in out)

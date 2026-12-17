@@ -57,8 +57,62 @@ def preload_provider_sdks(keyring_store) -> list[str]:
     return wanted
 
 
+#: Providers configured by pasting a key, in the order they are registered.
+API_KEY_PROVIDERS = ("openai", "anthropic", "google", "deepseek")
+
+
+def make_api_provider(name: str, key: str, event_bus):
+    """The client for an API-key provider, built the one way the app builds it.
+
+    The SDK module is imported here, on first use, and only for the
+    provider asked for: importing openai, anthropic and google-genai
+    together costs over a second of startup, and most users have
+    configured one or two of them, not all.
+    """
+    if name == "anthropic":
+        from polyglot_ai.core.ai.anthropic_client import AnthropicClient
+
+        return AnthropicClient(key, event_bus)
+    if name == "google":
+        from polyglot_ai.core.ai.google_client import GoogleClient
+
+        return GoogleClient(key, event_bus)
+
+    from polyglot_ai.core.ai.client import OpenAIClient
+
+    if name == "openai":
+        return OpenAIClient(key, event_bus)
+    if name == "deepseek":
+        # DeepSeek — OpenAI-compatible endpoint at api.deepseek.com.
+        # V4 lineup is two models: ``deepseek-v4-pro`` (flagship) and
+        # ``deepseek-v4-flash`` (fast/lightweight). Stream options are
+        # off because the DeepSeek endpoint does not honour
+        # ``include_usage`` in chunk metadata.
+        from polyglot_ai.core.ai import model_catalog
+
+        return OpenAIClient(
+            key,
+            event_bus,
+            base_url="https://api.deepseek.com/v1",
+            provider_name="deepseek",
+            provider_display_name="DeepSeek",
+            default_models=model_catalog.default_models("deepseek"),
+            model_filter=("deepseek",),
+            enable_stream_options=False,
+            reasoning_prefixes=(),
+        )
+    raise ValueError(f"Unknown API-key provider: {name}")
+
+
 def register_ai_providers(provider_manager, keyring_store, event_bus):
-    """Register/unregister AI providers based on current API keys."""
+    """Register/unregister AI providers based on current API keys.
+
+    Covers everything that can be decided without waiting: the API keys
+    in the keyring and the ChatGPT sign-in (a file on disk). The Claude
+    subscription is decided by asking the Claude Code CLI, which is
+    :func:`sync_claude_subscription`'s job, so that this function can
+    stay on the UI thread.
+    """
 
     def _sync_provider(name, key, factory):
         if key:
@@ -70,51 +124,12 @@ def register_ai_providers(provider_manager, keyring_store, event_bus):
         else:
             provider_manager.unregister(name)
 
-    # The SDK modules are imported inside the factories, only for
-    # providers that actually have a key: importing openai, anthropic
-    # and google-genai together costs over a second of startup, and
-    # most users have configured one or two of them, not all.
-    def _openai_client(key, **kwargs):
-        from polyglot_ai.core.ai.client import OpenAIClient
-
-        return OpenAIClient(key, event_bus, **kwargs)
-
-    def _anthropic_client(key):
-        from polyglot_ai.core.ai.anthropic_client import AnthropicClient
-
-        return AnthropicClient(key, event_bus)
-
-    def _google_client(key):
-        from polyglot_ai.core.ai.google_client import GoogleClient
-
-        return GoogleClient(key, event_bus)
-
-    _sync_provider("openai", keyring_store.get_key("openai"), _openai_client)
-    _sync_provider("anthropic", keyring_store.get_key("anthropic"), _anthropic_client)
-    _sync_provider("google", keyring_store.get_key("google"), _google_client)
-
-    # DeepSeek — OpenAI-compatible endpoint at api.deepseek.com.
-    # V4 lineup is two models: ``deepseek-v4-pro`` (flagship) and
-    # ``deepseek-v4-flash`` (fast/lightweight). Stream options are
-    # off because the DeepSeek endpoint does not honour
-    # ``include_usage`` in chunk metadata.
-    from polyglot_ai.core.ai import model_catalog
-
-    _DEEPSEEK_MODELS = model_catalog.default_models("deepseek")
-    _sync_provider(
-        "deepseek",
-        keyring_store.get_key("deepseek"),
-        lambda k: _openai_client(
-            k,
-            base_url="https://api.deepseek.com/v1",
-            provider_name="deepseek",
-            provider_display_name="DeepSeek",
-            default_models=_DEEPSEEK_MODELS,
-            model_filter=("deepseek",),
-            enable_stream_options=False,
-            reasoning_prefixes=(),
-        ),
-    )
+    for name in API_KEY_PROVIDERS:
+        _sync_provider(
+            name,
+            keyring_store.get_key(name),
+            lambda key, name=name: make_api_provider(name, key, event_bus),
+        )
 
     # OpenAI OAuth (subscription login)
     from polyglot_ai.core.ai.openai_oauth import OpenAIOAuthClient
@@ -142,23 +157,59 @@ def register_ai_providers(provider_manager, keyring_store, event_bus):
 
     _sync_oauth("openai_oauth", OpenAIOAuthClient(event_bus))
 
-    # Claude OAuth (subscription login).
-    #
-    # Earlier versions had this registration commented out because
-    # Anthropic's ``/v1/messages`` was rejecting OAuth bearer tokens
-    # at the time, so even an authenticated user saw the API error
-    # at first message. The cure was worse than the disease: with
-    # registration disabled, the model dropdown still showed
-    # ``claude-*`` (those names live in Anthropic's API client too),
-    # the provider lookup returned None, and the user hit a
-    # cryptic "No provider found for model: claude-opus-4-7" loop
-    # with no clue what was wrong.
-    #
-    # Re-enabling the registration. If upstream still rejects the
-    # OAuth token, the user now gets Anthropic's own error message
-    # ("authentication is not supported" or similar) — at least
-    # they can see *what* failed and where, rather than wondering
-    # why the model dropdown's selection is unusable.
+
+async def sync_claude_subscription(provider_manager, event_bus) -> bool:
+    """Register or drop the Claude subscription to match Claude Code's sign-in.
+
+    Claude Code owns the session, and the only way to learn its state is
+    to run the ``claude`` CLI. That happens on a worker thread here, so
+    neither startup nor closing Settings waits on a subprocess. Returns
+    True when the provider was added or removed, i.e. when the model
+    list needs rebuilding.
+    """
     from polyglot_ai.core.ai.claude_oauth import ClaudeOAuthClient
 
-    _sync_oauth("claude_oauth", ClaudeOAuthClient(event_bus))
+    return await _sync_cli_sign_in(provider_manager, ClaudeOAuthClient(event_bus, check=False))
+
+
+async def sync_gemini_subscription(provider_manager, event_bus) -> bool:
+    """Register or drop the Google sign-in to match the Antigravity CLI's.
+
+    The same arrangement as Claude: Antigravity (``agy``) owns the
+    session and is asked on a worker thread. Returns True when the
+    provider was added or removed.
+    """
+    from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+
+    return await _sync_cli_sign_in(provider_manager, GeminiOAuthClient(event_bus, check=False))
+
+
+async def sync_cli_subscriptions(provider_manager, event_bus) -> bool:
+    """Bring every CLI-held sign-in (Claude Code, Antigravity) up to date.
+
+    The two checks each run a subprocess, so they run side by side.
+    Returns True when any provider was added or removed.
+    """
+    import asyncio
+
+    changed = await asyncio.gather(
+        sync_claude_subscription(provider_manager, event_bus),
+        sync_gemini_subscription(provider_manager, event_bus),
+    )
+    return any(changed)
+
+
+async def _sync_cli_sign_in(provider_manager, client) -> bool:
+    was_registered = provider_manager.get_provider(client.name) is not None
+    try:
+        signed_in = await client.refresh()
+    except Exception:
+        logger.exception("Could not check the %s sign-in", client.display_name)
+        signed_in = False
+    if signed_in:
+        # A fresh client each time: after signing in as someone else the
+        # old one would still hold the previous account's model list.
+        provider_manager.register(client)
+    else:
+        provider_manager.unregister(client.name)
+    return signed_in != was_registered

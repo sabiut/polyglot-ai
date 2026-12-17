@@ -64,6 +64,11 @@ class ModelOption:
     provider: str  # registered provider name, e.g. "anthropic", "claude_oauth"
     provider_label: str  # e.g. "Anthropic", "Claude (Subscription)"
     model_id: str
+    #: Set by a provider that returns a curated list for the account:
+    #: True for a current model, False for an older one it still
+    #: serves. None when the provider only knows the id, and the
+    #: catalogue decides what is shown first.
+    featured: bool | None = None
 
     @property
     def full_id(self) -> str:
@@ -109,11 +114,12 @@ def _matches(query: str, *fields: str) -> bool:
     return all(term in haystack for term in query.lower().split())
 
 
-def _chips(model_id: str) -> tuple[tuple[str, ...], str]:
-    """(capability chips, warning) for a model the catalogue knows."""
-    if catalog.base_of(model_id) is None:
-        return (), ""
-    caps = catalog.capabilities(model_id)
+def _chips(option: ModelOption) -> tuple[tuple[str, ...], str]:
+    """(capability chips, warning) for a model as this provider serves it."""
+    if catalog.is_text_only(option.provider):
+        # Whatever the model can do elsewhere, here it is text in, text out.
+        return (), "Text chat only"
+    caps = catalog.capabilities(option.model_id, option.provider)
     chips = tuple(
         label
         for key, label in (("vision", "Vision"), ("reasoning", "Reasoning"), ("fast", "Fast"))
@@ -121,7 +127,8 @@ def _chips(model_id: str) -> tuple[tuple[str, ...], str]:
     )
     # Nearly every model can call tools, so say so only when one can't:
     # that is the fact that changes what the assistant is able to do.
-    return chips, "" if caps["tools"] else "No tools"
+    can_use_tools = catalog.supports_tools(option.model_id, option.provider)
+    return chips, "" if can_use_tools else "No tools"
 
 
 def resolve(options: list[ModelOption], model: str | None) -> str | None:
@@ -129,9 +136,8 @@ def resolve(options: list[ModelOption], model: str | None) -> str | None:
 
     ``model`` is provider-qualified (``"openai:gpt-5.5"``) or a bare
     model name (``"gpt-5.5"``). A bare name offered by both a signed-in
-    subscription and an API key resolves to the API-key entry: far
-    higher rate limits, and subscription access is throttled for
-    third-party clients.
+    subscription and an API key follows the provider manager's preference
+    for the subscription. Explicit provider choices always win.
     """
     model = (model or "").strip()
     if not model:
@@ -144,7 +150,7 @@ def resolve(options: list[ModelOption], model: str | None) -> str | None:
             by_name.append(option)
     if not by_name:
         return None
-    by_name.sort(key=lambda o: catalog.is_subscription(o.provider))
+    by_name.sort(key=lambda o: not catalog.is_subscription(o.provider))
     return by_name[0].full_id
 
 
@@ -167,7 +173,7 @@ def find(options: list[ModelOption], query: str) -> str | None:
             closeness = 1
         else:
             closeness = 2
-        ranked.append((closeness, catalog.is_subscription(option.provider), index, option))
+        ranked.append((closeness, not catalog.is_subscription(option.provider), index, option))
     if not ranked:
         return None
     ranked.sort(key=lambda item: item[:3])
@@ -197,7 +203,7 @@ def build_rows(
         served_by[option.model_id] = served_by.get(option.model_id, 0) + 1
 
     def model_row(option: ModelOption) -> Row:
-        chips, warning = _chips(option.model_id)
+        chips, warning = _chips(option)
         subscription = catalog.is_subscription(option.provider)
         tag = ""
         if served_by[option.model_id] > 1:
@@ -243,13 +249,20 @@ def build_rows(
             rows.extend(model_row(option) for option in recents)
 
     for provider, group in groups.items():
-        order = {
-            model_id: i
-            for i, model_id in enumerate(catalog.sort_models([o.model_id for o in group]))
-        }
-        group = sorted(group, key=lambda o: order[o.model_id])
-        main = [o for o in group if catalog.get(o.model_id) is not None]
-        extra = [o for o in group if catalog.get(o.model_id) is None]
+        if any(o.featured is not None for o in group):
+            # The provider listed these for this account, best first,
+            # and said which are current. That beats the catalogue,
+            # which is edited by hand and may not know the newest.
+            main = [o for o in group if o.featured is not False]
+            extra = [o for o in group if o.featured is False]
+        else:
+            order = {
+                model_id: i
+                for i, model_id in enumerate(catalog.sort_models([o.model_id for o in group]))
+            }
+            group = sorted(group, key=lambda o: order[o.model_id])
+            main = [o for o in group if catalog.get(o.model_id) is not None]
+            extra = [o for o in group if catalog.get(o.model_id) is None]
         if not main:
             # A provider the catalogue knows nothing about: nothing to
             # prefer, so nothing to fold away.
@@ -849,6 +862,11 @@ class ModelPicker(QPushButton):
 
     def select_first(self) -> bool:
         return bool(self._options) and self.select(self._options[0].full_id)
+
+    def clear_selection(self) -> None:
+        """Have no model selected: the button asks for one to be chosen."""
+        self._current = None
+        self._update_button()
 
     def recent(self) -> list[str]:
         return list(self._recent)

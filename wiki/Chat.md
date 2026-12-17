@@ -194,7 +194,16 @@ click or `Ctrl+Alt+M` (also **AI → Switch Model…**).
   can do (Vision, Reasoning, Fast — and a **No tools** warning for a
   model that can't run tools), and its estimated price per 1M tokens as
   *input / output*. Models served by a signed-in subscription show
-  **Included** instead of a price.
+  **Included** instead of a price. **Claude (Subscription)** and
+  **Gemini (Google account)** models can use tools (Plan, Agent, web
+  search) but can't be sent images.
+- **Your account's models** — the ChatGPT and Claude subscriptions
+  list the models your plan actually includes, in the provider's own
+  order. A model a provider refuses for your account is hidden.
+- **What a model can't do is switched off** — with a text-only or
+  no-tools model selected, **Plan**, **Agent** and web search are
+  disabled (the tooltip says why), and an attached image you send to a
+  model without vision is called out instead of silently dropped.
 - **Order** — providers are grouped, with each provider's newest and
   strongest model first. Up to three models you used recently sit on
   top under **Recent**. Dated snapshots and older ids are folded behind
@@ -211,11 +220,18 @@ New sessions start on your default model. A model you pick stays
 selected for the rest of the session, and reopening an older
 conversation switches back to the model that conversation was using.
 
+If the selected model (or your default) runs on a subscription that is
+no longer connected, nothing is selected in its place: the button reads
+**Select model** and the status line says which subscription is
+missing. The same model under an API key is billed per use, so
+switching to it is left to you.
+
 Built-in providers:
 
 - **OpenAI** (API key or OpenAI OAuth subscription login)
 - **Anthropic** (API key or Claude OAuth subscription login)
-- **Google** (Gemini API key)
+- **Google** (Gemini API key, or Google account sign-in through the
+  Antigravity CLI)
 - **DeepSeek** (API key)
 
 Set keys in **Settings → Accounts**. Keys are stored in the OS keyring.
@@ -287,12 +303,72 @@ Press it to cancel. The partial reply is kept.
 
 ## Context: @mentions, attachments, drag-and-drop
 
+### Project context
+
+Choose **Settings → AI → Project context**. Off excludes automatic project,
+task and panel context. Explicit attachments and saved messages still travel
+with the chat. Minimal adds a bounded project overview and the active editor
+selection or saved code near the cursor. Smart adds ranked code excerpts
+(up to 30,000 characters). Deep doubles that allowance, follows imports
+in both directions and considers related identifiers and Git changes.
+
+Deep also searches by meaning. For example, asking about delivery costs
+can surface a function called `shipping_fees`. A quantized MiniLM model
+embeds chunks of identifiers, comments and strings on the CPU. Similarity
+helps rank files and locate relevant lines within long files. The active
+editor cursor or selection still takes precedence.
+
+The first Deep request or draft preview downloads about 24 MB from
+Hugging Face into `models/minilm` in the application data directory.
+Both files are checked against pinned SHA-256 hashes. Inference runs
+locally. Only the normal chat request goes to your chosen chat provider.
+While indexing, Deep uses available embeddings alongside regular search.
+If the model is unavailable, code search continues and a later Deep
+request can retry after one minute. **Context** shows the neural index
+status at the time of the last request.
+
+Each project has its own SQLite vector cache under `code-index` with
+the extension `.vectors`. It stores hashes and vectors, which can reveal
+information about the code. Keep this directory private. To clear these
+caches, close the app and delete the `.vectors` files. Unchanged chunks
+are reused across sessions and edits.
+
+The local index reads eligible files up to 1 MiB. It stores term counts,
+symbols and import paths in the application data directory under
+`code-index`. Python uses AST parsing. Other languages use declaration
+patterns. Edit `.polyglotignore` or `.gitignore` to exclude paths.
+Exclusions apply to new context reads, not past conversation messages.
+
+Open **Files** in chat to pin files for priority within the context budget
+or exclude them from automatic excerpts. Choose **Auto** to clear a rule.
+You can also right-click a file link in chat to pin it. These choices are
+saved locally for each project folder and restored when you reopen it.
+Moving or renaming the project folder gives it a new set of choices.
+Exclusions do not affect explicit mentions, attachments, tools or history.
+
+Use **Context** beside the model to check the last request's estimated
+size, selected files and index timing. With a draft, expand the details
+for a local preview of the automatic prompt. Explicit attachments, tool
+schemas and conversation history are separate from this preview.
+Long conversations use recent complete turns and short excerpts from
+earlier messages. The full transcript stays in the conversation database.
+The input limit is an application estimate and can differ from provider
+token counts.
+
 ### @-mentions
 
 Type `@` in the input to bring up the file picker. Start typing a filename
 and it fuzzy-matches against every file in the project. Picking a file
 inserts a reference — the file's content is attached to the next message
 the AI sees (without pasting it in the chat UI).
+
+A mentioned file is only sent if it is a text file inside the project. A
+path that leads outside it (`@../notes.txt`, an absolute path, a link
+pointing elsewhere), a secrets file such as `.env`, a file containing
+what looks like a password or key, and a binary file are left out, and
+the chat says which and why. A file over 200,000 characters is cut to
+that length. The same rules decide which project files are picked
+automatically: links are never followed out of the project.
 
 ### Drag and drop
 
@@ -786,7 +862,29 @@ See **[MCP Servers](MCP-Servers)**.
 
 ## Panel awareness (the AI sees what you see)
 
-The chat's system prompt is automatically enriched with two kinds of
+Ask "can you see the Docker panel?" or "what have I got selected in
+Git?" and the AI looks: the `panel_read` tool gives it what a panel is
+showing right now as text. That is its lists, tables and trees (with
+the selected rows marked and collapsed branches named but not opened),
+labels, chosen filters, what is typed in a search box, and which tab is
+open. It works for Files, Search, Git, MCP servers, Database, Docker,
+Kubernetes, Tests, Tasks, Today, AWS, Plan, Changes, Review, Usage and
+CI/CD. You can use `panel_read` without opening a project. The terminal
+has its own tool, `terminal_read`.
+
+- The system prompt only names the panels and says which one you have
+  in front. What a panel shows is fetched when the AI needs it, not
+  sent with every message.
+- It is read-only: the AI cannot click anything through it.
+- It runs without asking, except for the **Database** panel, which can
+  be showing the rows of your last query. Reading that asks first, as
+  running a query does. Switching panels while the approval card is open
+  keeps the original target.
+- The reader skips hidden widgets and masked input fields. It redacts
+  recognized credential patterns before shortening long logs or cells.
+- It needs a model that can use tools.
+
+The chat's system prompt is also enriched with two kinds of
 cross-panel context — **neither requires a task to be active**:
 
 1. **`ACTIVE TASK` block** — when a task is active: title, kind, state,

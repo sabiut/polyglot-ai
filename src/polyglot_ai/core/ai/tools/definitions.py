@@ -800,6 +800,38 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "panel_read",
+            "description": (
+                "Look at one of the app's panels: returns what it is showing "
+                "right now as plain text (its lists, tables and trees with "
+                "the selected rows marked, labels, chosen filters, the open "
+                "tab). Call this whenever the user refers to a panel or to "
+                "something on screen in one ('the Docker panel', 'what I "
+                "selected in Git', 'can you see the AWS panel?'), and before "
+                "saying you cannot see a panel. The PANEL STATE block in the "
+                "system prompt lists the panels and says which is in front. "
+                "Read-only: it never clicks or changes anything. For the "
+                "terminal use terminal_read instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "panel": {
+                        "type": "string",
+                        "description": (
+                            "Which panel, by name, e.g. 'docker', 'git', 'aws', "
+                            "'kubernetes', 'files', 'tests'. Leave out for the "
+                            "panel the user has in front."
+                        ),
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_review_findings",
             "description": (
                 "Return findings from the most recent code review run in the "
@@ -1088,6 +1120,11 @@ AUTO_APPROVE = {
     "aws_logs_tail",
 }
 REQUIRES_APPROVAL = {
+    # Looking at a panel. Listed here so that it asks by default; the
+    # registry lets it through without a prompt for every panel except
+    # one that shows the user's own data (the Database panel's query
+    # results). See ToolRegistry._is_open_panel_read.
+    "panel_read",
     # ``shell_exec`` and ``git_commit`` stay on approval because they
     # can do truly arbitrary things (network, git push, system mods,
     # rewriting history) that the file-mutation tools cannot. One

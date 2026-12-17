@@ -189,3 +189,45 @@ def test_get_provider_for_model_canonical_split_falls_back_to_prefix_map():
     provider, model_id = result
     assert provider.name == "openai_oauth"
     assert model_id == "gpt-4o"
+
+
+def test_disconnected_subscription_never_uses_paid_key():
+    pm = ProviderManager()
+    pm.register(_FakeProvider("anthropic", []))
+    assert pm.get_provider_for_model("claude_oauth:claude-sonnet-4-6") is None
+
+
+async def test_models_the_account_was_refused_are_left_out():
+    """A provider lists what exists; the picker should offer what works."""
+    from polyglot_ai.core.ai import model_availability
+
+    model_availability.store().mark_unavailable("anthropic", "claude-opus-4-8")
+    pm = ProviderManager()
+    pm.register(_FakeProvider("anthropic", ["claude-opus-4-8", "claude-sonnet-5"]))
+    pm.register(_FakeProvider("claude_oauth", ["claude-opus-4-8"]))
+
+    entries = await pm.get_all_models()
+
+    # Refused through the API key only: the subscription still offers it.
+    assert [e.full_id for e in entries] == [
+        "anthropic:claude-sonnet-5",
+        "claude_oauth:claude-opus-4-8",
+    ]
+
+
+async def test_a_providers_view_of_its_models_is_passed_on():
+    class _Curated(_FakeProvider):
+        def is_featured(self, model_id):
+            return model_id != "old"
+
+    pm = ProviderManager()
+    pm.register(_Curated("claude_oauth", ["new", "old"]))
+    pm.register(_FakeProvider("anthropic", ["claude-sonnet-5"]))
+
+    entries = await pm.get_all_models()
+
+    assert [(e.model_id, e.featured) for e in entries] == [
+        ("new", True),
+        ("old", False),
+        ("claude-sonnet-5", None),  # no opinion: the catalogue decides
+    ]

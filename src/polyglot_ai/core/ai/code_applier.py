@@ -35,7 +35,7 @@ def parse_code_blocks(text: str) -> list[dict]:
     # Pattern 1: ```lang path/to/file.ext\ncode\n```
     # Also supports extensionless files: ```docker Dockerfile
     pattern1 = re.compile(
-        r"```(\w+)\s+([\w./\-]+(?:\.\w+)?)\s*\n(.*?)```",
+        r"```(\w+)[ \t]+([\w./\-]+(?:\.\w+)?)[ \t]*\r?\n(.*?)```",
         re.DOTALL,
     )
     for match in pattern1.finditer(text):
@@ -49,7 +49,7 @@ def parse_code_blocks(text: str) -> list[dict]:
         blocks.append(
             {
                 "path": path,
-                "content": match.group(3).strip(),
+                "content": match.group(3).removesuffix("\n"),
                 "language": lang,
             }
         )
@@ -72,7 +72,7 @@ def parse_code_blocks(text: str) -> list[dict]:
         blocks.append(
             {
                 "path": path,
-                "content": match.group(4).strip(),
+                "content": match.group(4).removesuffix("\n"),
                 "language": "",
             }
         )

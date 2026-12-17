@@ -48,7 +48,8 @@ class _FakeProvider:
                         "id": "call_1",
                         "function": {"name": self._tool_name, "arguments": '{"command": "ls"}'},
                     }
-                ]
+                ],
+                finish_reason="tool_calls",
             )
             return
         return

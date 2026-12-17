@@ -23,6 +23,12 @@ Requires:       libXdamage
 Requires:       libXrandr
 Requires:       libXi
 Requires:       libXtst
+# Sign in with Google runs Google's Antigravity CLI inside a
+# bubblewrap sandbox, with the keyring reached through a filtering
+# D-Bus proxy. Without both, every Gemini (Google account) chat fails
+# with "Access denied" — not something to leave to a weak dependency.
+Requires:       bubblewrap
+Requires:       xdg-dbus-proxy
 # Optional but very nice to have. ``Recommends`` is honoured by
 # dnf5+; older yum will silently ignore it.
 Recommends:     gnome-keyring

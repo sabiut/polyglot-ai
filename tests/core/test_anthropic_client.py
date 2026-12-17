@@ -385,3 +385,51 @@ async def test_thinking_strip_and_retry_on_thinking_400():
     assert calls["n"] == 2, "should have retried once"
     assert "thinking" not in client._client.messages.last_kwargs
     assert [c.delta_content for c in out if c.delta_content] == ["ok"]
+
+
+# ── How a reply's ending is reported ─────────────────────────────────
+
+
+def _message_delta(stop_reason):
+    return SimpleNamespace(type="message_delta", delta=SimpleNamespace(stop_reason=stop_reason))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "finish"),
+    [
+        ("end_turn", "stop"),
+        ("stop_sequence", "stop"),
+        ("tool_use", "tool_calls"),
+        ("max_tokens", "max_tokens"),
+        ("model_context_window_exceeded", "length"),
+        ("refusal", "content_filter"),
+        ("pause_turn", "pause_turn"),
+    ],
+)
+async def test_the_ending_is_given_in_the_words_every_provider_uses(stop_reason, finish):
+    events = [_text_start(0), _text_delta(0, "Hello"), _message_delta(stop_reason)]
+    client, _ = _make_client(events)
+
+    out = [
+        c
+        async for c in client.stream_chat(
+            messages=[{"role": "user", "content": "hi"}], model="claude-opus-4-6"
+        )
+    ]
+
+    assert [c.finish_reason for c in out if c.finish_reason] == [finish]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_never_said_how_it_ended_gets_no_finish():
+    client, _ = _make_client([_text_start(0), _text_delta(0, "Hello")])
+
+    out = [
+        c
+        async for c in client.stream_chat(
+            messages=[{"role": "user", "content": "hi"}], model="claude-opus-4-6"
+        )
+    ]
+
+    assert not any(c.finish_reason for c in out)

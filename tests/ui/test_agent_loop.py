@@ -39,7 +39,8 @@ class _ToolLoopProvider:
                         "id": f"call_{self.calls}",
                         "function": {"name": "file_read", "arguments": f'{{"path": "{path}"}}'},
                     }
-                ]
+                ],
+                finish_reason="tool_calls",
             )
         else:
             yield StreamChunk(delta_content="All done.")
@@ -196,7 +197,8 @@ async def test_followup_failure_is_shown_not_swallowed(qtbot):
                             "id": "c1",
                             "function": {"name": "file_read", "arguments": '{"path": "a"}'},
                         }
-                    ]
+                    ],
+                    finish_reason="tool_calls",
                 )
                 return
             raise RuntimeError("rate limited")
@@ -251,7 +253,10 @@ async def test_aws_call_is_approved_and_run_with_the_same_pinned_arguments(qtbot
             self.calls += 1
             if self.calls == 1:
                 call = {"name": "aws_cli", "arguments": '{"command": "ec2 stop-instances"}'}
-                yield StreamChunk(tool_calls=[{"index": 0, "id": "call_1", "function": call}])
+                yield StreamChunk(
+                    tool_calls=[{"index": 0, "id": "call_1", "function": call}],
+                    finish_reason="tool_calls",
+                )
             else:
                 yield StreamChunk(delta_content="Stopped.")
 
@@ -304,7 +309,10 @@ class _OneCallProvider:
     async def stream_chat(self, *, messages, model, tools=None, system_prompt=None, **kw):
         self.calls += 1
         if self.calls == 1:
-            yield StreamChunk(tool_calls=[{"index": 0, "id": "call_1", "function": self._call}])
+            yield StreamChunk(
+                tool_calls=[{"index": 0, "id": "call_1", "function": self._call}],
+                finish_reason="tool_calls",
+            )
         else:
             yield StreamChunk(delta_content="Done.")
 
@@ -386,3 +394,36 @@ async def test_bootstrap_mode_applies_only_while_on_and_only_to_safe_installs(qt
     ):
         asked, _ = await _asked_and_ran(qtbot, "shell_exec", unsafe, bootstrap=True)
         assert asked == [("shell_exec", unsafe)]
+
+
+@pytest.mark.asyncio
+async def test_panel_approval_identifies_database_even_if_sidebar_switches(qtbot):
+    import json
+    from polyglot_ai.core import panel_state
+    from polyglot_ai.core.ai.tools import ToolRegistry
+
+    reads = []
+    for key in ("database", "docker"):
+        panel_state.set_panel_reader(key, key, lambda key=key: reads.append(key) or key)
+    panel_state.set_front_panel(lambda: "database")
+    try:
+        panel, _ = _make_panel(qtbot, _OneCallProvider("panel_read", "{}"), ToolRegistry())
+        asked = []
+
+        async def approve(name, raw):
+            asked.append(json.loads(raw))
+            panel_state.set_front_panel(lambda: "docker")
+            return True
+
+        panel._request_tool_approval = approve
+        await panel._stream_response()
+        assert asked == [{"panel": "database"}]
+        assert reads == ["database"]
+    finally:
+        panel_state.clear()
+
+
+@pytest.mark.asyncio
+async def test_chat_rejects_combined_panel_arguments_without_prompt(qtbot):
+    raw = '{"panel":"docker"}{"panel":"database"}'
+    assert await _asked_and_ran(qtbot, "panel_read", raw) == ([], [])

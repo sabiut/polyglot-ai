@@ -49,6 +49,7 @@ PROVIDERS: dict[str, str] = {
 _SUBSCRIPTION_PROVIDERS: dict[str, str] = {
     "openai_oauth": "openai",
     "claude_oauth": "anthropic",
+    "gemini_oauth": "google",
 }
 
 _MODELS: tuple[ModelInfo, ...] = (
@@ -168,6 +169,34 @@ _MODELS: tuple[ModelInfo, ...] = (
     ),
 )
 
+# What a provider can't do, whichever model it is serving. The Claude
+# subscription goes through the Claude Code CLI, which is handed the
+# conversation as text: the IDE's tools are offered to the model
+# alongside it, but image attachments have no way in.
+_PROVIDER_LIMITS: dict[str, frozenset[str]] = {
+    "claude_oauth": frozenset({"vision"}),
+    # The same goes for the Google account sign-in, which runs through
+    # the Antigravity CLI.
+    "gemini_oauth": frozenset({"vision"}),
+}
+
+
+@dataclass(frozen=True)
+class _Learned:
+    """What a provider said about a model the table doesn't list."""
+
+    name: str = ""
+    desc: str = ""
+    vision: bool | None = None
+    tools: bool | None = None
+
+
+# Filled in while the app runs, from the model lists the subscription
+# backends return for the signed-in account. The table above is edited
+# by hand and falls behind; these keep a new model from showing up as a
+# bare id with no description.
+_LEARNED: dict[str, _Learned] = {}
+
 _BY_ID: dict[str, ModelInfo] = {m.id: m for m in _MODELS}
 _ORDER: dict[str, int] = {m.id: i for i, m in enumerate(_MODELS)}
 
@@ -208,10 +237,37 @@ def is_snapshot(model: str) -> bool:
     return get(model) is None and base_of(model) is not None
 
 
+def learn(
+    model: str,
+    *,
+    name: str = "",
+    desc: str = "",
+    vision: bool | None = None,
+    tools: bool | None = None,
+) -> None:
+    """Remember what a provider said about a model.
+
+    The table always wins for a model it lists; this only fills in
+    models it has never heard of.
+    """
+    model_id = bare_id(model or "")
+    if model_id and model_id not in _BY_ID:
+        _LEARNED[model_id] = _Learned(name.strip(), desc.strip(), vision, tools)
+
+
+def forget_learned() -> None:
+    """Drop everything ``learn`` recorded (for tests)."""
+    _LEARNED.clear()
+
+
 def display_name(model: str) -> str:
-    """The friendly name, or the raw id for a model not in the table."""
+    """The friendly name, or the raw id for a model nobody has described."""
     known = get(model)
-    return known.name if known else bare_id(model or "")
+    if known:
+        return known.name
+    model_id = bare_id(model or "")
+    learned = _LEARNED.get(model_id)
+    return learned.name if learned and learned.name else model_id
 
 
 def description(model: str) -> str:
@@ -219,24 +275,91 @@ def description(model: str) -> str:
     if known:
         return known.desc
     base = base_of(model)
-    return f"Dated snapshot of {base.name}" if base else ""
+    if base:
+        return f"Dated snapshot of {base.name}"
+    learned = _LEARNED.get(bare_id(model or ""))
+    return learned.desc if learned else ""
 
 
-def capabilities(model: str) -> dict[str, bool]:
+def provider_of(model: str, provider: str | None = None) -> str:
+    """The provider a model is being asked for through, or ``""``.
+
+    ``provider`` when given, otherwise the prefix of a
+    provider-qualified id (``"claude_oauth:claude-opus-4-8"``).
+    """
+    if provider:
+        return provider
+    return model.split(":", 1)[0] if model and ":" in model else ""
+
+
+def provider_limits(provider: str) -> frozenset[str]:
+    """Capabilities this provider can't offer on any model."""
+    return _PROVIDER_LIMITS.get(provider, frozenset())
+
+
+def is_text_only(provider: str) -> bool:
+    """True for a provider that takes text in and gives text out, nothing else."""
+    return {"tools", "vision"} <= provider_limits(provider)
+
+
+# Sign-ins served by another program's command-line tool rather than an
+# API: each request starts that program and counts against a plan.
+_CLI_SIGN_INS = frozenset({"claude_oauth", "gemini_oauth"})
+
+
+def runs_through_cli(provider: str) -> bool:
+    """True for a sign-in that another program's CLI answers for."""
+    return provider in _CLI_SIGN_INS
+
+
+def capabilities(model: str, provider: str | None = None) -> dict[str, bool]:
     """``vision`` / ``tools`` / ``reasoning`` / ``fast`` for a model.
 
     A dated snapshot has its base model's capabilities. A model the
-    table has never heard of gets all four ``False``: the chat panel
-    then keeps images out of the request rather than send them to a
-    model that may reject them.
+    table has never heard of gets all four ``False`` (unless its
+    provider said otherwise): the chat panel then keeps images out of
+    the request rather than send them to a model that may reject them.
+
+    What the provider can't do is taken away on top: pass ``provider``,
+    or a provider-qualified ``model``, to have that applied.
     """
     known = base_of(model)
-    return {
-        "vision": bool(known and known.vision),
-        "tools": bool(known and known.tools),
+    learned = _LEARNED.get(bare_id(model or "")) if known is None else None
+    caps = {
+        "vision": bool(known.vision if known else learned and learned.vision),
+        "tools": bool(known.tools if known else learned and learned.tools),
         "reasoning": bool(known and known.reasoning),
         "fast": bool(known and known.fast),
     }
+    for limit in provider_limits(provider_of(model, provider)):
+        caps[limit] = False
+    return caps
+
+
+def supports_tools(model: str, provider: str | None = None) -> bool:
+    """Whether tool definitions should be sent with a request to this model.
+
+    Not the same as ``capabilities(...)["tools"]``, which is what the UI
+    advertises and so says no for a model it knows nothing about. Here
+    an unknown model is given the benefit of the doubt: nearly every
+    model calls tools, and one that is merely new must not lose them.
+    Tools are held back only when the provider can't pass them on, or
+    the table says this model can't call them.
+    """
+    if "tools" in provider_limits(provider_of(model, provider)):
+        return False
+    known = base_of(model)
+    if known:
+        return known.tools
+    learned = _LEARNED.get(bare_id(model or ""))
+    return learned.tools is not False if learned else True
+
+
+def cheapest(models: list[str]) -> str | None:
+    """The lowest-priced of ``models`` that the table has a price for."""
+    priced = [(cost_per_million(m), m) for m in models]
+    priced = [(sum(cost), m) for cost, m in priced if cost is not None]
+    return min(priced)[1] if priced else None
 
 
 def cost_per_million(model: str) -> tuple[float, float] | None:
@@ -277,6 +400,27 @@ def provider_family(provider_name: str) -> str:
 def is_subscription(provider_name: str) -> bool:
     """True for a provider the user signs in to instead of pasting a key."""
     return provider_name in _SUBSCRIPTION_PROVIDERS
+
+
+_SUBSCRIPTION_LABELS = {
+    "openai_oauth": "ChatGPT subscription",
+    "claude_oauth": "Claude subscription",
+    "gemini_oauth": "Google sign-in",
+}
+
+
+def paid_alternative(provider_name: str) -> str:
+    """What to pick instead of a sign-in, to get what it can't do here."""
+    family = PROVIDERS.get(provider_family(provider_name), "")
+    if provider_name == "gemini_oauth":
+        # Antigravity names its models differently from the Gemini API.
+        return f"a Gemini model under {family} (API key)"
+    return f"the same model under {family} (API key)"
+
+
+def subscription_label(provider_name: str) -> str:
+    """How to name a subscription in a sentence, even when it isn't connected."""
+    return _SUBSCRIPTION_LABELS.get(provider_name, "subscription")
 
 
 def default_models(provider: str) -> list[str]:

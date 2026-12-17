@@ -273,7 +273,7 @@ class OnboardingDialog(QDialog):
             f"font-weight: 600; border: none; border-radius: 10px; }}"
             f"QPushButton:hover {{ background: {tc.get('accent_claude_hover')}; }}"
         )
-        claude_btn.setToolTip("Opens a terminal — requires the Claude Code CLI")
+        claude_btn.setToolTip("Connect Claude Code to chat on your Claude plan")
         claude_btn.clicked.connect(self._login_claude)
         layout.addWidget(claude_btn)
 
@@ -548,26 +548,6 @@ class OnboardingDialog(QDialog):
     def _login_chatgpt(self) -> None:
         from polyglot_ai.core.ai.openai_oauth import OpenAIOAuthClient
 
-        # Three-state probe so the message matches the *actual*
-        # failure mode. Telling the user to install Node when Node
-        # is already installed (just broken) leaves them stuck.
-        availability = OpenAIOAuthClient.codex_availability()
-        if not availability.ok:
-            if availability.reason == "missing":
-                self._chatgpt_status.setText(
-                    "Node.js required. Install: sudo apt install nodejs npm"
-                )
-            else:  # "broken"
-                detail = (availability.detail or "")[:60]
-                self._chatgpt_status.setText(
-                    "npx is installed but errored. Run `npx --version` in a "
-                    f"terminal for details. {('(' + detail + '…)' if detail else '')}"
-                )
-            self._chatgpt_status.setStyleSheet(
-                f"font-size: {tc.FONT_SM}px; color: {tc.get('accent_error')};"
-            )
-            return
-
         self._chatgpt_status.setText("Opening login in terminal...")
         self._chatgpt_status.setStyleSheet(
             f"font-size: {tc.FONT_SM}px; color: {tc.get('text_secondary')};"
@@ -576,6 +556,24 @@ class OnboardingDialog(QDialog):
         import threading
 
         def run():
+            # Three-state probe so the message matches the *actual*
+            # failure mode. Telling the user to install Node when Node
+            # is already installed (just broken) leaves them stuck.
+            # It runs ``npx --version``, which can take seconds, so it
+            # happens here on the worker thread, not on the click.
+            availability = OpenAIOAuthClient.codex_availability()
+            if not availability.ok:
+                if availability.reason == "missing":
+                    message = "Node.js required. Install: sudo apt install nodejs npm"
+                else:  # "broken"
+                    detail = (availability.detail or "")[:60]
+                    message = (
+                        "npx is installed but errored. Run `npx --version` in a "
+                        f"terminal for details. {('(' + detail + '…)' if detail else '')}"
+                    )
+                self._login_result.emit(False, message)
+                return
+
             success = OpenAIOAuthClient.run_codex_login()
             if success:
                 from polyglot_ai.core.bridge import EventBus

@@ -13,10 +13,47 @@ The dialog has five sections: **Accounts**, **Editor**, **AI**,
 #### Accounts & API Keys
 One row per AI provider (OpenAI, Anthropic, Google, DeepSeek) with an
 API key field and a **Test** button — keys are stored securely in your
-system keyring.
+system keyring. **Test** checks the key in the field in two steps: is it
+accepted, and does a model answer a one-line message. A key that is
+valid but has no credit shows **⚠ No credit**, not a tick; hover the
+result for what to do.
 
-OpenAI and Anthropic also offer subscription OAuth sign-in (works with
+OpenAI and Anthropic also offer subscription sign-in (works with
 ChatGPT Plus/Pro/Business/Enterprise and Claude Pro/Max/Team plans).
+After you sign in, the app checks that a model answers and says so
+("Signed in ✓ · chat works"), or says what is in the way (plan limit
+reached, no model access).
+
+**Sign in with Google** connects Gemini on a Google account (free,
+Google AI Plus, Pro or Ultra) through Google's Antigravity CLI (`agy`),
+which has to be installed first; when it isn't, the button asks
+whether to install it and shows the command if you'd rather run it
+yourself. Google moved personal accounts from the Gemini CLI to
+Antigravity in June 2026, so that is the tool used. Like the Claude
+sign-in it can use Plan, Agent and web search, and can't be sent
+images. **Disconnect** stops Polyglot AI using
+the sign-in and leaves Antigravity itself signed in. While a sign-in is
+under way (installing the CLI, the browser step, the chat check) the
+sign-in button stays disabled; it comes back with the result.
+
+**Connection Status**, at the top of the page, lists every provider
+that is set up with its plan, how many models the account has, and a
+**Check** button (or **Check all**). A check sends one short test
+message, which on an API key is billed like any other request (a
+fraction of a cent). The result is one of:
+
+- **Chat working** — signed in and a model replied.
+- **Signed in, but chat fails** — with the reason: no credit, plan
+  limit reached, rate limited, no access to the model.
+- **Not signed in / key rejected / no connection.**
+
+A model the provider refuses for your account is hidden from the model
+picker for a week, then tried again; a successful check brings it back
+straight away. The record is kept per account: another key, another
+sign-in or another plan starts with nothing hidden. **Refresh models**
+asks every provider again which models your account has and offers the
+hidden ones again, without sending a chat message. Use it after
+changing plan.
 
 #### Editor
 - **Theme** — Dark / Light. A toggle is also available in the View menu.

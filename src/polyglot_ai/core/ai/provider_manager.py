@@ -6,6 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 
+from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.provider import AIProvider
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,10 @@ class ModelEntry:
     provider_name: str
     provider_display: str
     model_id: str
+    #: The provider's own view of the model, when it has one: True for a
+    #: current model, False for an older one it still serves, None when
+    #: it only knows the id (see ``AIProvider.is_featured``).
+    featured: bool | None = None
 
     @property
     def display_text(self) -> str:
@@ -36,13 +41,26 @@ class ProviderManager:
         self._providers: dict[str, AIProvider] = {}
 
     def register(self, provider: AIProvider) -> None:
+        self._let_go(self._providers.get(provider.name), provider)
         self._providers[provider.name] = provider
         logger.info("Registered AI provider: %s", provider.display_name)
 
     def unregister(self, name: str) -> None:
         if name in self._providers:
             logger.info("Unregistered AI provider: %s", name)
+            self._let_go(self._providers[name], None)
             del self._providers[name]
+
+    @staticmethod
+    def _let_go(old: AIProvider | None, new: AIProvider | None) -> None:
+        """A provider being dropped or replaced stops what it kept running
+        (the Google sign-in's CLI started ahead of the next prompt)."""
+        release = getattr(old, "release", None)
+        if old is not None and old is not new and callable(release):
+            try:
+                release()
+            except Exception:
+                logger.debug("Could not release %s", getattr(old, "name", old), exc_info=True)
 
     def get_provider(self, name: str) -> AIProvider | None:
         return self._providers.get(name)
@@ -62,6 +80,9 @@ class ProviderManager:
             provider = self._providers.get(provider_name)
             if provider:
                 return provider, model_id
+            if model_catalog.is_subscription(provider_name):
+                # A disconnected subscription must never fall through to paid API usage.
+                return None
 
         # Fallback: guess provider from model prefix
         # Use explicit priority order to avoid ambiguity
@@ -71,6 +92,7 @@ class ProviderManager:
             ("openai", ("gpt-", "o1", "o3", "o4")),
             ("claude_oauth", ("claude",)),  # Subscription preferred over API key
             ("anthropic", ("claude",)),
+            ("gemini_oauth", ("gemini",)),
             ("google", ("gemini",)),
             ("deepseek", ("deepseek",)),
         ]
@@ -89,7 +111,14 @@ class ProviderManager:
         failures as empty lists so one bad provider can't poison the
         whole fetch. Ordering is preserved to match registration order
         so the dropdown is stable across refreshes.
+
+        Models the account in use has been refused before are left out
+        (see ``model_availability``): a provider's list says what
+        exists, not always what this account may use.
         """
+        from polyglot_ai.core.ai import model_availability
+
+        refused = model_availability.store()
         providers = list(self._providers.values())
         if not providers:
             return []
@@ -108,12 +137,15 @@ class ProviderManager:
                     exc_info=result,
                 )
                 continue
-            for model_id in result:
+            is_featured = getattr(provider, "is_featured", None)
+            account = getattr(provider, "account_key", "")
+            for model_id in refused.visible(provider.name, result, account=account):
                 entries.append(
                     ModelEntry(
                         provider_name=provider.name,
                         provider_display=provider.display_name,
                         model_id=model_id,
+                        featured=is_featured(model_id) if is_featured else None,
                     )
                 )
         return entries

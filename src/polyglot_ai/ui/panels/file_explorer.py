@@ -720,6 +720,16 @@ class FileExplorer(QWidget):
     def _emit_folders(self) -> None:
         self.folders_changed.emit([str(p) for p in self.folders])
 
+    def reveal_path(self, path: Path) -> None:
+        section = self._section_for(path)
+        if section:
+            section.set_collapsed(False)
+            index = self._proxy_model.mapFromSource(self._fs_model.index(str(path)))
+            if index.isValid():
+                section.tree.setCurrentIndex(index)
+                section.tree.expand(index)
+                section.tree.scrollTo(index)
+
     def _section_for(self, path: Path) -> _FolderSection | None:
         """Deepest section whose root contains ``path``."""
         best = None

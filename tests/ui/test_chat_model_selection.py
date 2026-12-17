@@ -221,7 +221,7 @@ class TestConversationModel:
         panel.set_database(db)
         conv_id = await db.create_conversation("claude chat", "claude_oauth:claude-opus-4-8")
         await panel._load_conversation(conv_id)
-        assert panel._model_picker.current_id() == "openai:gpt-5.5"
+        assert panel._model_picker.current_id() is None
 
         panel.set_provider_manager(
             _ProviderManager(
@@ -338,3 +338,15 @@ class TestModelCommand:
     async def test_no_argument_reports_the_current_model(self, panel):
         handle_slash_command(panel, "/model")
         assert panel.said[0].startswith("Current model: GPT-5.5")
+
+
+async def test_reopening_disconnected_subscription_blocks_previous_paid_model(qtbot, db):
+    panel = _panel(qtbot)
+    panel.set_database(db)
+    await panel.populate_models()
+    panel._model_picker.select("anthropic:claude-opus-4-8", by_user=True)
+    chat = await db.create_conversation("subscription", "claude_oauth:claude-opus-4-8")
+    await panel._load_conversation(chat)
+    assert panel._model_picker.current_id() is None
+    await panel.populate_models()
+    assert panel._model_picker.current_id() is None

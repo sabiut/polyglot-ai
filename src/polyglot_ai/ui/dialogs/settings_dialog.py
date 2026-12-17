@@ -79,6 +79,8 @@ _CARD_STYLE = (
     f"  left: 14px;"
     f"  padding: 0 6px;"
     f"}}"
+    # Text sits on the card, not on a strip of the page colour behind it.
+    f"QGroupBox QLabel {{ background: transparent; }}"
 )
 _BTN_PRIMARY = (
     f"QPushButton {{"
@@ -125,11 +127,27 @@ _SECTION_TITLE = f"font-size: {tc.FONT_XL}px; font-weight: bold; color: {tc.get(
 _SECTION_DESC = f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')}; margin-bottom: 12px;"
 
 
+# How a ``ProviderHealth.state`` is shown: (mark, theme colour).
+_HEALTH_MARKS = {
+    "ok": ("✓", "accent_success_muted"),
+    "warning": ("⚠", "accent_warning"),
+    "error": ("✗", "accent_error"),
+}
+
+
 class SettingsDialog(QDialog):
     """Application settings dialog with sidebar navigation."""
 
     oauth_status_changed = pyqtSignal(str, str)
     claude_oauth_status_changed = pyqtSignal(str, str)
+    gemini_oauth_status_changed = pyqtSignal(str, str)
+    gemini_install_finished = pyqtSignal(bool, str)
+    gemini_status_found = pyqtSignal(int)
+    # A sign-in just succeeded (emitted from the sign-in thread, with
+    # the provider's name): time to check that chat really works.
+    subscription_signed_in = pyqtSignal(str)
+    # A sign-in attempt is over, whichever way it went (provider name).
+    sign_in_finished = pyqtSignal(str)
 
     def __init__(
         self,
@@ -142,14 +160,25 @@ class SettingsDialog(QDialog):
         self._keyring = keyring_store
         self._save_task: asyncio.Task | None = None
         self._mcp_client = None  # Set externally if available
+        self._provider_manager = None  # Set externally if available
+        self._status_rows: dict[str, dict] = {}
 
         self.setWindowTitle("Settings")
         self.setMinimumSize(700, 540)
-        self.resize(780, 600)
+        self.resize(860, 640)
         self.setStyleSheet(f"QDialog {{ background-color: {tc.get('bg_base')}; }}")
 
         self.oauth_status_changed.connect(self._set_openai_oauth_status)
         self.claude_oauth_status_changed.connect(self._set_claude_oauth_status)
+        self.gemini_oauth_status_changed.connect(self._set_gemini_oauth_status)
+        self.gemini_install_finished.connect(self._on_gemini_install_finished)
+        self.subscription_signed_in.connect(self._verify_subscription)
+        self.sign_in_finished.connect(self._end_sign_in)
+        # Providers with a sign-in under way: installing, in the browser,
+        # or being checked. Their button stays off until it is over.
+        self._signing_in: set[str] = set()
+        self._gemini_generation = 0
+        self.gemini_status_found.connect(self._apply_initial_gemini_status)
 
         # Main layout: sidebar | content
         main_layout = QHBoxLayout(self)
@@ -268,6 +297,11 @@ class SettingsDialog(QDialog):
         self._mcp_client = mcp_client
         self._refresh_mcp_cards()
 
+    def set_provider_manager(self, provider_manager) -> None:
+        """Give the dialog the live providers, for the Connection Status card."""
+        self._provider_manager = provider_manager
+        self._rebuild_status_rows()
+
     def _switch_section(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
 
@@ -291,6 +325,8 @@ class SettingsDialog(QDialog):
         d.setStyleSheet(_SECTION_DESC)
         d.setWordWrap(True)
         layout.addWidget(d)
+
+        layout.addWidget(self._create_status_card())
 
         # ── OAuth card ──
         oauth_card = QGroupBox("Subscription Sign-In")
@@ -348,7 +384,7 @@ class SettingsDialog(QDialog):
             f"QPushButton:hover {{ background: {tc.get('accent_claude_hover')}; }}"
         )
         self._claude_oauth_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._claude_oauth_btn.setToolTip("Opens a terminal — requires the Claude Code CLI")
+        self._claude_oauth_btn.setToolTip("Connect Claude Code to chat on your Claude plan")
         self._claude_oauth_btn.clicked.connect(self._login_claude_oauth)
         claude_row.addWidget(self._claude_oauth_btn)
 
@@ -359,28 +395,88 @@ class SettingsDialog(QDialog):
         claude_row.addWidget(self._claude_oauth_status)
         claude_row.addStretch()
 
-        claude_logout_btn = QPushButton("Sign Out")
+        claude_logout_btn = QPushButton("Disconnect")
         claude_logout_btn.setStyleSheet(_BTN_OUTLINE)
         claude_logout_btn.clicked.connect(self._logout_claude_oauth)
         claude_row.addWidget(claude_logout_btn)
         claude_layout_inner.addLayout(claude_row)
 
-        # Check Claude auth status
-        from polyglot_ai.core.ai.claude_oauth import ClaudeOAuthClient
+        # Claude's sign-in state comes from running the Claude Code CLI,
+        # so it is looked up on a worker thread and filled in when it
+        # arrives; the dialog opens without waiting for it.
+        self._check_claude_status_in_background()
 
-        _check_claude = ClaudeOAuthClient(EventBus())
-        if _check_claude.is_authenticated:
-            sub = _check_claude._subscription_type or ""
-            self._set_claude_oauth_status(
-                f"Signed in ✓{' (' + sub + ')' if sub else ''}", tc.get("accent_success_muted")
-            )
-        del _check_claude
-
-        claude_note = QLabel("Works with Claude Pro, Max, and Team plans.")
+        claude_note = QLabel(
+            "Chat, Plan, Agent and web search through Claude Code. "
+            "For images, use an Anthropic API key."
+        )
         claude_note.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};")
         claude_note.setWordWrap(True)
         claude_layout_inner.addWidget(claude_note)
         layout.addWidget(claude_card)
+
+        # ── Google account (Gemini) card ──
+        gemini_card = QGroupBox("Google Account (Gemini)")
+        gemini_card.setStyleSheet(_CARD_STYLE)
+        gemini_inner = QVBoxLayout(gemini_card)
+        gemini_inner.setSpacing(8)
+
+        gemini_row = QHBoxLayout()
+        self._gemini_oauth_btn = QPushButton("Sign in with Google")
+        self._gemini_oauth_btn.setStyleSheet(
+            f"QPushButton {{ background: {tc.get('accent_primary')}; color: {tc.get('text_on_accent')}; font-size: {tc.FONT_BASE}px; "
+            f"font-weight: 600; border: none; border-radius: {tc.RADIUS_MD}px; padding: 6px 16px; }}"
+            f"QPushButton:hover {{ background: {tc.get('accent_primary_hover')}; }}"
+        )
+        self._gemini_oauth_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gemini_oauth_btn.setToolTip(
+            "Connect Google's Antigravity CLI (agy) for Gemini on your Google account"
+        )
+        self._gemini_oauth_btn.clicked.connect(self._login_gemini_oauth)
+        gemini_row.addWidget(self._gemini_oauth_btn)
+
+        self._gemini_oauth_status = QLabel("")
+        self._gemini_oauth_status.setStyleSheet(
+            f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
+        )
+        gemini_row.addWidget(self._gemini_oauth_status, stretch=1)
+
+        # Nothing to disconnect until a sign-in is found.
+        self._gemini_logout_btn = QPushButton("Disconnect")
+        self._gemini_logout_btn.setStyleSheet(
+            _BTN_OUTLINE + f"QPushButton:disabled {{ color: {tc.get('text_disabled')}; "
+            f"border-color: {tc.get('border_secondary')}; }}"
+        )
+        self._gemini_logout_btn.clicked.connect(self._logout_gemini_oauth)
+        self._gemini_logout_btn.setEnabled(False)
+        gemini_row.addWidget(self._gemini_logout_btn)
+        gemini_inner.addLayout(gemini_row)
+
+        # Shown only when the CLI is missing: the command to install it,
+        # on a line of its own so it can be selected and copied.
+        self._gemini_install_hint = QLabel("")
+        self._gemini_install_hint.setWordWrap(True)
+        self._gemini_install_hint.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self._gemini_install_hint.setStyleSheet(
+            f"font-family: monospace; font-size: {tc.FONT_SM}px; color: {tc.get('text_primary')};"
+        )
+        self._gemini_install_hint.hide()
+        gemini_inner.addWidget(self._gemini_install_hint)
+
+        # Like Claude's, this state comes from running a CLI: looked up
+        # on a worker thread, filled in when it arrives.
+        self._check_gemini_status_in_background()
+
+        gemini_note = QLabel(
+            "Chat, Plan, Agent and web search on your Google account's Gemini plan (free, Plus, "
+            "Pro or Ultra), through Google's Antigravity CLI. For images, use a Google API key."
+        )
+        gemini_note.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};")
+        gemini_note.setWordWrap(True)
+        gemini_inner.addWidget(gemini_note)
+        layout.addWidget(gemini_card)
 
         # ── API Keys card ──
         api_card = QGroupBox("API Keys (Pay-as-you-go)")
@@ -464,13 +560,16 @@ class SettingsDialog(QDialog):
                 f"QPushButton:hover {{ background: {tc.get('border_card')}; }}"
             )
             pname = provider["name"]
-            test_btn.setToolTip("Verify this key works without saving it")
+            test_btn.setToolTip(
+                "Checks that the provider accepts this key and that a model answers.\n"
+                "Sends one short test message. The key is not saved."
+            )
             test_btn.clicked.connect(lambda checked, p=pname: self._test_provider(p))
             row.addWidget(test_btn)
 
             # Test result
             test_label = QLabel("")
-            test_label.setFixedWidth(80)
+            test_label.setFixedWidth(110)
             test_label.setStyleSheet(
                 f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};"
             )
@@ -693,14 +792,18 @@ class SettingsDialog(QDialog):
         self._system_prompt.setText(self._settings.get("ai.system_prompt") or "")
         form.addRow("System Prompt:", self._system_prompt)
 
-        self._auto_context = QCheckBox("Attach relevant project files to each message")
-        self._auto_context.setStyleSheet(_CHECKBOX_STYLE)
-        self._auto_context.setChecked(bool(self._settings.get("ai.auto_context")))
-        self._auto_context.setToolTip(
-            "Searches the project index for files related to your message and "
-            "includes them in the AI's context. Uses more tokens per request."
+        self._context_mode = QComboBox()
+        for mode in ("Off", "Minimal", "Smart", "Deep"):
+            self._context_mode.addItem(mode, mode.lower())
+        mode = self._settings.get("ai.context_mode") or "smart"
+        if self._settings.get("ai.auto_context") is False:
+            mode = "off"
+        self._context_mode.setCurrentText(mode.title())
+        self._context_mode.setToolTip(
+            "Off sends only conversation and explicit attachments. Minimal adds project details "
+            "and the active file. Smart searches code. Deep adds imports, Git changes and local neural search (24 MB model download on first use)."
         )
-        form.addRow("Auto Context:", self._auto_context)
+        form.addRow("Project context:", self._context_mode)
 
         layout.addWidget(card)
 
@@ -1084,42 +1187,80 @@ class SettingsDialog(QDialog):
 
     # ── OAuth ────────────────────────────────────────────────────
 
+    def _sign_in_button(self, provider_name: str) -> QPushButton:
+        return {
+            "openai_oauth": self._openai_oauth_btn,
+            "claude_oauth": self._claude_oauth_btn,
+            "gemini_oauth": self._gemini_oauth_btn,
+        }[provider_name]
+
+    def _begin_sign_in(self, provider_name: str) -> bool:
+        """Mark a sign-in as under way. False if one already is.
+
+        The button stays disabled until :meth:`_end_sign_in`, through
+        installing, the browser and the chat check. It used to come
+        back with the first status line ("finish in your browser…"),
+        so a second click started a second sign-in beside the first.
+        """
+        if provider_name in self._signing_in:
+            return False
+        if provider_name == "gemini_oauth":
+            self._gemini_generation += 1
+            self._gemini_logout_btn.setEnabled(False)
+        self._signing_in.add(provider_name)
+        self._sign_in_button(provider_name).setEnabled(False)
+        return True
+
+    def _end_sign_in(self, provider_name: str) -> None:
+        self._signing_in.discard(provider_name)
+        try:
+            self._sign_in_button(provider_name).setEnabled(True)
+        except RuntimeError:
+            pass  # the dialog was closed while the sign-in was running
+
     def _set_openai_oauth_status(self, text: str, color: str) -> None:
         self._openai_oauth_status.setText(text)
         self._openai_oauth_status.setStyleSheet(f"font-size: {tc.FONT_MD}px; color: {color};")
-        self._openai_oauth_btn.setEnabled(True)
+        self._openai_oauth_btn.setEnabled("openai_oauth" not in self._signing_in)
 
     def _login_openai_oauth(self) -> None:
         from polyglot_ai.core.ai.openai_oauth import OpenAIOAuthClient
 
-        if not OpenAIOAuthClient.is_codex_available():
-            QMessageBox.warning(
-                self,
-                "Node.js Required",
-                "ChatGPT sign-in requires Node.js (for npx).\n\n"
-                "Install it with:\n  sudo apt install nodejs npm\n\nThen try again.",
-            )
+        if not self._begin_sign_in("openai_oauth"):
             return
-
-        self._openai_oauth_btn.setEnabled(False)
         self.oauth_status_changed.emit("Logging in via terminal...", tc.get("text_secondary"))
 
         import threading
 
         def run() -> None:
-            success = OpenAIOAuthClient.run_codex_login()
-            if success:
-                from polyglot_ai.core.bridge import EventBus
-
-                client = OpenAIOAuthClient(EventBus())
-                if client.is_authenticated:
-                    self.oauth_status_changed.emit("Signed in ✓", tc.get("accent_success_muted"))
+            # ``npx --version`` can take seconds on a cold npm cache, so
+            # it is probed here, on the worker thread, not on the click.
+            try:
+                if not OpenAIOAuthClient.is_codex_available():
+                    self.oauth_status_changed.emit(
+                        "Node.js is needed (for npx): sudo apt install nodejs npm",
+                        tc.get("accent_error"),
+                    )
+                elif not OpenAIOAuthClient.run_codex_login():
+                    self.oauth_status_changed.emit(
+                        "Login failed or cancelled", tc.get("accent_error")
+                    )
                 else:
+                    from polyglot_ai.core.bridge import EventBus
+
+                    if OpenAIOAuthClient(EventBus()).is_authenticated:
+                        self.oauth_status_changed.emit(
+                            "Signed in ✓ · checking chat…", tc.get("accent_success_muted")
+                        )
+                        # The chat check ends the sign-in when it is done.
+                        self.subscription_signed_in.emit("openai_oauth")
+                        return
                     self.oauth_status_changed.emit(
                         "Login completed but no token found", tc.get("accent_warning")
                     )
-            else:
-                self.oauth_status_changed.emit("Login failed or cancelled", tc.get("accent_error"))
+                self.sign_in_finished.emit("openai_oauth")
+            except RuntimeError:
+                pass  # the dialog was closed before sign-in finished
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -1136,7 +1277,7 @@ class SettingsDialog(QDialog):
     def _set_claude_oauth_status(self, text: str, color: str) -> None:
         self._claude_oauth_status.setText(text)
         self._claude_oauth_status.setStyleSheet(f"font-size: {tc.FONT_MD}px; color: {color};")
-        self._claude_oauth_btn.setEnabled(True)
+        self._claude_oauth_btn.setEnabled("claude_oauth" not in self._signing_in)
 
     def _login_claude_oauth(self) -> None:
         from polyglot_ai.core.ai.claude_oauth import ClaudeOAuthClient
@@ -1148,7 +1289,8 @@ class SettingsDialog(QDialog):
             )
             return
 
-        self._claude_oauth_btn.setEnabled(False)
+        if not self._begin_sign_in("claude_oauth"):
+            return
         self.claude_oauth_status_changed.emit(
             "Logging in via terminal...", tc.get("text_secondary")
         )
@@ -1156,21 +1298,25 @@ class SettingsDialog(QDialog):
         import threading
 
         def run():
-            success = ClaudeOAuthClient.run_claude_login()
-            if success:
-                client = ClaudeOAuthClient(EventBus())
-                if client.is_authenticated:
-                    sub = client._subscription_type or ""
-                    label = f"Signed in ✓{' (' + sub + ')' if sub else ''}"
-                    self.claude_oauth_status_changed.emit(label, tc.get("accent_success_muted"))
+            try:
+                if not ClaudeOAuthClient.run_claude_login():
+                    self.claude_oauth_status_changed.emit(
+                        "Login failed or cancelled", tc.get("accent_error")
+                    )
+                elif ClaudeOAuthClient(EventBus()).is_authenticated:
+                    self.claude_oauth_status_changed.emit(
+                        "Signed in ✓ · checking chat…", tc.get("accent_success_muted")
+                    )
+                    # The chat check ends the sign-in when it is done.
+                    self.subscription_signed_in.emit("claude_oauth")
+                    return
                 else:
                     self.claude_oauth_status_changed.emit(
-                        "Login completed but no token found", tc.get("accent_warning")
+                        "Check your Claude Code subscription login", tc.get("accent_warning")
                     )
-            else:
-                self.claude_oauth_status_changed.emit(
-                    "Login failed or cancelled", tc.get("accent_error")
-                )
+                self.sign_in_finished.emit("claude_oauth")
+            except RuntimeError:
+                pass  # the dialog was closed before sign-in finished
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -1178,74 +1324,535 @@ class SettingsDialog(QDialog):
         from polyglot_ai.core.ai.claude_oauth import ClaudeOAuthClient
         from polyglot_ai.core.bridge import EventBus
 
-        client = ClaudeOAuthClient(EventBus())
+        # ``check=False``: disconnecting only writes a marker file. The
+        # default would first run the Claude CLI to ask whether it is
+        # signed in, which can hold the window for seconds.
+        client = ClaudeOAuthClient(EventBus(), check=False)
         client.logout()
-        self._set_claude_oauth_status("Signed out", tc.get("text_secondary"))
+        self._set_claude_oauth_status("Disconnected", tc.get("text_secondary"))
+
+    # ── Google account (Gemini, through the Antigravity CLI) ─────
+
+    def _set_gemini_oauth_status(self, text: str, color: str) -> None:
+        try:
+            self._gemini_oauth_status.setText(text)
+            self._gemini_oauth_status.setStyleSheet(f"font-size: {tc.FONT_MD}px; color: {color};")
+            self._gemini_oauth_btn.setEnabled("gemini_oauth" not in self._signing_in)
+            self._gemini_logout_btn.setEnabled(
+                "gemini_oauth" not in self._signing_in and text.startswith("Signed in")
+            )
+        except RuntimeError:
+            pass  # the dialog was closed while a check was running
+
+    def _show_gemini_install_hint(self, status: str) -> None:
+        """The CLI is missing and wasn't installed here: say what to run."""
+        from polyglot_ai.core.ai.gemini_oauth import INSTALL_COMMAND
+
+        try:
+            self._set_gemini_oauth_status(status, tc.get("accent_error"))
+            self._gemini_install_hint.setText(
+                "To install it yourself, run this in a terminal, then press "
+                "Sign in with Google again:\n" + INSTALL_COMMAND
+            )
+            self._gemini_install_hint.show()
+        except RuntimeError:
+            pass  # the dialog was closed while the installer was running
+
+    def _confirm_antigravity_install(self) -> bool:
+        """Ask before downloading and running Google's installer."""
+        from polyglot_ai.core.ai.gemini_oauth import INSTALL_URL
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Install Antigravity CLI")
+        box.setText("Sign in with Google needs Google's Antigravity CLI (agy).")
+        box.setInformativeText(
+            "Install it now? This downloads Google's install script from\n\n"
+            f"{INSTALL_URL}\n\n"
+            "and runs it once the whole of it has arrived. It installs into "
+            "~/.local/bin for your user only. No administrator password is needed."
+        )
+        install = box.addButton("Install", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        return box.clickedButton() is install
+
+    def _install_antigravity_then_sign_in(self) -> None:
+        import threading
+
+        from polyglot_ai.core.ai.gemini_oauth import install_cli
+
+        self._gemini_install_hint.hide()
+        self._gemini_oauth_status.setText("Installing the Antigravity CLI…")
+        self._gemini_oauth_status.setStyleSheet(
+            f"font-size: {tc.FONT_MD}px; color: {tc.get('text_secondary')};"
+        )
+
+        def run() -> None:
+            try:
+                installed, message = install_cli()
+                self.gemini_install_finished.emit(installed, message)
+            except RuntimeError:
+                pass  # the dialog was closed before the installer finished
+            except Exception:
+                logger.exception("Antigravity install failed")
+                self.gemini_install_finished.emit(False, "The installer failed")
+
+        threading.Thread(target=run, daemon=True, name="gemini-install").start()
+
+    def _on_gemini_install_finished(self, installed: bool, message: str) -> None:
+        if installed:
+            self._start_gemini_login()  # the same sign-in, still under way
+        else:
+            self._end_sign_in("gemini_oauth")
+            self._show_gemini_install_hint(message)
+
+    def _login_gemini_oauth(self) -> None:
+        """Sign in with Google was pressed."""
+        from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+
+        if "gemini_oauth" in self._signing_in:
+            return
+        if GeminiOAuthClient.is_cli_available():
+            if self._begin_sign_in("gemini_oauth"):
+                self._start_gemini_login()
+        elif not self._confirm_antigravity_install():
+            self._show_gemini_install_hint("Antigravity CLI (agy) is not installed")
+        elif self._begin_sign_in("gemini_oauth"):
+            self._install_antigravity_then_sign_in()
+
+    def _start_gemini_login(self) -> None:
+        import threading
+
+        from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+
+        self._gemini_install_hint.hide()
+        self.gemini_oauth_status_changed.emit(
+            "Signing in: finish in your browser…", tc.get("text_secondary")
+        )
+
+        def run() -> None:
+            try:
+                if GeminiOAuthClient.run_login():
+                    self.gemini_oauth_status_changed.emit(
+                        "Signed in ✓ · checking chat…", tc.get("accent_success_muted")
+                    )
+                    # The chat check ends the sign-in when it is done.
+                    self.subscription_signed_in.emit("gemini_oauth")
+                else:
+                    self.gemini_oauth_status_changed.emit(
+                        "Sign-in failed or was cancelled", tc.get("accent_error")
+                    )
+                    self.sign_in_finished.emit("gemini_oauth")
+            except RuntimeError:
+                pass  # the dialog was closed before sign-in finished
+
+        threading.Thread(target=run, daemon=True, name="gemini-login").start()
+
+    def _logout_gemini_oauth(self) -> None:
+        from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+        from polyglot_ai.core.bridge import EventBus
+
+        # ``check=False``: disconnecting only writes a marker file; no
+        # need to run the CLI (and wait for it) first.
+        GeminiOAuthClient(EventBus(), check=False).logout()
+        # The provider the chat is using is told as well, now and not
+        # when this dialog closes: it may be keeping a CLI ready for the
+        # next message, signed in as the account being disconnected.
+        manager = self._provider_manager
+        live = manager.get_provider("gemini_oauth") if manager else None
+        if live is not None:
+            try:
+                live.logout()
+            except Exception:
+                logger.exception("Could not disconnect the Google sign-in in use")
+        self._gemini_generation += 1
+        self._end_sign_in("gemini_oauth")
+        self._set_gemini_oauth_status("Disconnected", tc.get("text_secondary"))
+
+    def _apply_initial_gemini_status(self, generation: int) -> None:
+        if generation == self._gemini_generation:
+            self._set_gemini_oauth_status("Signed in ✓", tc.get("accent_success_muted"))
+
+    def _check_gemini_status_in_background(self) -> None:
+        import threading
+
+        generation = self._gemini_generation
+
+        def run() -> None:
+            from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+            from polyglot_ai.core.bridge import EventBus
+
+            try:
+                if not GeminiOAuthClient.is_cli_available():
+                    return
+                client = GeminiOAuthClient(EventBus())  # runs the CLI: fine on this thread
+                if client.is_authenticated:
+                    self.gemini_status_found.emit(generation)
+            except RuntimeError:
+                pass  # the dialog was closed before the answer came back
+            except Exception:
+                logger.exception("Antigravity sign-in check failed")
+
+        threading.Thread(target=run, daemon=True, name="gemini-status").start()
 
     # ── Provider testing ─────────────────────────────────────────
 
     def _test_provider(self, provider_name: str) -> None:
+        """Check the key in the field: is it accepted, and does a model answer?"""
         api_key = self._api_inputs[provider_name].text().strip()
         label = self._test_labels[provider_name]
 
+        def show(text: str, colour: str, tip: str = "") -> None:
+            try:
+                label.setText(text)
+                label.setToolTip(tip)
+                label.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get(colour)};")
+            except RuntimeError:
+                pass  # the dialog was closed while the check was running
+
         if not api_key:
-            label.setText("No key")
-            label.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('accent_error')};")
+            show("No key", "accent_error")
             return
-
-        label.setText("Testing...")
-        label.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('text_secondary')};")
-
-        from polyglot_ai.core.bridge import EventBus
-
-        bus = EventBus()
+        show("Testing...", "text_secondary")
 
         async def test():
+            from polyglot_ai.core.bridge import EventBus
+            from polyglot_ai.startup.services import make_api_provider
+
             try:
-                if provider_name == "openai":
-                    from polyglot_ai.core.ai.client import OpenAIClient
-
-                    client = OpenAIClient(api_key, bus)
-                elif provider_name == "anthropic":
-                    from polyglot_ai.core.ai.anthropic_client import AnthropicClient
-
-                    client = AnthropicClient(api_key, bus)
-                elif provider_name == "google":
-                    from polyglot_ai.core.ai.google_client import GoogleClient
-
-                    client = GoogleClient(api_key, bus)
-                elif provider_name == "deepseek":
-                    from polyglot_ai.core.ai.client import OpenAIClient as _OAI
-
-                    client = _OAI(
-                        api_key,
-                        bus,
-                        base_url="https://api.deepseek.com/v1",
-                        provider_name="deepseek",
-                        provider_display_name="DeepSeek",
-                    )
-                else:
-                    label.setText("Unknown")
-                    return
-
-                ok, msg = await client.test_connection()
-                if ok:
-                    label.setText("✓ OK")
-                    label.setStyleSheet(
-                        f"font-size: {tc.FONT_SM}px; color: {tc.get('accent_success_muted')};"
-                    )
-                else:
-                    label.setText(f"✗ {msg[:40]}")
-                    label.setStyleSheet(
-                        f"font-size: {tc.FONT_SM}px; color: {tc.get('accent_error')};"
-                    )
+                client = make_api_provider(provider_name, api_key, EventBus())
+                # The key being tried may not be the saved one, so what
+                # it can't reach is not recorded against the account.
+                health = await client.check_health(record=False)
             except Exception as e:
-                label.setText(f"✗ {str(e)[:40]}")
-                label.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('accent_error')};")
+                show("✗ Failed", "accent_error", str(e)[:300])
+                return
+            mark, colour = _HEALTH_MARKS[health.state]
+            show(f"{mark} {health.badge}", colour, health.explanation)
 
         from polyglot_ai.core.async_utils import safe_task
 
         safe_task(test(), name="provider_test")
+
+    # ── Subscription sign-in state ───────────────────────────────
+
+    def _check_claude_status_in_background(self) -> None:
+        import threading
+
+        def run() -> None:
+            from polyglot_ai.core.ai.claude_oauth import ClaudeOAuthClient
+            from polyglot_ai.core.bridge import EventBus
+
+            try:
+                client = ClaudeOAuthClient(EventBus())  # runs the CLI: fine on this thread
+                if client.is_authenticated:
+                    plan = client.account_label
+                    self.claude_oauth_status_changed.emit(
+                        f"Signed in ✓{' (' + plan + ')' if plan else ''}",
+                        tc.get("accent_success_muted"),
+                    )
+            except RuntimeError:
+                pass  # the dialog was closed before the answer came back
+            except Exception:
+                logger.exception("Claude Code sign-in check failed")
+
+        threading.Thread(target=run, daemon=True, name="claude-status").start()
+
+    def _verify_subscription(self, provider_name: str) -> None:
+        """After a sign-in: check that a model answers, not just that the login took.
+
+        A sign-in can succeed on an account whose plan doesn't include
+        chat access here, or that has already used its allowance. Saying
+        "Signed in ✓" and leaving the user to find that out on their
+        first message is the thing this avoids.
+        """
+        from polyglot_ai.core.async_utils import safe_task
+
+        emit, label = {
+            "openai_oauth": (self.oauth_status_changed, self._openai_oauth_status),
+            "claude_oauth": (self.claude_oauth_status_changed, self._claude_oauth_status),
+            "gemini_oauth": (self.gemini_oauth_status_changed, self._gemini_oauth_status),
+        }[provider_name]
+
+        generation = self._gemini_generation
+
+        def superseded() -> bool:
+            return provider_name == "gemini_oauth" and generation != self._gemini_generation
+
+        async def verify() -> None:
+            from polyglot_ai.core.bridge import EventBus
+
+            if superseded():
+                return
+            if provider_name == "openai_oauth":
+                from polyglot_ai.core.ai.openai_oauth import OpenAIOAuthClient
+
+                client = OpenAIOAuthClient(EventBus())
+            elif provider_name == "gemini_oauth":
+                from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+
+                client = GeminiOAuthClient(EventBus(), check=False)
+            else:
+                from polyglot_ai.core.ai.claude_oauth import ClaudeOAuthClient
+
+                client = ClaudeOAuthClient(EventBus(), check=False)
+            try:
+                health = await client.check_health()
+            except Exception:
+                logger.exception("Chat check after sign-in failed")
+                if not superseded():
+                    self._end_sign_in(provider_name)
+                    emit.emit("Chat verification failed", tc.get("accent_error"))
+                return
+            if superseded():
+                return
+            # The sign-in is over: the button comes back with the result.
+            self._end_sign_in(provider_name)
+            plan = f" ({health.account})" if health.account else ""
+            try:
+                if health.ok:
+                    emit.emit(f"Signed in ✓{plan} · chat works", tc.get("accent_success_muted"))
+                elif health.signed_in:
+                    emit.emit(f"Signed in{plan}, but: {health.badge}", tc.get("accent_warning"))
+                else:
+                    emit.emit(health.headline, tc.get("accent_error"))
+                label.setToolTip(health.explanation)
+            except RuntimeError:
+                pass  # the dialog was closed while the check was running
+
+        check = verify()
+        try:
+            safe_task(check, name="verify_subscription")
+        except RuntimeError:
+            # No event loop to run the check on: don't leave the button off.
+            check.close()
+            self._end_sign_in(provider_name)
+
+    # ── Connection status ────────────────────────────────────────
+
+    def _create_status_card(self) -> QGroupBox:
+        """Every provider that is set up, and whether it can actually answer."""
+        card = QGroupBox("Connection Status")
+        card.setStyleSheet(_CARD_STYLE)
+        outer = QVBoxLayout(card)
+        outer.setSpacing(8)
+
+        head = QHBoxLayout()
+        intro = QLabel(
+            "Signed in is not the same as working. A check signs in, then sends "
+            "one short test message to see that a model answers."
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};")
+        head.addWidget(intro, stretch=1)
+        self._refresh_models_btn = QPushButton("Refresh models")
+        self._refresh_models_btn.setStyleSheet(_BTN_OUTLINE)
+        self._refresh_models_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_models_btn.setToolTip(
+            "Ask each provider again which models this account has, and offer\n"
+            "again any that were hidden after being refused. For after a plan\n"
+            "change or switching accounts. Sends no chat message."
+        )
+        self._refresh_models_btn.clicked.connect(self._refresh_all_models)
+        head.addWidget(self._refresh_models_btn)
+        self._check_all_btn = QPushButton("Check all")
+        self._check_all_btn.setStyleSheet(_BTN_OUTLINE)
+        self._check_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._check_all_btn.clicked.connect(self._check_all_providers)
+        head.addWidget(self._check_all_btn)
+        outer.addLayout(head)
+
+        self._status_layout = QVBoxLayout()
+        self._status_layout.setSpacing(6)
+        outer.addLayout(self._status_layout)
+
+        self._status_empty = QLabel("Nothing is set up yet. Sign in or add a key below, then save.")
+        self._status_empty.setStyleSheet(
+            f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
+        )
+        outer.addWidget(self._status_empty)
+        self._check_all_btn.setEnabled(False)
+        self._refresh_models_btn.setEnabled(False)
+        return card
+
+    def _rebuild_status_rows(self) -> None:
+        while self._status_layout.count():
+            item = self._status_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self._status_rows = {}
+        manager = self._provider_manager
+        providers = manager.get_all_providers() if manager is not None else []
+        self._status_empty.setVisible(not providers)
+        self._check_all_btn.setEnabled(bool(providers))
+        self._refresh_models_btn.setEnabled(bool(providers))
+
+        for provider in providers:
+            holder = QWidget()
+            row = QHBoxLayout(holder)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+
+            dot = QLabel("●")
+            dot.setFixedWidth(14)
+            dot.setStyleSheet(f"color: {tc.get('border_input')}; font-size: {tc.FONT_LG}px;")
+            row.addWidget(dot)
+
+            # Name over plan-and-models, in one column: side by side they
+            # left the result too narrow to read at the dialog's default width.
+            who = QVBoxLayout()
+            who.setContentsMargins(0, 0, 0, 0)
+            who.setSpacing(1)
+            name = QLabel(provider.display_name)
+            name.setFixedWidth(180)
+            name.setStyleSheet(
+                f"font-weight: bold; font-size: {tc.FONT_BASE}px; color: {tc.get('text_heading')};"
+            )
+            who.addWidget(name)
+            info = QLabel("")
+            info.setFixedWidth(180)
+            info.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};")
+            who.addWidget(info)
+            row.addLayout(who)
+
+            status = QLabel("Not checked")
+            # Wraps rather than widening the page: the longest results
+            # ("Signed in, but chat fails: …") don't fit the default width.
+            status.setWordWrap(True)
+            status.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};")
+            row.addWidget(status, stretch=1)
+
+            button = QPushButton("Check")
+            button.setFixedWidth(64)
+            button.setStyleSheet(_BTN_OUTLINE)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _=False, n=provider.name: self._check_provider(n))
+            row.addWidget(button)
+
+            self._status_layout.addWidget(holder)
+            self._status_rows[provider.name] = {
+                "dot": dot,
+                "info": info,
+                "status": status,
+                "button": button,
+            }
+            self._start(self._load_provider_info(provider), "provider_info")
+
+    @staticmethod
+    def _start(coro, name: str) -> None:
+        """Run ``coro`` on the app's event loop; drop it when there isn't one."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return
+        from polyglot_ai.core.async_utils import safe_task
+
+        safe_task(coro, name=name)
+
+    async def _load_provider_info(self, provider) -> None:
+        """Fill in the plan and how many models the account has."""
+        try:
+            models = await provider.list_models()
+        except Exception:
+            logger.exception("Could not list %s models", provider.display_name)
+            models = []
+        offered = provider.visible_models(models)
+        count = len(offered)
+        parts = [f"{count} model{'' if count == 1 else 's'}"]
+        if provider.account_label:
+            parts.insert(0, provider.account_label)
+        tips = []
+        cache = getattr(provider, "_model_cache", None)
+        if cache is not None and not provider.models_verified:
+            parts[-1] += " (built-in)"
+            tips.append(
+                "The provider didn't return this account's models, so the app's own "
+                "list is shown. Some of them may not be available to you."
+            )
+        hidden = provider.hidden_models()
+        if hidden:
+            tips.append(
+                "Hidden because this account was refused: "
+                + ", ".join(hidden)
+                + ". Refresh models offers them again."
+            )
+        row = self._status_rows.get(provider.name)
+        if row is None:
+            return
+        try:
+            row["info"].setText(" · ".join(parts))
+            row["info"].setToolTip("\n\n".join(tips))
+        except RuntimeError:
+            pass  # the dialog was closed while the list was loading
+
+    def _refresh_all_models(self) -> None:
+        manager = self._provider_manager
+        providers = manager.get_all_providers() if manager is not None else []
+        if providers:
+            self._start(self._run_models_refresh(providers), "refresh_models")
+
+    async def _run_models_refresh(self, providers) -> None:
+        self._refresh_models_btn.setEnabled(False)
+        for provider in providers:
+            row = self._status_rows.get(provider.name)
+            if row is not None:
+                row["info"].setText("Asking…")
+        for provider in providers:
+            try:
+                await provider.refresh_models()
+            except Exception:
+                logger.exception("Could not refresh %s models", provider.display_name)
+            await self._load_provider_info(provider)
+        try:
+            self._refresh_models_btn.setEnabled(True)
+        except RuntimeError:
+            pass  # the dialog was closed while the lists were loading
+
+    def _check_all_providers(self) -> None:
+        for name in list(self._status_rows):
+            self._check_provider(name)
+
+    def _check_provider(self, provider_name: str) -> None:
+        manager = self._provider_manager
+        provider = manager.get_provider(provider_name) if manager is not None else None
+        row = self._status_rows.get(provider_name)
+        if provider is None or row is None:
+            return
+        row["button"].setEnabled(False)
+        row["status"].setText("Checking…")
+        row["status"].setToolTip("")
+        self._start(self._run_provider_check(provider), "provider_check")
+
+    async def _run_provider_check(self, provider) -> None:
+        try:
+            health = await provider.check_health()
+        except Exception:
+            logger.exception("Health check failed for %s", provider.display_name)
+            health = None
+        row = self._status_rows.get(provider.name)
+        if row is None:
+            return
+        try:
+            row["button"].setEnabled(True)
+            if health is None:
+                row["status"].setText("The check itself failed; see the log")
+                return
+            _mark, colour = _HEALTH_MARKS[health.state]
+            text = health.headline
+            if health.ok and health.model:
+                from polyglot_ai.core.ai import model_catalog
+
+                text = f"Chat working ({model_catalog.display_name(health.model)} replied)"
+            row["dot"].setStyleSheet(f"color: {tc.get(colour)}; font-size: {tc.FONT_LG}px;")
+            row["status"].setText(text)
+            row["status"].setToolTip(health.explanation)
+            row["status"].setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get(colour)};")
+        except RuntimeError:
+            return  # the dialog was closed while the check was running
+        # The check may have hidden a model or brought one back.
+        await self._load_provider_info(provider)
 
     # ── Save ─────────────────────────────────────────────────────
 
@@ -1287,7 +1894,9 @@ class SettingsDialog(QDialog):
         await self._settings.set("ai.max_tokens", self._max_tokens.value())
         await self._settings.set("ai.max_tool_rounds", self._max_tool_rounds.value())
         await self._settings.set("ai.system_prompt", self._system_prompt.toPlainText())
-        await self._settings.set("ai.auto_context", self._auto_context.isChecked())
+        mode = self._context_mode.currentData()
+        await self._settings.set("ai.context_mode", mode)
+        await self._settings.set("ai.auto_context", mode != "off")
         await self._settings.set("terminal.shell", self._shell_path.text())
         await self._settings.set("terminal.font_size", self._term_font_size.value())
         await self._settings.set("notifications.enabled", self._notifications_enabled.isChecked())

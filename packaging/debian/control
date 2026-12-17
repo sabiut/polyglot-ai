@@ -25,7 +25,9 @@ Depends: python3 (>= 3.11),
  libxrandr2,
  libxrender1,
  libxi6,
- libxtst6
+ libxtst6,
+ bubblewrap,
+ xdg-dbus-proxy
 Recommends: gnome-keyring | libsecret-1-0,
  git,
  arduino-cli,

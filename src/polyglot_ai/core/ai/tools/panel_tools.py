@@ -14,6 +14,8 @@ Currently exposes:
 - :func:`terminal_read` — tail of the integrated terminal's buffer
   (scrollback + visible), so the model can see what the user is
   doing in the Terminal panel without them copy-pasting output.
+- :func:`panel_read` — what any other panel is showing, as text:
+  the model's way of looking at the Docker, Git, AWS… panel.
 """
 
 from __future__ import annotations
@@ -149,6 +151,138 @@ async def get_review_findings(args: dict) -> str:
             "model": review.get("model") or "",
             "provider": review.get("provider") or "",
             "timestamp": review.get("timestamp"),
+        },
+        indent=2,
+    )
+
+
+#: Cap on what one ``panel_read`` returns. The top of a panel is where
+#: its headings and selections are, so the cut is at the end.
+_PANEL_MAX_CHARS = 20_000
+#: Other things people call a panel.
+_PANEL_ALIASES = {
+    "k8s": "kubernetes",
+    "kube": "kubernetes",
+    "explorer": "files",
+    "file explorer": "files",
+    "directory": "files",
+    "project": "files",
+    "source control": "git",
+    "db": "database",
+    "databases": "database",
+    "ci": "cicd",
+    "ci/cd": "cicd",
+    "pipelines": "cicd",
+    "code review": "review",
+    "changeset": "changes",
+    "test": "tests",
+    "task": "tasks",
+    "mcp servers": "mcp",
+}
+#: Shows the rows of whatever the user last queried, which is their
+#: data rather than the state of a tool. Reading it asks first, as
+#: ``db_query`` does.
+ASKS_FIRST = frozenset({"database"})
+
+
+def parse_panel_arguments(raw: str) -> dict:
+    """Accept one unambiguous target. Never split or repair a panel read."""
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate panel argument")
+        return fields
+
+    try:
+        args = json.loads(raw, object_pairs_hook=unique_fields)
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("panel_read expects one JSON object") from None
+    if (
+        not isinstance(args, dict)
+        or args.keys() - {"panel"}
+        or not isinstance(args.get("panel", ""), str)
+    ):
+        raise ValueError("panel_read accepts only an optional panel name")
+    return args
+
+
+def resolve_panel(args: dict | None) -> str | None:
+    """Which panel a ``panel_read`` call means, or ``None`` if none it knows.
+
+    ``panel`` may be a key ("docker"), a title ("Docker") or one of a
+    few other names. Left out, it is the panel in front.
+    """
+    from polyglot_ai.core import panel_state
+
+    known = panel_state.panels()
+    if args is None or "panel" not in args:
+        return panel_state.front_panel()
+    asked = args["panel"]
+    # An explicit empty name pins the absence of a front panel.
+    if not isinstance(asked, str) or not asked.strip():
+        return None
+    name = " ".join(asked.lower().replace("_", " ").split())
+    for ending in (" panel", " pannel", " tab", " view"):
+        name = name.removesuffix(ending)
+    if name in known:
+        return name
+    for key, title in known.items():
+        if title.lower() == name:
+            return key
+    alias = _PANEL_ALIASES.get(name)
+    return alias if alias in known else None
+
+
+async def panel_read(args: dict) -> str:
+    """Return what one of the app's panels is showing, as plain text.
+
+    Arguments:
+
+    - ``panel`` (optional): which panel. Left out, the one in front.
+
+    Returns a JSON string. ``{"available": false, ...}`` with the list
+    of panels when the name is not one of them (or none is in front),
+    so the model can ask again instead of guessing.
+    """
+    from polyglot_ai.core import panel_state
+    from polyglot_ai.core.security import redact_panel_text
+
+    known = panel_state.panels()
+    front = panel_state.front_panel()
+    key = resolve_panel(args)
+    if key is None:
+        asked = (args or {}).get("panel")
+        if isinstance(asked, str) and asked.strip().lower().startswith("terminal"):
+            why = "The terminal is read with the terminal_read tool."
+        elif asked:
+            why = f"There is no panel called {asked!r}."
+        elif not known:
+            why = "No panels can be read here."
+        else:
+            why = "No side panel is in front. Say which panel to read."
+        return json.dumps({"available": False, "message": why, "panels": known}, indent=2)
+
+    try:
+        text = panel_state.read_panel(key) or ""
+    except RuntimeError:
+        # The panel's window has gone (the app is closing).
+        return json.dumps(
+            {"available": False, "message": "That panel is not open.", "panels": known}, indent=2
+        )
+    # Whatever a panel shows, credentials in it are not passed on.
+    text = redact_panel_text(text)
+    truncated = len(text) > _PANEL_MAX_CHARS
+    if truncated:
+        text = text[:_PANEL_MAX_CHARS]
+    return json.dumps(
+        {
+            "available": True,
+            "panel": key,
+            "title": known[key],
+            "in_front": key == front,
+            "truncated": truncated,
+            "text": text or "(the panel is showing nothing right now)",
         },
         indent=2,
     )

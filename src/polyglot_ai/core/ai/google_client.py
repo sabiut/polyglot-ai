@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import logging
+import inspect
 from typing import AsyncGenerator
 
 from google import genai
@@ -80,6 +82,16 @@ def _convert_content_parts(content: list) -> list[types.Part]:
     return parts
 
 
+def _finish_name(candidate) -> str:
+    """A candidate's finish reason as a plain name ("STOP"), or "" if it gives none."""
+    reason = getattr(candidate, "finish_reason", None)
+    name = getattr(reason, "name", reason)
+    if not isinstance(name, str) or not name:
+        return ""
+    name = name.rsplit(".", 1)[-1].upper()
+    return "" if name == "FINISH_REASON_UNSPECIFIED" else name
+
+
 class GoogleClient(AIProvider):
     """Google (Gemini) provider with async streaming."""
 
@@ -89,6 +101,8 @@ class GoogleClient(AIProvider):
         # the SDK so it cannot appear in heap dumps or repr() output.
         self._client = genai.Client(api_key=api_key)
         self._model_cache = ModelListCache(DEFAULT_MODELS, "Google")
+        # Only a one-way fingerprint of the key is kept, to tell accounts apart.
+        self._credentials_changed(api_key)
 
     @property
     def name(self) -> str:
@@ -100,6 +114,9 @@ class GoogleClient(AIProvider):
 
     def update_api_key(self, api_key: str) -> None:
         self._client = genai.Client(api_key=api_key)
+        # Another key may be another account: its models are asked for
+        # again rather than read from the previous key's cached list.
+        self._credentials_changed(api_key)
 
     async def list_models(self) -> list[str]:
         async def _fetch() -> list[str]:
@@ -145,8 +162,10 @@ class GoogleClient(AIProvider):
             # result can be attached to the right function_response (Gemini
             # keys responses by function name, not by call id).
             tool_name_by_id: dict[str, str] = {}
+            native_ids = {}
             for msg in messages:
                 for tc in msg.get("tool_calls") or []:
+                    native_ids[tc.get("id")] = tc.get("gemini_id")
                     tool_name_by_id[tc.get("id", "")] = tc.get("function", {}).get("name", "")
 
             gemini_contents = []
@@ -164,17 +183,22 @@ class GoogleClient(AIProvider):
                     # as plain "model" text, so Gemini never saw a proper
                     # response and would re-issue the same call.
                     name = tool_name_by_id.get(msg.get("tool_call_id", ""), "tool")
-                    gemini_contents.append(
-                        types.Content(
-                            role="user",
-                            parts=[
-                                types.Part.from_function_response(
-                                    name=name or "tool",
-                                    response={"result": content if content is not None else ""},
-                                )
-                            ],
-                        )
+                    part = types.Part.from_function_response(
+                        name=name or "tool",
+                        response={"result": content if content is not None else ""},
                     )
+                    native_id = native_ids.get(msg.get("tool_call_id"))
+                    if native_id:
+                        part.function_response.id = native_id
+                    if (
+                        gemini_contents
+                        and gemini_contents[-1].role == "user"
+                        and gemini_contents[-1].parts
+                        and gemini_contents[-1].parts[-1].function_response
+                    ):
+                        gemini_contents[-1].parts.append(part)
+                    else:
+                        gemini_contents.append(types.Content(role="user", parts=[part]))
                     continue
 
                 if role == "assistant" and msg.get("tool_calls"):
@@ -192,12 +216,16 @@ class GoogleClient(AIProvider):
                             call_args = _json.loads(raw_args) if raw_args else {}
                         except (ValueError, TypeError):
                             call_args = {}
-                        parts.append(
-                            types.Part.from_function_call(
-                                name=fn.get("name", ""),
-                                args=call_args,
-                            )
+                        part = types.Part.from_function_call(
+                            name=fn.get("name", ""), args=call_args
                         )
+                        if tc.get("gemini_signature"):
+                            part.thought_signature = base64.b64decode(
+                                tc["gemini_signature"], validate=True
+                            )
+                        if tc.get("gemini_id"):
+                            part.function_call.id = tc["gemini_id"]
+                        parts.append(part)
                     gemini_contents.append(types.Content(role="model", parts=parts))
                     continue
 
@@ -263,12 +291,18 @@ class GoogleClient(AIProvider):
             # it, the agent loop (agent.py) and plan executor break out
             # immediately and Gemini tool calls never execute.
             emitted_tool_call = False
+            # Why Gemini ended the reply, when it says: "STOP" for a
+            # whole one, "MAX_TOKENS", "SAFETY" and so on otherwise.
+            ended = ""
 
-            async for chunk in self._client.aio.models.generate_content_stream(
+            stream = self._client.aio.models.generate_content_stream(
                 model=model,
                 contents=gemini_contents,
                 config=config,
-            ):
+            )
+            if inspect.isawaitable(stream):
+                stream = await stream
+            async for chunk in stream:
                 if chunk.text:
                     total_text += chunk.text
                     yield self._emit_text_delta(chunk.text)
@@ -280,6 +314,8 @@ class GoogleClient(AIProvider):
                 # OpenAI-compatible shape is preserved via
                 # :meth:`_tool_call_start_chunk` then a direct
                 # args-dict overwrite — cleaner than faking a split.
+                if hasattr(chunk, "candidates") and chunk.candidates:
+                    ended = _finish_name(chunk.candidates[0]) or ended
                 if (
                     hasattr(chunk, "candidates")
                     and chunk.candidates
@@ -301,6 +337,13 @@ class GoogleClient(AIProvider):
                             # not fragments — patch the builder shape
                             # in place rather than emit a start+args pair.
                             sc.tool_calls[0]["function"]["arguments"] = args_str
+                            signature = getattr(part, "thought_signature", None)
+                            if isinstance(signature, bytes) and signature:
+                                sc.tool_calls[0]["gemini_signature"] = base64.b64encode(
+                                    signature
+                                ).decode("ascii")
+                            if isinstance(getattr(fc, "id", None), str) and fc.id:
+                                sc.tool_calls[0]["gemini_id"] = fc.id
                             yield sc
                             emitted_tool_call = True
 
@@ -318,13 +361,32 @@ class GoogleClient(AIProvider):
             # Mirror the other providers: a terminal chunk carrying the
             # stop reason. The agent/plan loops key tool execution off
             # ``finish_reason in ("tool_calls", "tool_use")``.
-            if emitted_tool_call:
-                yield StreamChunk(finish_reason="tool_calls")
+            # "tool_calls" only for a reply Gemini itself ended whole
+            # ("STOP"). Cutting it short (out of tokens, a safety stop, a
+            # malformed call) is passed on as that, and a stream that
+            # just stops gets no finish at all: either way the calls it
+            # had sent are not run.
+            if ended == "STOP":
+                yield StreamChunk(finish_reason="tool_calls" if emitted_tool_call else "stop")
+            elif ended == "MAX_TOKENS":
+                yield StreamChunk(finish_reason="length")
+            elif ended:
+                yield StreamChunk(finish_reason="content_filter")
 
             self._emit_stream_done()
 
         except Exception as e:
-            yield self._handle_stream_error(e)
+            yield self._handle_stream_error(e, model=model)
+
+    async def _probe_chat(self, model: str) -> None:
+        import asyncio as _asyncio
+
+        from polyglot_ai.core.ai.provider import PROBE_PROMPT
+
+        # The genai client is synchronous; keep it off the event loop.
+        await _asyncio.to_thread(
+            self._client.models.generate_content, model=model, contents=PROBE_PROMPT
+        )
 
     async def test_connection(self) -> tuple[bool, str]:
         # The genai SDK's models.list() is a synchronous blocking iterator

@@ -39,9 +39,16 @@ class _Providers:
         self.registered.pop(name, None)
 
 
-def test_registration_without_keys_imports_no_sdk_client_modules(monkeypatch, tmp_path):
+def _unload_clients(monkeypatch):
     for mod in SDK_MODULES:
+        # Re-importing also replaces the attribute on the parent package.
+        package, _, name = mod.rpartition(".")
+        monkeypatch.delattr(sys.modules[package], name, raising=False)
         monkeypatch.delitem(sys.modules, mod, raising=False)
+
+
+def test_registration_without_keys_imports_no_sdk_client_modules(monkeypatch, tmp_path):
+    _unload_clients(monkeypatch)
     # Keep the OAuth clients from finding real tokens on this machine.
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
@@ -54,8 +61,7 @@ def test_registration_without_keys_imports_no_sdk_client_modules(monkeypatch, tm
 
 
 def test_registration_with_a_key_imports_that_sdk_only(monkeypatch, tmp_path):
-    for mod in SDK_MODULES:
-        monkeypatch.delitem(sys.modules, mod, raising=False)
+    _unload_clients(monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path))
 
     class _OpenAIOnly:
@@ -72,8 +78,7 @@ def test_registration_with_a_key_imports_that_sdk_only(monkeypatch, tmp_path):
 def test_preload_imports_only_modules_for_configured_keys(monkeypatch):
     from polyglot_ai.startup.services import preload_provider_sdks
 
-    for mod in SDK_MODULES:
-        monkeypatch.delitem(sys.modules, mod, raising=False)
+    _unload_clients(monkeypatch)
 
     class _AnthropicOnly:
         def get_key(self, provider):

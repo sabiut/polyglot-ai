@@ -123,6 +123,17 @@ paths you'll need to do it manually.
 Open **Settings → AI Providers** and either paste an API key or use
 the OAuth flow (OpenAI subscription, Claude subscription).
 
+**Sign in with Google** (Gemini on a Google account) runs Google's
+Antigravity CLI in a sandbox and needs `bubblewrap` and
+`xdg-dbus-proxy`. The `.deb` and `.rpm` install them. For the AppImage
+or a pip install:
+
+```bash
+sudo apt install bubblewrap xdg-dbus-proxy     # Debian / Ubuntu
+sudo dnf install bubblewrap xdg-dbus-proxy     # Fedora
+sudo pacman -S bubblewrap xdg-dbus-proxy       # Arch
+```
+
 ### Optional: install side tools
 
 These unlock additional panels but the app works without them.

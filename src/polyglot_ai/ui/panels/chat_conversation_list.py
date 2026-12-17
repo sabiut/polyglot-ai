@@ -122,6 +122,12 @@ def rename(panel: "ChatPanel", item: QListWidgetItem, conv_id: int) -> None:
     new_name, ok = QInputDialog.getText(panel, "Rename Conversation", "New name:", text=item.text())
     if ok and new_name:
         item.setText(new_name)
+        item.setToolTip(new_name)
+        if (
+            getattr(panel, "_current_conversation", None)
+            and panel._current_conversation.id == conv_id
+        ):
+            panel._set_title(new_name)
         if panel._db:
             from polyglot_ai.core.async_utils import safe_task
 

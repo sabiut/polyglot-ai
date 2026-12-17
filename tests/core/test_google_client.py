@@ -79,9 +79,9 @@ def _fcall(name, args):
     return SimpleNamespace(function_call=SimpleNamespace(name=name, args=args))
 
 
-def _tool_chunk(*fcalls):
+def _tool_chunk(*fcalls, ended="STOP"):
     parts = list(fcalls)
-    candidate = SimpleNamespace(content=SimpleNamespace(parts=parts))
+    candidate = SimpleNamespace(content=SimpleNamespace(parts=parts), finish_reason=ended)
     return SimpleNamespace(text=None, candidates=[candidate], usage_metadata=None)
 
 
@@ -278,3 +278,108 @@ async def test_tool_history_converted_to_function_parts():
     fr_part = sent[2].parts[0]
     assert fr_part.function_response.name == "get_weather"
     assert fr_part.function_response.response == {"result": "18C sunny"}
+
+
+async def test_awaitable_sdk_stream_restores_signed_parallel_calls_after_storage():
+    import json
+    from polyglot_ai.core.ai.models import Message
+    from polyglot_ai.core.ai.tool_streaming import ToolCallAccumulator
+
+    first = _fcall("read", {"path": "a"})
+    first.thought_signature = b"\xff\x00opaque"
+    first.function_call.id = "native"
+    client, _ = _make_client([_tool_chunk(first, _fcall("read", {"path": "b"}))])
+    sdk = client._client.aio.models
+    generate = sdk.generate_content_stream
+
+    async def awaited(**kwargs):
+        return generate(**kwargs)
+
+    sdk.generate_content_stream = awaited
+    acc = ToolCallAccumulator()
+    async for chunk in client.stream_chat([{"role": "user", "content": "read"}]):
+        acc.add_chunk(chunk.tool_calls)
+    calls = acc.build()
+    assert len(calls) == 2
+    assistant = json.loads(json.dumps(Message(role="assistant", tool_calls=calls).to_api_dict()))
+    history = [assistant] + [
+        {"role": "tool", "tool_call_id": tc.id, "content": "ok"} for tc in calls
+    ]
+    _ = [c async for c in client.stream_chat(history)]
+    request = sdk.last_kwargs["contents"]
+    assert request[0].parts[0].thought_signature == first.thought_signature
+    assert request[0].parts[1].thought_signature is None
+    assert len(request[1].parts) == 2
+    assert request[1].parts[0].function_response.id == "native"
+
+
+# ── Only a reply Gemini ended whole says its tools may run ───────────
+
+
+async def _finishes(chunks) -> list[str]:
+    client, _ = _make_client(chunks)
+    out = [
+        c
+        async for c in client.stream_chat(
+            messages=[{"role": "user", "content": "weather?"}],
+            model="gemini-3.1-pro-preview",
+            tools=[{"function": {"name": "get_weather", "parameters": {}}}],
+        )
+    ]
+    assert any(c.tool_calls for c in out)
+    return [c.finish_reason for c in out if c.finish_reason]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ended", "finish"),
+    [
+        ("STOP", ["tool_calls"]),
+        (SimpleNamespace(name="STOP"), ["tool_calls"]),
+        ("MAX_TOKENS", ["length"]),
+        ("SAFETY", ["content_filter"]),
+        ("MALFORMED_FUNCTION_CALL", ["content_filter"]),
+        (None, []),
+        ("FINISH_REASON_UNSPECIFIED", []),
+    ],
+)
+async def test_a_function_call_is_marked_runnable_only_when_gemini_ended_whole(ended, finish):
+    call = _tool_chunk(_fcall("get_weather", {"city": "Paris"}), ended=ended)
+
+    assert await _finishes([call]) == finish
+
+
+@pytest.mark.asyncio
+async def test_the_ending_may_come_in_a_later_chunk_than_the_call():
+    call = _tool_chunk(_fcall("get_weather", {"city": "Paris"}), ended=None)
+    cut = SimpleNamespace(
+        text=None,
+        candidates=[SimpleNamespace(content=None, finish_reason="MAX_TOKENS")],
+        usage_metadata=None,
+    )
+
+    assert await _finishes([call, cut]) == ["length"]
+
+
+def _ended_chunk(text, ended):
+    candidate = SimpleNamespace(content=None, finish_reason=ended)
+    return SimpleNamespace(text=text, candidates=[candidate], usage_metadata=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ended", "finish"),
+    [("STOP", ["stop"]), ("MAX_TOKENS", ["length"]), ("SAFETY", ["content_filter"]), (None, [])],
+)
+async def test_a_text_reply_says_how_it_ended(ended, finish):
+    client, _ = _make_client([_text_chunk("Half a"), _ended_chunk(" reply", ended)])
+
+    out = [
+        c
+        async for c in client.stream_chat(
+            messages=[{"role": "user", "content": "hi"}], model="gemini-3.1-pro-preview"
+        )
+    ]
+
+    assert "".join(c.delta_content or "" for c in out) == "Half a reply"
+    assert [c.finish_reason for c in out if c.finish_reason] == finish
