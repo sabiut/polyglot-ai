@@ -147,7 +147,19 @@ def _result(response="", *, status="SUCCESS", error="", usage=None) -> dict:
     return {"event": "result", "result": body}
 
 
+def _starts_the_cli() -> None:
+    """Skip where the provider will not start the CLI at all.
+
+    It runs the CLI in a Linux sandbox, and elsewhere refuses before
+    starting anything (see ``test_off_linux_...``). A test that stands
+    in for the CLI has nothing to stand in for there.
+    """
+    if not agy.sys.platform.startswith("linux"):
+        pytest.skip("the Google sign-in runs its CLI only in its Linux sandbox")
+
+
 def _spawn(monkeypatch, process):
+    _starts_the_cli()
     spawn = AsyncMock(return_value=process)
     monkeypatch.setattr(agy.asyncio, "create_subprocess_exec", spawn)
     return spawn
@@ -1261,6 +1273,7 @@ async def _post(url: str, token: str, method: str) -> tuple[int, dict]:
 
 def _spawn_with_tools(monkeypatch, process):
     """Like ``_spawn``, and asks the tool listing what it lists while the run is on."""
+    _starts_the_cli()
     seen: dict = {}
 
     async def spawn(*args, cwd=None, env=None, **kw):
@@ -1908,6 +1921,7 @@ class _Waiting(_Process):
 
 def _spawn_each(monkeypatch, *processes):
     """Each start of the CLI gets the next of ``processes``. Returns the starts made."""
+    _starts_the_cli()
     waiting = list(processes)
     starts: list[tuple] = []
 
@@ -2737,3 +2751,39 @@ async def test_disconnecting_through_another_object_keeps_the_waiting_cli_from_a
 
     assert "Not signed in" in chunks[-1].delta_content
     assert waiting.stdin.data == b"" and waiting.killed and len(starts) == 1
+
+
+# ── Off Linux ───────────────────────────────────────────────────────
+
+
+class _AnotherSystem:
+    """``sys`` as the provider sees it on macOS: everything else is the real thing."""
+
+    platform = "darwin"
+
+    def __getattr__(self, name):
+        import sys
+
+        return getattr(sys, name)
+
+
+async def test_off_linux_the_google_sign_in_says_so_and_starts_no_cli(cli, monkeypatch, ahead):
+    """The sandbox is Linux's. Without it the CLI is not run at all."""
+    monkeypatch.setattr(agy, "sys", _AnotherSystem())
+    starts: list[tuple] = []
+
+    async def spawn(*args, **kw):
+        starts.append(args)
+        raise AssertionError("the CLI was started outside its sandbox")
+
+    monkeypatch.setattr(agy.asyncio, "create_subprocess_exec", spawn)
+    client = GeminiOAuthClient(EventBus())
+
+    client.warm_up("gemini-4-neon-xhigh", _APP_TOOLS)
+    await _settle()
+    chunks = await _chat(client, tools=_APP_TOOLS)
+    await _settle()
+
+    assert chunks[-1].finish_reason == "error"
+    assert "requires Linux" in chunks[-1].delta_content
+    assert starts == [] and client._warm is None
