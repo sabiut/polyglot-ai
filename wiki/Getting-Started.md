@@ -10,8 +10,8 @@ first time, configuring an AI provider, and opening your first project.
   26.04, Fedora 43–45 and RHEL/AlmaLinux 10
 - **Qt 6** (installed automatically via PyQt6)
 - A terminal (bash, zsh, or fish) — only needed so the integrated terminal can use your preferred shell
-- An API key for at least one AI provider — OpenAI, Anthropic, or Google
-- Optional: `git`, `gh`, `docker`, `kubectl`, `pytest`, a database client. Panels that need these will tell you when they're missing.
+- For AI chat, a supported ChatGPT, Claude or Google account, or an API key for OpenAI, Anthropic, Google or DeepSeek.
+- Optional: `git`, `gh`, `docker`, `kubectl`, `pytest`, the [AWS CLI](AWS), a database client. Panels that need these will tell you when they're missing.
 
 ## Install
 
@@ -124,41 +124,32 @@ settings, and audit log).
 
 ## First-run onboarding
 
-On the very first launch, an **Onboarding** wizard appears. It asks you for
-an OpenAI API key (the quickest way to get up and running). Skip it if you
-prefer to use a different provider — you can set keys later from
-**Settings → Accounts**.
+The onboarding wizard lets you sign in with ChatGPT or Claude, enter an API key, or skip setup. For a Google account, skip this step and use **Sign in with Google** under **Settings → Accounts**.
 
-Keys are stored in your OS keyring via the `keyring` package, **not** in
-plaintext config. If your OS doesn't have a keyring backend, the app falls
-back to an encrypted file in the config directory.
+Polyglot stores API keys in your OS keyring. If keys disappear after a restart, check that a keyring service such as GNOME Keyring or KWallet is available and unlocked.
 
 ## Set up an AI provider
 
-Open **Settings** (`Ctrl+,`) → **Providers**. For each provider you want to
-enable:
+Open **Settings → Accounts** (`Ctrl+,`). Pick any of these connections, or configure several so you can switch between them.
 
-1. Paste your API key.
-2. Click **Save**.
-3. Click **Test connection**. You should see a green status.
+| To use | In Accounts | What you need |
+| --- | --- | --- |
+| OpenAI (Subscription) | **Sign in with ChatGPT** | ChatGPT account with access, Node.js and `npx` |
+| Claude (Subscription) | **Sign in with Claude** | Claude account with access and an up-to-date Claude Code CLI |
+| Gemini (Google account) | **Sign in with Google** | Antigravity CLI (`agy`), Bubblewrap and xdg-dbus-proxy on Linux |
+| OpenAI, Anthropic, Google (Gemini) or DeepSeek by API key | Paste the key in **API Keys (Pay-as-you-go)**, click **Test**, then **Save Changes** | An API key with model access and available credit |
 
-Supported providers out of the box:
+Follow the sign-in prompts. Google sign-in offers to install Antigravity if missing. See [CLI setup](Settings-and-Shortcuts#cli-access-and-privacy) for sandbox dependencies.
 
-| Provider    | Notes                                              |
-|-------------|----------------------------------------------------|
-| OpenAI      | API key or OpenAI OAuth (subscription login).      |
-| Anthropic   | API key.                                           |
-| Google      | Gemini API key.                                    |
-
-Additional providers can be added via the MCP client — see
-**[MCP Servers](MCP-Servers)**.
+**Connection Status → Check** sends a short test message. A successful sign-in alone does not establish that the account has model access or quota. A check can use API credit. **Refresh models** updates the list without sending a chat message.
 
 ## Pick a model
 
-In the chat panel, the model picker at the top of the input row lists every
-model available from your configured providers. Your most-used model is
-remembered between launches. A short "desc" for each model gives you a hint
-about which one to pick for the task at hand.
+Open Chat with `Ctrl+Shift+A`, then press `Ctrl+Alt+M`. Search for the provider or model and select its row. Check the billing label if you connected both an account and a key. Star a model to make it the default for new conversations.
+
+To try another provider, reopen the picker and choose its model before sending the next message. Earlier conversation content may go to the new provider. See [switching mid-conversation](Chat#switching-model-mid-conversation).
+
+For infrastructure work, open [AWS](AWS) with `Ctrl+Shift+W`. AWS uses your local CLI profile independently of your AI sign-in.
 
 ## Open a project
 
@@ -180,7 +171,7 @@ re-scopes on the fly.
 ## Your first chat
 
 1. Press `Ctrl+Shift+A` to show the chat panel (it's open by default).
-2. Pick a model in the top dropdown.
+2. Pick a model with `Ctrl+Alt+M`.
 3. Type a message. Use `@` to reference a file in your project —
    autocomplete appears as you type.
 4. Drag-and-drop a file from your OS file manager onto the chat to attach

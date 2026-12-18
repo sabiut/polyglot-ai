@@ -1,15 +1,16 @@
 # Polyglot AI — User Guide
 
-Welcome to the **Polyglot AI** wiki. Polyglot AI is an AI-native desktop
-workbench for software, infrastructure, and data teams. It bundles a
-multi-provider AI chat, a code editor, a terminal, and first-class panels
-for git, tests, CI/CD, Docker, Kubernetes, AWS, databases, MCP servers, and
-diff review — all stitched together with a task-based workflow so your
-work stays in context.
+Polyglot AI brings chat, an editor, a terminal and infrastructure tools into one desktop workspace. Start with a project folder and choose which model handles each turn.
 
-This wiki is the full user guide. Pick a section below.
+| I want to… | Start here |
+| --- | --- |
+| Install the app and open a project | [Getting Started](Getting-Started) |
+| Connect ChatGPT, Claude, Gemini or DeepSeek | [Set up a provider](Getting-Started#set-up-an-ai-provider) in **Settings → Accounts** |
+| Get another model's opinion on a conversation | [Switch providers](Chat#switching-model-mid-conversation) with `Ctrl+Alt+M` |
+| Change the Google account used by Gemini | [Switch Google accounts](Troubleshooting-FAQ#how-do-i-sign-in-to-gemini-with-a-different-google-account) |
+| Investigate an alarm, inspect a deployment or read Lambda logs | [Open the AWS panel](AWS) with `Ctrl+Shift+W` |
 
----
+**Using a packaged release?** The guide follows the repository. Features marked *from 0.18.36*, including the Google account switch button and AWS pagination, require that version or newer.
 
 ## Contents
 
@@ -27,7 +28,8 @@ This wiki is the full user guide. Pick a section below.
 - **[Tests](Tests-and-Review#tests)** — pytest explorer with live output and AI fix
 
 ### Infrastructure
-- **[CI / Docker / Kubernetes / AWS](CI-Docker-Kubernetes)** — inspect runs, containers, clusters, and your AWS account
+- **[AWS](AWS)** — browse 17 resource types, inspect logs, connect to EC2 or RDS and review AI actions
+- **[CI / Docker / Kubernetes](CI-Docker-Kubernetes)** — inspect runs, containers and clusters
 - **[Database](Database)** — multi-engine explorer, query runner, schema browser
 - **[Arduino](Arduino)** — build, upload and watch the output of Arduino, ESP32 and Pico boards
 
@@ -39,23 +41,11 @@ This wiki is the full user guide. Pick a section below.
 
 ---
 
-## What makes Polyglot AI different
+## Working across panels
 
-- **Multi-provider by default.** OpenAI, Anthropic, and Google are wired in
-  out of the box. Keys are stored in your OS keyring, not in plaintext.
-- **Panels, not just a chat box.** Each domain (git, tests, CI, k8s, etc.)
-  has a dedicated panel that the AI can drive, not just a blob of text.
-- **The AI sees your panels.** Run a security review in the Review panel
-  and the chat's next turn automatically sees the finding counts and top
-  issues — no task required, no copy/paste. Drill into specifics via the
-  `get_review_findings` tool. See **[Tests and Review](Tests-and-Review)**.
-- **Tasks tie it together (optionally).** Create a task for the work
-  you're doing and every panel re-scopes to it. Or don't — everything
-  works standalone.
-- **MCP support.** Bring your own tools via any Model Context Protocol
-  server — the AI can use them without code changes.
-- **Privacy first.** Nothing leaves your machine except the explicit API
-  calls you make to your chosen AI provider.
+Open a resource in [AWS](AWS), review its details and choose **Send details to AI** to prepare a draft. You can also ask a model with tools to inspect a panel or fetch live data. [Check what the assistant can see](Chat#panel-awareness-the-ai-sees-what-you-see) before sharing sensitive information.
+
+Use **+ New** to separate conversations. A provider switch within the same conversation can send earlier messages to the next provider. [Learn about data sharing](Troubleshooting-FAQ#is-my-data-sent-anywhere).
 
 ## Recent additions
 
@@ -148,4 +138,4 @@ For a deeper walkthrough, start with **[Getting Started](Getting-Started)**.
 ## License and project status
 
 Polyglot AI is under active development. See the repository README for
-license and contribution information. The wiki tracks the current release.
+license and contribution information.

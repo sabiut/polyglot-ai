@@ -5,33 +5,20 @@ Polyglot AI project. The pages follow the GitHub wiki page-name
 convention (one `.md` per page, wiki-style cross-links without the `.md`
 extension).
 
-## How to publish these to the GitHub wiki
+## Publishing
 
-GitHub wikis are a separate git repository attached to the main repo:
+Edit the Markdown here. A push to `main` that changes `wiki/` triggers
+`wiki-sync.yml` for the GitHub Wiki and `docs.yml` for GitHub Pages.
+The Pages build converts wiki links using `scripts/gen_docs.py`.
+Add new pages to `mkdocs.yml` and link them from `Home.md`.
 
-```
-https://github.com/<owner>/polyglot-ai.wiki.git
-```
-
-To push these pages:
+To check the site locally, install MkDocs Material, then run these
+commands from the project root.
 
 ```bash
-# From outside this repo
-git clone https://github.com/<owner>/polyglot-ai.wiki.git
-cd polyglot-ai.wiki
-
-# Copy the pages in
-cp -f /path/to/polyglot-ai/wiki/*.md .
-
-# Commit and push
-git add .
-git commit -m "Add full user guide"
-git push
+python scripts/gen_docs.py
+mkdocs build --strict
 ```
-
-The first time you push, the wiki must exist on GitHub — go to the
-repo's **Wiki** tab and click **Create the first page** (any content),
-then clone and replace.
 
 ## Pages
 
@@ -41,6 +28,7 @@ then clone and replace.
 - `Editor-Terminal-Files.md`
 - `Git-and-PR.md`
 - `Tests-and-Review.md`
+- `AWS.md`
 - `CI-Docker-Kubernetes.md`
 - `Database.md`
 - `Arduino.md`

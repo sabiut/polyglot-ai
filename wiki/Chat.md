@@ -4,6 +4,8 @@ The Chat panel is the AI surface of Polyglot AI. It lives in a dockable
 panel on the right side of the window and is available from anywhere in the
 app. Toggle it with `Ctrl+Shift+A`.
 
+[Connect an account or key](Getting-Started#set-up-an-ai-provider) · [Switch providers](#switching-model-mid-conversation) · [Use AWS tools](AWS#the-ai-can-use-aws-too)
+
 ## Anatomy
 
 ```
@@ -226,21 +228,16 @@ no longer connected, nothing is selected in its place: the button reads
 missing. The same model under an API key is billed per use, so
 switching to it is left to you.
 
-Built-in providers:
-
-- **OpenAI** (API key or OpenAI OAuth subscription login)
-- **Anthropic** (API key or Claude OAuth subscription login)
-- **Google** (Gemini API key, or Google account sign-in through the
-  Antigravity CLI)
-- **DeepSeek** (API key)
-
-Set keys in **Settings → Accounts**. Keys are stored in the OS keyring.
-
 ### Switching model mid-conversation
 
-You can change the model at any time. The same conversation continues with
-the new model. This is useful for starting broad with a powerful model, then
-dropping to a cheaper one for follow-up detail work.
+1. [Connect the providers](Getting-Started#set-up-an-ai-provider) you want to use. They can stay connected together.
+2. Wait for the current reply to finish or press **Stop**. Open **AI → Switch Model…** (`Ctrl+Alt+M`) and search for the next provider or model.
+3. Choose the row with the access method you intend to use. Account access and API keys can have different limits and charges. Type `/model` to confirm your selection.
+4. Send a follow-up in the same chat. For example, ask Claude to review a change, then select Gemini and ask *“Which of the suggested tests would have caught the original bug?”*
+
+The new provider can receive earlier messages, tool results and selected project context. Choose **+ New** before switching if you want a separate conversation. Review **Context** before sending if you also want to limit project files.
+
+Changing providers leaves the [AWS profile and region](AWS#connect-your-account) alone. To change the Google identity behind Gemini, use [Use a different account…](Troubleshooting-FAQ#how-do-i-sign-in-to-gemini-with-a-different-google-account).
 
 ## Conversations
 
@@ -688,10 +685,7 @@ blindly. It analyzes the actual website, adapts to what it sees, handles
 unexpected popups, and retries with alternative selectors when elements
 aren't found.
 
-**Provider compatibility:** All providers (OpenAI, Anthropic, Google)
-support workflows. For best results with browser automation workflows,
-use a strong model — GPT-4o, GPT-4.1, Claude Sonnet 4, or Gemini 2.5
-Pro handle multi-step tool calling most reliably.
+**Workflow compatibility** depends on the selected model's tool support. Use a model marked **Tools** and check that the required integrations are connected.
 
 ### Record Test Interactive workflow
 

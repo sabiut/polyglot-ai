@@ -111,7 +111,7 @@ a new token is fetched whenever the connection has to be reopened.
 
 ### Connecting to an RDS database from the AWS panel
 
-In the **[AWS panel](CI-Docker-Kubernetes#aws)**, right-click a database
+In the **[AWS panel](AWS)**, right-click a database
 under **RDS** and choose **Connect in Database panel…**. The dialog opens
 with the engine, endpoint, port, master username, database name and
 **Required** encryption filled in — you only add the password (or switch
@@ -314,7 +314,7 @@ For every method:
 
 > For an Amazon RDS database, a **snapshot** is the complete,
 > restorable copy — take one from the
-> [AWS panel](CI-Docker-Kubernetes#actions-right-click). Use Back up
+> [AWS panel](AWS#actions-right-click). Use Back up
 > when you want the data as a file.
 
 ### Restore from a backup…
