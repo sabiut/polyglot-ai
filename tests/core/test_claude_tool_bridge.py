@@ -104,7 +104,7 @@ def test_it_needs_nothing_but_the_standard_library():
     """It is started with ``-I -S``: no site-packages, no app on the path."""
     import ast
 
-    tree = ast.parse(Path(bridge.__file__).read_text())
+    tree = ast.parse(Path(bridge.__file__).read_text(encoding="utf-8"))
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

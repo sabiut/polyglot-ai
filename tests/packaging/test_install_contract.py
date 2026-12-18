@@ -152,7 +152,7 @@ def test_debian_depends_on_what_qt_display_plugins_link():
 def test_readme_installs_packages_with_the_package_manager():
     """``rpm -i`` is refused by Fedora 45 for an unsigned download, and
     neither it nor ``dpkg -i`` installs the system libraries."""
-    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text()
+    readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
     assert "sudo dnf install ./polyglot-ai-*.rpm" in readme
     assert "sudo apt install ./polyglot-ai_*.deb" in readme
     assert "sudo rpm -i" not in readme and "sudo dpkg -i" not in readme
@@ -226,7 +226,9 @@ def _rpm_scriptlet(name: str, spec_text: str | None = None) -> str:
     """Body of one %scriptlet section in the spec ('' if absent)."""
     import re
 
-    spec = spec_text or (_REPO_ROOT / "packaging" / "rpm" / "polyglot-ai.spec").read_text()
+    spec = spec_text or (_REPO_ROOT / "packaging" / "rpm" / "polyglot-ai.spec").read_text(
+        encoding="utf-8"
+    )
     body: list[str] = []
     inside = False
     for line in spec.splitlines():
@@ -328,7 +330,7 @@ def test_constraints_give_one_version_per_package_on_every_python():
 
     lines = [
         line.split("#")[0].strip()
-        for line in (_REPO_ROOT / "constraints.txt").read_text().splitlines()
+        for line in (_REPO_ROOT / "constraints.txt").read_text(encoding="utf-8").splitlines()
         if line.split("#")[0].strip()
     ]
     for version in ("3.11", "3.12", "3.13", "3.14", "3.15"):
