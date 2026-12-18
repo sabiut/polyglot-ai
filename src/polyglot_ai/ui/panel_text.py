@@ -114,7 +114,13 @@ def _walk(widget: QWidget, lines: list[str], top: bool = False) -> None:
             field = redact_panel_text(f"{label or 'Typed'}: {widget.text().strip()}")
             lines.append(field[: len(label or "Typed") + 2 + _MAX_CELL])
     elif isinstance(widget, (QPlainTextEdit, QTextEdit)):
-        text = redact_panel_text(widget.toPlainText().strip())
+        # A panel that knows what its text is can say what of it the AI
+        # may read: ``widget.ai_text()``. The AWS panel does, because a
+        # function's environment only looks secret to something that
+        # knows it is one.
+        reader = getattr(widget, "ai_text", None)
+        shown = reader() if callable(reader) else widget.toPlainText()
+        text = redact_panel_text(str(shown or "").strip())
         if len(text) > _MAX_TEXT:
             text = "… (earlier text left out)\n" + text[-_MAX_TEXT:]
         lines.extend(text.splitlines())

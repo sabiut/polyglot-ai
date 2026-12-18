@@ -13,17 +13,33 @@ import asyncio
 import logging
 import tempfile
 
-from polyglot_ai.core import aws_cli
+from polyglot_ai.core import aws_cli, aws_redact
 
 logger = logging.getLogger(__name__)
 
 _MAX_OUTPUT = 20_000
+#: How much of a very long answer is searched for secrets. Well past what
+#: is passed on, so the part that is passed on was read whole.
+_MAX_SCAN = 200_000
 
 
-def _truncate(text: str) -> str:
-    if len(text) <= _MAX_OUTPUT:
-        return text
-    return text[:_MAX_OUTPUT] + f"\n... (truncated, {len(text) - _MAX_OUTPUT} more characters)"
+def for_model(output: str, argv: list[str] | None = None) -> str:
+    """``output`` as the model may see it: secrets withheld, then cut to size.
+
+    In that order. Cut first, the end of the text would be half a JSON
+    document, which can only be searched as text.
+    """
+    scanned = output[:_MAX_SCAN]
+    clean = aws_redact.sanitize(scanned, argv)
+    more = len(output) - len(scanned)
+    if len(clean) > _MAX_OUTPUT:
+        more += len(clean) - _MAX_OUTPUT
+        clean = clean[:_MAX_OUTPUT]
+    if more:
+        clean += f"\n... (truncated, {more} more characters)"
+    if aws_redact.withheld(scanned, clean):
+        clean += f"\n\n{aws_redact.NOTE}"
+    return clean
 
 
 def with_panel_context(args: dict) -> dict:
@@ -75,7 +91,7 @@ async def aws_cli_tool(args: dict) -> str:
     profile = str(args.get("profile") or "")
     region = str(args.get("region") or "")
 
-    def run() -> tuple[str, int]:
+    def call() -> tuple[str, int]:
         if aws_cli.classify(argv) != "read":
             return aws_cli.run(argv, profile=profile, region=region, timeout=60)
         # Nobody approved this call, so it must not be able to leave a
@@ -85,10 +101,15 @@ async def aws_cli_tool(args: dict) -> str:
         with tempfile.TemporaryDirectory(prefix="polyglot-aws-") as scratch:
             return aws_cli.run(argv, profile=profile, region=region, timeout=60, cwd=scratch)
 
+    def run() -> tuple[str, int]:
+        output, code = call()
+        # Here, off the event loop: a long listing takes a moment to read.
+        return for_model(output, argv), code
+
     output, code = await asyncio.to_thread(run)
     if code != 0:
         return output
-    return _truncate(output) or "(no output)"
+    return output or "(no output)"
 
 
 async def aws_logs_tail(args: dict) -> str:
@@ -107,9 +128,15 @@ async def aws_logs_tail(args: dict) -> str:
         argv.extend(["--filter-pattern", filter_pattern])
     profile = str(args.get("profile") or "")
     region = str(args.get("region") or "")
-    output, code = await asyncio.to_thread(
-        aws_cli.run, argv, profile=profile, region=region, timeout=60, json_output=False
-    )
+
+    def run() -> tuple[str, int]:
+        output, code = aws_cli.run(
+            argv, profile=profile, region=region, timeout=60, json_output=False
+        )
+        # Applications log what they were sent: tokens, passwords, headers.
+        return for_model(output, argv), code
+
+    output, code = await asyncio.to_thread(run)
     if code != 0:
         return output
-    return _truncate(output) or f"(no log events in {group} in the last {since})"
+    return output or f"(no log events in {group} in the last {since})"

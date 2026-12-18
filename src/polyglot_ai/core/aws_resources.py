@@ -33,6 +33,25 @@ Call = Callable[..., "dict | None"]
 Run = Callable[[list[str]], "tuple[str, int]"]
 
 
+# Fetchers and the panel use the same order for a single page and for
+# several pages merged together. Other listings keep the service order.
+_ROW_ORDER = {
+    "ecr": lambda r: r["name"].lower(),
+    "vpc": lambda r: (r["default"], r["label"].lower()),
+    "subnets": lambda r: (r["vpc"], r["zone"], r["label"].lower()),
+    "elb": lambda r: r["name"].lower(),
+    "target_groups": lambda r: r["name"].lower(),
+    "security_groups": lambda r: r["label"].lower(),
+    "alarms": lambda r: (r["status"] != "ALARM", r["name"]),
+}
+
+
+def sort_rows(key: str, rows: list[dict]) -> None:
+    order = _ROW_ORDER.get(key)
+    if order is not None:
+        rows.sort(key=order)
+
+
 @dataclass(frozen=True)
 class ResourceType:
     key: str
@@ -557,7 +576,7 @@ def _fetch_ecr(call: Call) -> list[dict]:
                 "info": "",
             }
         )
-    rows.sort(key=lambda r: r["name"].lower())
+    sort_rows("ecr", rows)
     _enrich(call, rows, lambda r: _ecr_images_argv(r["name"]), _count_images)
     return rows
 
@@ -1126,7 +1145,7 @@ def _fetch_vpcs(call: Call) -> list[dict]:
             }
         )
     # The ones somebody made, before the one every region comes with.
-    rows.sort(key=lambda r: (r["default"], r["label"].lower()))
+    sort_rows("vpc", rows)
     return rows
 
 
@@ -1286,7 +1305,7 @@ def _fetch_subnets(call: Call) -> list[dict]:
                 "zone": subnet.get("AvailabilityZone", ""),
             }
         )
-    rows.sort(key=lambda r: (r["vpc"], r["zone"], r["label"].lower()))
+    sort_rows("subnets", rows)
     return rows
 
 
@@ -1410,7 +1429,7 @@ def _fetch_load_balancers(call: Call) -> list[dict]:
                 "dns": lb.get("DNSName", ""),
             }
         )
-    rows.sort(key=lambda r: r["name"].lower())
+    sort_rows("elb", rows)
     return rows
 
 
@@ -1575,7 +1594,7 @@ def _fetch_target_groups(call: Call) -> list[dict]:
                 ),
             }
         )
-    rows.sort(key=lambda r: r["name"].lower())
+    sort_rows("target_groups", rows)
     _enrich(
         call,
         rows,
@@ -1774,7 +1793,7 @@ def _fetch_security_groups(call: Call) -> list[dict]:
                 "risky": risky,
             }
         )
-    rows.sort(key=lambda r: r["label"].lower())
+    sort_rows("security_groups", rows)
     return rows
 
 
@@ -1990,7 +2009,7 @@ def _fetch_alarms(call: Call) -> list[dict]:
             }
         )
     # Firing alarms first: that's what someone opening this section wants.
-    rows.sort(key=lambda r: (r["status"] != "ALARM", r["name"]))
+    sort_rows("alarms", rows)
     return rows
 
 

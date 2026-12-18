@@ -182,7 +182,7 @@ def panel(qapp, monkeypatch):
 
     monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
     monkeypatch.setattr(aws_cli, "run", run)
-    monkeypatch.setattr(mod, "fetch_overview", lambda p, r: refreshed.append(r) or {})
+    monkeypatch.setattr(mod, "fetch_overview", lambda p, r, on_part=None: refreshed.append(r) or {})
     monkeypatch.setattr(AwsPanel, "_FOLLOW_UP_REFRESH_MS", 0)
     widget = AwsPanel()
     widget._profile, widget._region = "work", "eu-west-1"
@@ -271,7 +271,7 @@ def test_the_real_cli_wrapper_gets_exactly_these_arguments(qapp, monkeypatch, tm
     )
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}:/usr/bin:/bin")
-    monkeypatch.setattr(mod, "fetch_overview", lambda p, r: {})
+    monkeypatch.setattr(mod, "fetch_overview", lambda p, r, on_part=None: {})
     monkeypatch.setattr(AwsPanel, "_FOLLOW_UP_REFRESH_MS", 0)
     panel = AwsPanel()
     panel._profile, panel._region = "work", "eu-west-1"

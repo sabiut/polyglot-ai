@@ -27,11 +27,6 @@ def _no_leaked_panel_state():
     panel_state.clear()
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
-
-
 def _pump_until(pred, timeout_s=3.0):
     app = QApplication.instance()
     deadline = time.monotonic() + timeout_s
@@ -483,7 +478,7 @@ def test_stale_overview_does_not_overwrite_newer(qapp, monkeypatch):
     gate = threading.Event()
     calls = []
 
-    def slow_fetch(profile, region):
+    def slow_fetch(profile, region, on_part=None):
         calls.append(region)
         if region == "us-east-1":
             gate.wait(2)  # the first fetch finishes last
@@ -573,7 +568,7 @@ class TestDetailsFollowTheTree:
             describe_gate.wait(2)
             return '{"FunctionName": "api-handler", "Runtime": "python3.12"}', 0
 
-        def slow_fetch(profile, region):
+        def slow_fetch(profile, region, on_part=None):
             fetch_gate.wait(2)
             return dict(SAMPLE, identity={"Account": region, "Arn": "arn:aws:iam::1:user/x"})
 
@@ -628,7 +623,7 @@ class TestRegionField:
 
         self.fetched = []
         monkeypatch.setattr(
-            mod, "fetch_overview", lambda p, r: self.fetched.append(r) or dict(SAMPLE)
+            mod, "fetch_overview", lambda p, r, on_part=None: self.fetched.append(r) or dict(SAMPLE)
         )
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         panel = AwsPanel()
@@ -680,7 +675,7 @@ class TestActionsRefreshTheTree:
 
         self.fetched, self.prompts = [], []
         monkeypatch.setattr(
-            mod, "fetch_overview", lambda p, r: self.fetched.append(r) or dict(SAMPLE)
+            mod, "fetch_overview", lambda p, r, on_part=None: self.fetched.append(r) or dict(SAMPLE)
         )
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         monkeypatch.setattr(aws_cli, "run", _describe_by_argv)
@@ -901,7 +896,7 @@ def test_lambda_log_tail_uses_the_functions_own_log_group(qapp, monkeypatch):
 def test_panel_publishes_its_selection_for_the_ai_tools(qapp, monkeypatch):
     import polyglot_ai.ui.panels.aws_panel as mod
 
-    monkeypatch.setattr(mod, "fetch_overview", lambda p, r: dict(SAMPLE))
+    monkeypatch.setattr(mod, "fetch_overview", lambda p, r, on_part=None: dict(SAMPLE))
     monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
     panel = AwsPanel()
     assert panel_state.get_aws_context() is None  # nothing until the panel is used

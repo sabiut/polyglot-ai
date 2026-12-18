@@ -71,6 +71,23 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _aws_command(command: str) -> list[str] | None:
+    """The words after ``aws`` when ``command`` runs the AWS CLI, else None."""
+    import shlex
+
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="|;&")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
+    except ValueError:
+        words = command.split()
+    for at, word in enumerate(words):
+        if word.lower().replace("\\", "/").rsplit("/", 1)[-1] in {"aws", "aws.exe"}:
+            return words[at + 1 :]
+    return None
+
+
 async def shell_exec(sandbox, args: dict) -> str:
     command = args.get("command", "")
     workdir = args.get("workdir")
@@ -104,6 +121,13 @@ async def shell_exec(sandbox, args: dict) -> str:
 
     if output:
         output = redact_sensitive_output(output, max_length=200_000)
+        aws_argv = _aws_command(command)
+        if aws_argv is not None:
+            # The same AWS answer must not say more by this route than
+            # through the aws_cli tool.
+            from polyglot_ai.core import aws_redact
+
+            output = aws_redact.sanitize(output, aws_argv)
         output = redact_secrets_in_content(output)
     result = output if output else "(no output)"
     if returncode != 0:
