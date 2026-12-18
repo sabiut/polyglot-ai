@@ -20,14 +20,8 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.core.async_utils import run_blocking  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 def _slow_add(a: int, b: int) -> int:

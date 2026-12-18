@@ -20,11 +20,6 @@ from polyglot_ai.core.settings import DEFAULTS  # noqa: E402
 from polyglot_ai.ui.panels.file_explorer import FileExplorer  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
-
-
 def _names_under(explorer: FileExplorer, root: Path) -> set[str]:
     app = QApplication.instance()
     fs, proxy = explorer._fs_model, explorer._proxy_model

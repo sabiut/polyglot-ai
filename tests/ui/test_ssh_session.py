@@ -9,16 +9,10 @@ import pytest
 pytest.importorskip("PyQt6")
 os.environ.setdefault("POLYGLOT_AI_DISABLE_UPDATE_CHECK", "1")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.core.ssh import SshTarget  # noqa: E402
 from polyglot_ai.ui.dialogs.ssh_dialog import SshConnectDialog  # noqa: E402
 from polyglot_ai.ui.panels.terminal_panel import TerminalPanel  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 class _FakePty:

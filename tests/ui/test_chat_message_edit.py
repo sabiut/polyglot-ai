@@ -6,14 +6,9 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtWidgets import QApplication, QPushButton  # noqa: E402
+from PyQt6.QtWidgets import QPushButton  # noqa: E402
 
 from polyglot_ai.ui.panels.chat_message import ChatMessage  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 def _buttons(widget: ChatMessage) -> dict[str, QPushButton]:

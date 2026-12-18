@@ -420,13 +420,17 @@ async def test_saying_yes_installs_the_cli_and_goes_on_to_sign_in(qtbot, monkeyp
 
     def login():
         state["logins"] += 1
-        return True
+        return ""
 
     monkeypatch.setattr(gemini_oauth, "install_cli", install)
     monkeypatch.setattr(
         gemini_oauth.GeminiOAuthClient, "is_cli_available", staticmethod(lambda: state["installed"])
     )
-    monkeypatch.setattr(gemini_oauth.GeminiOAuthClient, "run_login", staticmethod(login))
+    monkeypatch.setattr(gemini_oauth, "_status", lambda: (False, ""))
+    monkeypatch.setattr(
+        gemini_oauth.GeminiOAuthClient, "connect_account", staticmethod(lambda: None)
+    )
+    monkeypatch.setattr(gemini_oauth.GeminiOAuthClient, "browser_login", staticmethod(login))
     dialog = _dialog(qtbot)
     asked = []
     dialog._confirm_antigravity_install = lambda: asked.append(True) or True
@@ -477,7 +481,7 @@ class _SlowSignIn:
         def login():
             self.logins += 1
             self.browser_done.wait(5)
-            return succeeds
+            return "" if succeeds else None
 
         async def check_health(client, *a, **kw):
             self.checks += 1
@@ -486,7 +490,9 @@ class _SlowSignIn:
 
         client = gemini_oauth.GeminiOAuthClient
         monkeypatch.setattr(client, "is_cli_available", staticmethod(lambda: True))
-        monkeypatch.setattr(client, "run_login", staticmethod(login))
+        monkeypatch.setattr(gemini_oauth, "_status", lambda: (False, ""))
+        monkeypatch.setattr(client, "connect_account", staticmethod(lambda: None))
+        monkeypatch.setattr(client, "browser_login", staticmethod(login))
         monkeypatch.setattr(client, "check_health", check_health)
 
 

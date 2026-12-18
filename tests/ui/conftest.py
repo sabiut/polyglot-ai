@@ -3,8 +3,13 @@
 These tests spin up real ``QWidget`` instances against an offscreen
 Qt platform so we can exercise the panel + dialog wiring without a
 display. The key constraint: every test that creates a widget MUST
-use the ``qtbot`` fixture from pytest-qt, which owns the
+use the ``qtbot`` (or ``qapp``) fixture from pytest-qt, which owns the
 ``QApplication`` lifecycle and guarantees cleanup.
+
+Do not give a test module a ``qapp`` fixture of its own. One that makes
+an application lets it go when the module ends, and Qt deletes every
+object made under it. Whatever ran next then failed or passed depending
+on which module had gone first.
 
 A fresh ``TaskManager`` backed by a temp-file ``TaskStore`` is
 provided per-test so store rows don't leak between cases.

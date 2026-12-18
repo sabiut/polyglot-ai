@@ -11,16 +11,10 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.ui.panels.chat_panel import ChatPanel  # noqa: E402
 from polyglot_ai.ui.panels.editor_tab import EditorTab  # noqa: E402
 from polyglot_ai.ui.panels.terminal_panel import TerminalPanel  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 class _Settings:

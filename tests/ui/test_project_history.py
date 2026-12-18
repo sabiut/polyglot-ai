@@ -13,15 +13,9 @@ pytest.importorskip("PyQt6")
 os.environ.setdefault("POLYGLOT_AI_DISABLE_UPDATE_CHECK", "1")
 
 from PyQt6.QtCore import Qt  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.core.database import Database  # noqa: E402
 from polyglot_ai.ui.panels.chat_panel import ChatPanel  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 @pytest.fixture

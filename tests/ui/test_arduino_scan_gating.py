@@ -11,14 +11,8 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.ui.panels.arduino_panel import ArduinoPanel  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 @pytest.fixture

@@ -25,7 +25,7 @@ import pytest
 pytest.importorskip("PyQt6")
 yaml = pytest.importorskip("yaml")
 
-from PyQt6.QtWidgets import QApplication, QDialogButtonBox  # noqa: E402
+from PyQt6.QtWidgets import QDialogButtonBox  # noqa: E402
 
 from polyglot_ai.core.arduino.boards import Language  # noqa: E402
 from polyglot_ai.core.arduino.starters import list_starters  # noqa: E402
@@ -33,12 +33,6 @@ from polyglot_ai.ui.dialogs.arduino_change_dialog import (  # noqa: E402
     ArduinoChangeDialog,
     ChangeResult,
 )
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
 
 
 class TestExistingTab:

@@ -20,11 +20,6 @@ from PyQt6.QtWidgets import QApplication, QWidget  # noqa: E402
 from polyglot_ai.ui.thread_bridge import call_on_gui, run_in_thread  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
-
-
 def _pump_until(pred, timeout_s: float = 3.0) -> bool:
     app = QApplication.instance()
     deadline = time.monotonic() + timeout_s
@@ -100,3 +95,38 @@ def test_call_on_gui_runs_inline_on_gui_thread(qapp):
     seen = []
     call_on_gui(lambda: seen.append(1))
     assert seen == [1]  # no event-loop round trip needed
+
+
+def test_a_result_still_arrives_after_the_application_was_replaced(qapp):
+    """Qt deletes the object the results travel through along with its application.
+
+    Each test module used to make an application of its own, so whichever
+    ran after the first one's had gone lost every background result:
+    "wrapped C/C++ object of type _GuiInvoker has been deleted".
+    """
+    from PyQt6 import sip
+
+    from polyglot_ai.ui import thread_bridge
+
+    sip.delete(thread_bridge._get_invoker())  # what the application's end does to it
+
+    seen = []
+    run_in_thread(lambda: "after", seen.append)
+    assert _pump_until(lambda: seen == ["after"])
+    assert not sip.isdeleted(thread_bridge._get_invoker())
+
+
+def test_call_on_gui_skips_a_deleted_owner(qapp):
+    from PyQt6 import sip
+
+    owner, seen = QWidget(), []
+    worker = threading.Thread(target=lambda: call_on_gui(lambda: seen.append(1), owner=owner))
+    worker.start()
+    worker.join()
+    sip.delete(owner)  # gone before the call's turn comes
+    _pump_until(lambda: False, timeout_s=0.2)
+    assert seen == []
+
+    kept = QWidget()
+    call_on_gui(lambda: seen.append(2), owner=kept)
+    assert seen == [2]

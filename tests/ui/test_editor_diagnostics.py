@@ -17,11 +17,6 @@ from polyglot_ai.ui.panels.editor_panel import EditorPanel  # noqa: E402
 from polyglot_ai.ui.panels.editor_tab import EditorTab  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
-
-
 def _pump_until(pred, timeout_s=4.0):
     app = QApplication.instance()
     deadline = time.monotonic() + timeout_s

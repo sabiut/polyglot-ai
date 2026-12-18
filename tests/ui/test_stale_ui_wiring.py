@@ -14,18 +14,12 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.core.bridge import EventBus  # noqa: E402
 from polyglot_ai.core.indexer import ProjectIndexer  # noqa: E402
 from polyglot_ai.startup.ui_wiring import wire_changeset_events  # noqa: E402
 from polyglot_ai.ui.panels.changeset_panel import ChangesetPanel  # noqa: E402
 from polyglot_ai.ui.panels.editor_panel import EditorPanel  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 class TestReloadFromDisk:

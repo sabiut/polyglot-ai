@@ -13,16 +13,10 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from PyQt6.Qsci import QsciLexerCPP  # noqa: E402
 
 from polyglot_ai.ui.panels.editor_tab import LEXER_MAP  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 class TestArduinoLexerMapping:

@@ -26,18 +26,12 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.ui.dialogs.arduino_change_dialog import ArduinoChangeDialog  # noqa: E402
 from polyglot_ai.ui.panels.arduino_panel import (  # noqa: E402
     _ReadOnlyCodeView,
     _StepCard,
 )
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 def _balanced_braces(qss: str) -> bool:

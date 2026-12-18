@@ -9,15 +9,9 @@ import pytest
 pytest.importorskip("PyQt6")
 os.environ.setdefault("POLYGLOT_AI_DISABLE_UPDATE_CHECK", "1")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.ui.main_window import MainWindow  # noqa: E402
 from polyglot_ai.ui.widgets.activity_bar import ActivityBar  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 def test_activity_bar_has_no_video_entry(qapp):

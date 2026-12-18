@@ -38,6 +38,17 @@ class _GuiInvoker(QObject):
             logger.exception("GUI-thread callback failed")
 
 
+def _widget_alive(owner: QObject | None) -> bool:
+    if owner is None:
+        return True
+    try:
+        from PyQt6 import sip
+
+        return not sip.isdeleted(owner)
+    except Exception:
+        return True
+
+
 _invoker: _GuiInvoker | None = None
 _invoker_lock = threading.Lock()
 
@@ -45,7 +56,11 @@ _invoker_lock = threading.Lock()
 def _get_invoker() -> _GuiInvoker:
     global _invoker
     with _invoker_lock:
-        if _invoker is None:
+        # Qt deletes every QObject when its application goes, and a new
+        # application may follow (each test module used to make its own).
+        # The Python object outlives that and raises on first use, so
+        # every later background result was lost: make a new one instead.
+        if _invoker is None or not _widget_alive(_invoker):
             inv = _GuiInvoker()
             app = QApplication.instance()
             # Created lazily, possibly from a worker thread — park it on
@@ -56,24 +71,24 @@ def _get_invoker() -> _GuiInvoker:
         return _invoker
 
 
-def call_on_gui(fn: Callable[[], None]) -> None:
-    """Run ``fn`` on the GUI thread — inline if already there."""
+def call_on_gui(fn: Callable[[], None], *, owner: QObject | None = None) -> None:
+    """Run ``fn`` on the GUI thread — inline if already there.
+
+    With ``owner``, ``fn`` is skipped if that object has been destroyed
+    by the time its turn comes.
+    """
     inv = _get_invoker()
+    if owner is not None:
+        wanted = fn
+
+        def fn() -> None:
+            if _widget_alive(owner):
+                wanted()
+
     if QThread.currentThread() is inv.thread():
         fn()
     else:
         inv._call.emit(fn)
-
-
-def _widget_alive(owner: QObject | None) -> bool:
-    if owner is None:
-        return True
-    try:
-        from PyQt6 import sip
-
-        return not sip.isdeleted(owner)
-    except Exception:
-        return True
 
 
 def run_in_thread(

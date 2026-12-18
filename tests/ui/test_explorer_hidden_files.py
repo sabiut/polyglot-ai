@@ -20,11 +20,6 @@ from polyglot_ai.core.settings import DEFAULTS  # noqa: E402
 from polyglot_ai.ui.panels.file_explorer import FileExplorer  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
-
-
 def _visible_names(explorer: FileExplorer, project) -> set[str]:
     """Top-level entry names the proxy exposes under the project root.
 

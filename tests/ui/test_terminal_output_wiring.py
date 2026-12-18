@@ -12,16 +12,10 @@ import pytest
 
 pytest.importorskip("PyQt6")
 
-from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from polyglot_ai.core import panel_state  # noqa: E402
 from polyglot_ai.core.terminal.emulator import TerminalEmulator  # noqa: E402
 from polyglot_ai.ui.panels.terminal_panel import TerminalPanel  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
 
 
 def _visible(panel: TerminalPanel) -> list[str]:

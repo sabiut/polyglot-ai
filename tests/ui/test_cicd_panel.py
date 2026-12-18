@@ -22,11 +22,6 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 from polyglot_ai.ui.panels.cicd_panel import CICDPanel  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    yield QApplication.instance() or QApplication([])
-
-
 def _wait_for_status(panel: CICDPanel, timeout_ms: int = 5000) -> str:
     """Pump the event loop until the off-thread refresh reports back.
 
