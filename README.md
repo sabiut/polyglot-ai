@@ -1,12 +1,49 @@
 # Polyglot AI
 
-AI-powered coding assistant for Linux — multi-provider desktop IDE with OpenAI, Anthropic, Google, and DeepSeek support.
+Polyglot AI is a Linux desktop IDE for working on code and infrastructure. Ask Claude to review a diff, switch to Gemini or ChatGPT for a second opinion, and inspect the AWS resources your code runs on without leaving the project.
+
+[Install](#install) · [Connect and switch providers](#connect-and-switch-ai-providers) · [Explore AWS](#aws-panel) · [User guide](https://sabiut.github.io/polyglot-ai/) · [Releases](https://github.com/sabiut/polyglot-ai/releases)
 
 ![Polyglot AI Screenshot](docs/images/screenshot.png)
 
+## Connect and switch AI providers
+
+Open **Settings → Accounts** (`Ctrl+,`). You can connect several providers at once. An API key is optional when you sign in with a supported account.
+
+| Provider | Account sign-in | API key entry |
+| --- | --- | --- |
+| OpenAI | **Sign in with ChatGPT** → **OpenAI (Subscription)**. Requires Node.js and `npx`. | OpenAI |
+| Anthropic | **Sign in with Claude** → **Claude (Subscription)**. Requires a recent Claude Code CLI. | Anthropic |
+| Google | **Sign in with Google** → **Gemini (Google account)**. Settings can install the Antigravity CLI (`agy`) on Linux. | Google (Gemini) |
+| DeepSeek | API key only | DeepSeek |
+
+1. Sign in, or paste a key under **API Keys (Pay-as-you-go)** and click **Save Changes**. **Connection Status → Check** sends a short test message and may use credits.
+2. In Chat, press `Ctrl+Alt+M` and select a provider and model. Check the **API key** or **Subscription** label when the same model appears twice.
+3. To switch, open the picker again before your next message. The conversation continues, so the new provider can receive earlier messages and selected project context. Choose **+ New** for a separate conversation.
+
+**Changing Google accounts (from 0.18.36)?** Choose **Use a different account…** in Settings. This signs Antigravity out across the computer, including the terminal. **Disconnect** only stops Polyglot AI from using that sign-in.
+
+See [account setup and CLI requirements](#configuration) and [model selection](wiki/Chat.md#providers-and-models).
+
+## AWS panel
+
+Open **View → AWS** (`Ctrl+Shift+W`). Polyglot uses your installed AWS CLI. Choose a profile and region, check the displayed account ID and role, then select a resource to see its summary and CLI output.
+
+| Task | What you can do |
+| --- | --- |
+| Investigate an incident | See firing CloudWatch alarms first, inspect target health, and read the last hour of Lambda logs. |
+| Work with compute | Connect to EC2 over SSH or Session Manager, inspect ECS deployments, browse ECR images, or add an EKS cluster to kubeconfig. |
+| Inspect data and networking | Browse S3, open RDS in the Database panel, inspect DynamoDB, and trace subnets, load balancers and security groups. |
+| Review changes | Inspect CloudFormation stack status, SQS queues and SNS topics. Review confirmations before invoking Lambda, rebooting an EC2 instance or creating an RDS snapshot. |
+
+For a read-only investigation, select a Lambda function and right-click **Tail logs (last hour)**. When the logs appear, choose **Send details to AI**. Review the draft before sending. For example, ask *“Group these errors by cause. Which one should I investigate first?”*
+
+Chat can also query AWS directly. Routine listing and log reads can run without a prompt. Changes, destructive actions and sensitive reads require approval in normal chat. Review the target and command carefully. [AWS setup, all 17 resource types, approvals and redaction](wiki/AWS.md)
+
 ## Features
 
-### Core
+### Core capabilities
+
 - **Multi-provider AI chat** — OpenAI, Anthropic (Claude), Google (Gemini), DeepSeek with streaming responses
 - **Integrated code editor** — Syntax highlighting via QScintilla, multi-tab editing
 - **Multi-folder explorer** — add extra folders beside the project (File → Add Folder to Explorer…), each with its own collapsible tree; dotfiles shown by default with a one-click toggle
@@ -17,7 +54,7 @@ AI-powered coding assistant for Linux — multi-provider desktop IDE with OpenAI
 - **Command palette** — Quick actions with Ctrl+Shift+P
 - **Plan mode** — Structured step-by-step development plans
 - **Prompt templates** — Built-in templates for code review, debugging, refactoring
-- **RAG indexing** — TF-IDF project indexer for context-aware responses
+- **Project context** — search related code and use local MiniLM embeddings in Deep mode
 - **Inline completions** — AI-powered code suggestions
 - **Token usage dashboard** — Track costs across providers
 - **Session restore & branching** — Save workspace state, fork conversations
@@ -48,7 +85,8 @@ AI-powered coding assistant for Linux — multi-provider desktop IDE with OpenAI
 - **CI/CD panel** — GitHub Actions workflow runs, job status, live log streaming
 - **Docker panel** — Containers, images, logs, start/stop/restart/remove with approval
 - **Kubernetes panel** — Pods, deployments, services, logs, scale/delete/apply with approval
-- **AWS panel** — EC2, Lambda, ECS, EKS, ECR, S3, RDS, DynamoDB, VPCs, subnets, load balancers, target groups, security groups, SQS, SNS, CloudFormation and CloudWatch alarms at a glance via your own `aws` CLI, with readable details and one-click AWS Console links; CloudWatch log tail, invoke/start/stop with confirmation, connect to EC2 over SSH or Session Manager in the terminal, and AI tools that run read-only calls freely and gate anything mutating behind approval
+- **[AWS panel](#aws-panel)** — browse 17 resource types, inspect logs and connect to instances or databases using your AWS CLI profile.
+
 - **Database panel** — Direct PostgreSQL / MySQL / MariaDB / SQL Server / Oracle / SQLite connections (including Amazon RDS and Aurora, through an SSH or Session Manager tunnel if needed) with schema explorer and SQL runner
 
 ### MCP (Model Context Protocol)
@@ -59,7 +97,7 @@ AI-powered coding assistant for Linux — multi-provider desktop IDE with OpenAI
 
 ## Documentation
 
-Full documentation is available on the **[Polyglot AI Wiki](https://github.com/sabiut/polyglot-ai/wiki)** — getting started, chat, workflows, MCP servers, review, DevOps panels, settings, and more.
+Browse the [searchable guide](https://sabiut.github.io/polyglot-ai/) or the [GitHub Wiki](https://github.com/sabiut/polyglot-ai/wiki). Start with [Getting Started](wiki/Getting-Started.md), [Chat](wiki/Chat.md), [AWS](wiki/AWS.md) or [Troubleshooting](wiki/Troubleshooting-FAQ.md).
 
 ## Install
 
@@ -137,56 +175,15 @@ auto-activates on `cd` thanks to the included `.envrc`.
 
 ## Configuration
 
-1. Launch the app and open **Settings** (gear icon)
-2. Add your API key for at least one provider:
-   - OpenAI API key
-   - Anthropic API key
-   - Google AI API key
-   - DeepSeek API key
-3. Or sign in with your existing subscription (OpenAI/Claude) or Google account (Gemini)
+### Account setup
 
-For Claude subscription chat, install an up-to-date Claude Code CLI and use
-**Sign in with Claude**. Select **Claude (Subscription)** in the model picker;
-it lists the models your plan includes. Replies stream in as they are written.
-Plan mode, Agent mode, web search and the file, shell and git tools all work
-on this route: Claude Code is shown Polyglot's tools but runs none of them.
-When the model asks for one, Polyglot runs it itself, with the same approvals
-as for any other model, and Claude Code's own tools, settings, skills and MCP
-servers stay switched off. Image attachments are the one thing this route
-can't take; for those, select the separately billed **Anthropic** API-key
-entry. Disconnecting in Polyglot leaves Claude Code signed in.
+[Choose a provider](#connect-and-switch-ai-providers) and check the model's capability labels. Claude and Gemini account sign-ins support Plan, Agent, web search, file, shell and Git tools. For images, select a model marked **Vision**. API-key usage is billed separately from account access.
 
-For Gemini on a Google account (free, Google AI Plus, Pro or Ultra), use
-**Sign in with Google**. It runs through Google's Antigravity CLI; if that isn't
-installed the button offers to install it for you: it downloads Google's
-install script in full over HTTPS, checks the file format, then runs it.
-For manual installation, follow the [terminal instructions](wiki/Troubleshooting-FAQ.md#sign-in-with-google-says-the-antigravity-cli-is-not-found).
-Select **Gemini (Google account)** in the model
-picker. Plan mode, Agent mode, web search and the file, shell and git tools work
-on this route too; image attachments are the one thing it can't take. The CLI
-runs in a sandbox, which needs Bubblewrap and
-xdg-dbus-proxy. The `.deb` and `.rpm` packages install both; with the AppImage
-or a pip install, add them yourself (`sudo apt install bubblewrap xdg-dbus-proxy`
-on Debian or Ubuntu).
+Gemini account chat on Linux needs **Bubblewrap** and **xdg-dbus-proxy**. The `.deb` and `.rpm` packages install both. For AppImage or pip installs on Debian or Ubuntu, run `sudo apt install bubblewrap xdg-dbus-proxy`. See [Google sign-in troubleshooting](wiki/Troubleshooting-FAQ.md#sign-in-with-google-says-the-antigravity-cli-is-not-found) and [how the CLI sandbox works](wiki/Settings-and-Shortcuts.md#cli-access-and-privacy).
 
-What the sandboxed CLI can reach: Google over the network, the desktop keyring
-through a filtered proxy (that is where your Google sign-in is held), and one
-read-only marker file from `~/.gemini` that tells it a sign-in exists. It gets a
-temporary home, no project folder, and nothing from your real home that it can
-write to. Tool permissions are denied, Polyglot's own tools included: the CLI is
-only told that they exist (by a listing on a local port, open for the length of
-the request and answering only that request's token). When the model asks for
-one, the CLI refuses as it refuses everything else; Polyglot reads the refused
-request from the CLI's output, stops the CLI, and runs the tool itself with the
-same approvals as for any other model. Because its home is temporary, chats sent
-this way are not added to Antigravity's own history (`agy conversations list`),
-and the CLI's logs and cache for the run are discarded when it exits. Google
-still receives the conversation, as with any provider.
+If a signed-in provider disconnects, the picker can show **Select model**. Choose the replacement yourself. **Refresh models** requests a fresh model list without sending a chat message.
 
-Hidden-model records are kept per Google account. The account is read from
-`agy login --status`; only a hash of the address is stored. If your system
-cannot start the sandbox, use the Google API-key entry. That entry also
-supports tool calls and images.
+### Project context
 
 **Settings → AI → Project context** controls automatic source selection.
 Use Smart for normal work, Minimal for the editor, Deep for related modules
@@ -197,10 +194,7 @@ Search continues while the neural index builds in the background. Click **Contex
 to inspect the previous request's estimated input and files. With a draft
 in the input, expand the details to preview automatic context locally.
 
-**Settings → Accounts → Connection Status** shows every provider that is set
-up, the plan and how many models the account has, and a **Check** button that
-signs in and sends one short test message, so "signed in" and "chat works" are
-reported separately.
+See [Chat](wiki/Chat.md) for context controls, model capabilities and workflows.
 
 ## Requirements
 

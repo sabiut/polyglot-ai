@@ -336,15 +336,14 @@ def _tokens_in(usage: dict) -> int:
 async def _feed(stdin, data) -> None:
     """Write the prompt to the CLI and close its input.
 
-    ``data`` is the prompt, or a future that becomes it: a CLI started
-    ahead of time waits here, input open, until there is one.
+    Gemini writes synchronously with its sign-in check and signals
+    when the pipe can be drained. Claude supplies the prompt directly.
     """
     try:
-        if not isinstance(data, (bytes, bytearray)):
-            data = await data
-        # Handed over at once (it is buffered, not sent, at this point);
-        # only waiting for the pipe to empty is left to the event loop.
-        stdin.write(data)
+        if isinstance(data, (bytes, bytearray)):
+            stdin.write(data)
+        else:
+            await data
         await stdin.drain()
     except (BrokenPipeError, ConnectionResetError):
         pass  # the CLI exited early; its exit status says why
@@ -373,7 +372,7 @@ async def _cli_events(
     an error) or the CLI goes quiet for ``idle_timeout`` seconds.
     ``env`` replaces the inherited environment when given. The CLI runs
     in ``folder``, or in an empty one of its own. ``data`` may be a
-    future for a prompt not written yet (see :func:`_feed`), and
+    signal that the prompt was written (see :func:`_feed`), and
     ``started`` is called with the process once it exists.
     """
     own = tempfile.TemporaryDirectory() if folder is None else contextlib.nullcontext(folder)

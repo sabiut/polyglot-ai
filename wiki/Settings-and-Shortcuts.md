@@ -2,11 +2,7 @@
 
 ## Settings dialog
 
-Open with `Ctrl+,`. Settings are persisted in the app's local database
-and take effect immediately.
-
-The dialog has five sections: **Accounts**, **Editor**, **AI**,
-**Terminal**, and **MCP Servers**.
+Open with `Ctrl+,`. Choose **Accounts**, **Editor**, **Panels**, **AI**, **Terminal** or **MCP Servers**. Click **Save Changes** to keep edited settings and keys. Signing in or disconnecting takes effect immediately.
 
 ### Sections
 
@@ -18,29 +14,14 @@ accepted, and does a model answer a one-line message. A key that is
 valid but has no credit shows **⚠ No credit**, not a tick; hover the
 result for what to do.
 
-OpenAI and Anthropic also offer subscription sign-in (works with
-ChatGPT Plus/Pro/Business/Enterprise and Claude Pro/Max/Team plans).
-After you sign in, the app checks that a model answers and says so
-("Signed in ✓ · chat works"), or says what is in the way (plan limit
-reached, no model access).
+You can keep multiple accounts and API keys connected. Choose **Sign in with ChatGPT**, **Sign in with Claude** or **Sign in with Google**. After sign-in, Polyglot sends a short test message to check model access. See [provider setup](Getting-Started#set-up-an-ai-provider) and [switching models in Chat](Chat#switching-model-mid-conversation).
 
-**Sign in with Google** connects Gemini on a Google account (free,
-Google AI Plus, Pro or Ultra) through Google's Antigravity CLI (`agy`),
-which has to be installed first; when it isn't, the button asks
-whether to install it and shows the command if you'd rather run it
-yourself. Google moved personal accounts from the Gemini CLI to
-Antigravity in June 2026, so that is the tool used. Like the Claude
-sign-in it can use Plan, Agent and web search, and can't be sent
-images. **Disconnect** stops Polyglot AI using
-the sign-in and leaves Antigravity itself signed in. While a sign-in is
-under way (installing the CLI, the browser step, the chat check) the
-sign-in button stays disabled; it comes back with the result.
+**Google accounts (from 0.18.36).** The card shows the account address when Antigravity supplies it. **Disconnect** stops Polyglot from using the session. **Use a different account…** signs the Antigravity CLI out everywhere on the computer, including in the terminal. Confirm the address first. If it changes during confirmation, Polyglot asks again. A failed status check stops the switch. [Troubleshoot Google account switching](Troubleshooting-FAQ#how-do-i-sign-in-to-gemini-with-a-different-google-account).
 
 **Connection Status**, at the top of the page, lists every provider
 that is set up with its plan, how many models the account has, and a
 **Check** button (or **Check all**). A check sends one short test
-message, which on an API key is billed like any other request (a
-fraction of a cent). The result is one of:
+message, which on an API key is billed like any other request. The result is one of:
 
 - **Chat working** — signed in and a model replied.
 - **Signed in, but chat fails** — with the reason: no credit, plan
@@ -54,6 +35,18 @@ sign-in or another plan starts with nothing hidden. **Refresh models**
 asks every provider again which models your account has and offers the
 hidden ones again, without sending a chat message. Use it after
 changing plan.
+
+#### CLI access and privacy
+
+- **ChatGPT** uses Codex login through Node.js and `npx`.
+- **Claude** uses a recent Claude Code CLI. Disconnecting in Polyglot leaves Claude Code signed in.
+- **Gemini** uses Antigravity (`agy`). Settings offers to download and run the installer with your approval. See [manual installation](Troubleshooting-FAQ#sign-in-with-google-says-the-antigravity-cli-is-not-found).
+
+Gemini account chat runs in a Linux sandbox. The `.deb` and `.rpm` packages install Bubblewrap and xdg-dbus-proxy. For AppImage or pip installations on Debian or Ubuntu, run `sudo apt install bubblewrap xdg-dbus-proxy`.
+
+Antigravity gets a temporary home, filtered keyring access and a read-only sign-in marker. It can reach Google over the network. Polyglot discards the temporary home, logs and cache when the process exits. Google still receives the chat request. Settings displays the account address and keeps a fingerprint for model availability.
+
+For Claude and Gemini account chat, Polyglot handles tool requests and approvals. The CLIs cannot run project tools directly. These connections support Plan, Agent and web search. Select a **Vision** model through an API key for image attachments.
 
 #### Editor
 - **Theme** — Dark / Light. A toggle is also available in the View menu.
@@ -139,6 +132,7 @@ shows token spend, backed by the usage table in the main app DB.
 | `Ctrl+Shift+D` | Database |
 | `Ctrl+Shift+K` | Docker |
 | `Ctrl+Shift+8` | Kubernetes |
+| `Ctrl+Shift+W` | [AWS](AWS) |
 | `Ctrl+Shift+T` | Tests |
 | `Ctrl+Shift+I` | CI/CD inspector |
 | `Ctrl+Shift+A` | Toggle AI chat |

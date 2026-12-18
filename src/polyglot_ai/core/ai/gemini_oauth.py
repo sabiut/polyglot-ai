@@ -86,6 +86,7 @@ _IDLE_TIMEOUT = 180
 _STATUS_TIMEOUT = 10
 _MODELS_TIMEOUT = 30
 _LOGIN_TIMEOUT = 300
+_LOGOUT_TIMEOUT = 30
 
 # Every kind of action Antigravity's permission rules know. Deny rules
 # win over allow and ask rules and apply in every mode.
@@ -285,20 +286,23 @@ def install_cli() -> tuple[bool, str]:
     return False, f"The installer failed: {said or f'exit code {code}'}"
 
 
-def _sign_in() -> tuple[bool, str]:
+class StatusUnavailable(Exception):
+    """The CLI could not establish whether anyone is signed in."""
+
+
+def _status() -> tuple[bool | None, str]:
     """Ask Antigravity who is signed in. Blocks briefly.
 
-    Returns ``(signed in, account)``. ``account`` is a fingerprint of
-    the address on the status line ("Signed in as <address> (Google
-    OAuth)."), or ``""`` when the CLI doesn't give one. The address
-    itself is not kept: the fingerprint is enough to tell two accounts
-    apart, and it is all that reaches the availability record.
-    """
-    from polyglot_ai.core.ai import model_availability
+    The first item is None for an inconclusive check. Only an explicit
+    signed-out reply can establish that logout succeeded.
 
+    Returns ``(signed in, address)``, the address as the status line
+    gives it ("Signed in as <address> (Google OAuth).") or ``""`` when
+    the CLI doesn't give one.
+    """
     cli = _find_cli()
     if not cli:
-        return False, ""
+        return None, ""
     try:
         result = subprocess.run(
             [cli, "login", "--status"],
@@ -307,18 +311,34 @@ def _sign_in() -> tuple[bool, str]:
             cwd=tempfile.gettempdir(),
             env=_env(),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError):
         logger.warning("Could not check the Antigravity sign-in")
-        return False, ""
+        return None, ""
     if result.returncode != 0:
-        return False, ""
+        message = (result.stdout or b"") + b"\n" + (result.stderr or b"")
+        if result.returncode == 1 and re.search(
+            rb"(?im)^\s*(?:error:\s*)?not signed in(?:[.;]|\s*$)", message
+        ):
+            return False, ""
+        return None, ""
     found = _ADDRESS.search(result.stdout.decode(errors="replace"))
-    who = model_availability.fingerprint("antigravity", found.group(0).lower()) if found else ""
-    return True, who
+    return True, (found.group(0).lower() if found else "")
 
 
-def _signed_in() -> bool:
-    return _sign_in()[0]
+def _sign_in() -> tuple[bool, str]:
+    """Ask Antigravity who is signed in. Blocks briefly.
+
+    Returns ``(signed in, account)``. ``account`` is a fingerprint of
+    the address on the status line, or ``""`` when the CLI doesn't give
+    one. The address itself is not kept: the fingerprint is enough to
+    tell two accounts apart, and it is all that reaches the
+    availability record.
+    """
+    from polyglot_ai.core.ai import model_availability
+
+    signed_in, address = _status()
+    who = model_availability.fingerprint("antigravity", address) if address else ""
+    return bool(signed_in), who
 
 
 def _parse_models(text: str) -> list[tuple[str, str]]:
@@ -742,8 +762,7 @@ class _Run:
         self._events = _cli_events(
             sys.executable,
             ("-I", "-S", str(launcher), self._cli, *args),
-            # Written to the CLI when there is one, and not before the
-            # CLI has been checked.
+            # Keep stdin open until events() writes the authorized prompt.
             self._prompt,
             idle_timeout=_IDLE_TIMEOUT,
             env=env,
@@ -775,7 +794,7 @@ class _Run:
         raises if the prompt must not go to this CLI after all:
         starting takes seconds, and the sign-in can end or change in
         them. Nothing is awaited between that call and the prompt being
-        handed to the writer, which writes it on the loop's next turn.
+        written to the pipe buffer.
         Closing this, or leaving it early, stops the CLI.
         """
         try:
@@ -784,8 +803,11 @@ class _Run:
             if not self._prompt.done():
                 if allowed is not None:
                     allowed(self)
-                self._prompt.set_result(data)
-                # Let it be written before anything more is read.
+                # A queued logout must not run between authorization and write.
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self._process.stdin.write(data)
+                self._prompt.set_result(None)
+                # Let the feeder drain and close stdin alongside the reader.
                 await asyncio.sleep(0)
             if self._first is not None:
                 yield self._first
@@ -963,25 +985,82 @@ class GeminiOAuthClient(AIProvider):
         return _find_cli() is not None
 
     @staticmethod
+    def signed_in_account(*, connected_only: bool = False) -> str | None:
+        """Return the address, "" for unnamed, or None for signed out.
+
+        A failed check raises StatusUnavailable. The address is for display
+        only and is never kept on the provider or written to disk.
+        """
+        if connected_only and _DISABLED.exists():
+            return None
+        if not GeminiOAuthClient.is_cli_available():
+            return None
+        signed_in, address = _status()
+        if signed_in is None:
+            raise StatusUnavailable
+        return address if signed_in else None
+
+    @staticmethod
+    def browser_login() -> str | None:
+        """Start an explicit browser login and report the resulting account."""
+        cli = _find_cli()
+        if not cli:
+            return None
+        try:
+            subprocess.run(
+                [cli, "login"],
+                timeout=_LOGIN_TIMEOUT,
+                check=True,
+                cwd=tempfile.gettempdir(),
+                env=_env(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return GeminiOAuthClient.signed_in_account()
+
+    @staticmethod
+    def connect_account() -> None:
+        """Allow this app to use a verified sign-in."""
+        _forget_refusals()
+        _DISABLED.unlink(missing_ok=True)
+
+    @staticmethod
     def run_login() -> bool:
-        """Sign in through Antigravity (opens the browser). Blocks until done."""
+        """Connect the current sign-in or start a browser login. Blocks."""
+        try:
+            account = GeminiOAuthClient.signed_in_account()
+            if account is None and GeminiOAuthClient.browser_login() is None:
+                return False
+            GeminiOAuthClient.connect_account()
+            return True
+        except (OSError, StatusUnavailable):
+            return False
+
+    @staticmethod
+    def sign_out_of_cli() -> bool:
+        """Sign Antigravity itself out, to sign in as another account. Blocks.
+
+        Unlike :meth:`logout` this is not only this app letting go: it
+        runs ``agy logout``, so the terminal is signed out as well.
+        True when nobody is signed in afterwards, whatever the command
+        said: one that fails or asks a question leaves the sign-in in
+        place, and the next sign-in would quietly be the same account.
+        """
         cli = _find_cli()
         if not cli:
             return False
         try:
-            if not _signed_in():
-                subprocess.run(
-                    [cli, "login"],
-                    timeout=_LOGIN_TIMEOUT,
-                    check=True,
-                    cwd=tempfile.gettempdir(),
-                    env=_env(),
-                )
-            _forget_refusals()
-            _DISABLED.unlink(missing_ok=True)
-            return _signed_in()
+            subprocess.run(
+                [cli, "logout"],
+                stdin=subprocess.DEVNULL,  # a question is refused, not waited on
+                capture_output=True,
+                timeout=_LOGOUT_TIMEOUT,
+                cwd=tempfile.gettempdir(),
+                env=_env(),
+            )
         except (OSError, subprocess.SubprocessError):
-            return False
+            logger.warning("Could not run the Antigravity sign-out")
+        return _status()[0] is False
 
     async def test_connection(self) -> tuple[bool, str]:
         """Is a Google account signed in to Antigravity? (No chat request.)"""

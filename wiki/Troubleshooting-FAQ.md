@@ -98,8 +98,7 @@ Or call the venv's Python directly: `.venv/bin/python -m polyglot_ai`.
 
 ### Chat shows "No providers configured"
 
-Open **Settings → Accounts** and set an API key for at least one
-provider. Click **Test**.
+Open **Settings → Accounts**. Sign in with ChatGPT, Claude or Google, or enter an API key for OpenAI, Anthropic, Google or DeepSeek and click **Save Changes**. Open the model picker with `Ctrl+Alt+M`. See [provider setup](Getting-Started#set-up-an-ai-provider).
 
 ### Signed in, but chat doesn't answer
 
@@ -195,6 +194,31 @@ Where the time of a reply went is in the log
 reply starting `Google sign-in (model):`. It
 says when the CLI was ready, when the first output came, and whether
 the CLI went quiet or had to retry.
+
+### How do I sign in to Gemini with a different Google account?
+
+In **Settings → Accounts**, on the **Google Account (Gemini)** card,
+press **Use a different account…** *(from 0.18.36)*. It signs the
+Antigravity CLI out and opens your browser, where you choose the
+account. The card then shows "Account: …" with the new address.
+
+Disconnect followed by Sign in with Google does not change the account
+by itself: Disconnect only stops Polyglot AI using the sign-in, and
+Antigravity stays signed in. Sign in with Google now asks which you
+want when it finds Antigravity signed in.
+
+If the account changes while the question is open, Settings asks you to
+confirm the new account. A failed status check stops the switch.
+
+If the card says **Could not sign out of Antigravity**, check
+`agy login --status` in a terminal. Only run `agy logout` if the account
+shown is the one you want to sign out everywhere. Then press **Sign in
+with Google** again. For versions before 0.18.36, disconnect in the app
+first and use the same terminal steps to switch accounts.
+
+The models offered and the ones hidden after a refusal are kept per
+account, so the list can change with the account. **Refresh models**
+asks again.
 
 ### Gemini (Google account) lists fewer models than I expected
 
@@ -318,15 +342,13 @@ by double-clicking the card.
 
 ### Is my data sent anywhere?
 
-Only the exact API requests you make to the AI provider you configured.
-Nothing else leaves your machine. There is no telemetry, analytics, or
-background upload.
+Your selected provider receives the chat request, which can include earlier messages, attachments, project context and tool results. When you [switch providers](Chat#switching-model-mid-conversation), the next request may share that history with another provider. Start a new conversation and inspect **Context** to control what goes with your next message.
+
+Connected services also make their own network requests. For example, the AWS panel calls AWS through your CLI. **Send details to AI** creates an editable draft. Chat tools can also return AWS data directly to the model. [AWS redaction](AWS#what-is-withheld-from-the-ai) masks common secrets but cannot identify every confidential value.
 
 ### Can I use a local model?
 
-Yes, via an MCP server or an OpenAI-compatible endpoint. Set the base URL
-in the OpenAI provider config to your local server (Ollama, LM Studio,
-vLLM, llama.cpp server, …).
+The built-in chat connections are OpenAI, Anthropic, Google and DeepSeek. [MCP servers](MCP-Servers) supply tools to the selected model. Deep project context uses local embeddings for retrieval while the selected chat provider generates replies.
 
 ### Can I use multiple projects at once?
 

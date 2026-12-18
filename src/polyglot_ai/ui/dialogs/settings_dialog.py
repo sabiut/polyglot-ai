@@ -141,8 +141,11 @@ class SettingsDialog(QDialog):
     oauth_status_changed = pyqtSignal(str, str)
     claude_oauth_status_changed = pyqtSignal(str, str)
     gemini_oauth_status_changed = pyqtSignal(str, str)
-    gemini_install_finished = pyqtSignal(bool, str)
     gemini_status_found = pyqtSignal(int)
+    # Which Google account Antigravity is signed in as (generation, address).
+    gemini_account_found = pyqtSignal(int, str)
+    # Each worker hands its result back to the same sign-in attempt.
+    gemini_step_finished = pyqtSignal(int, object, object)
     # A sign-in just succeeded (emitted from the sign-in thread, with
     # the provider's name): time to check that chat really works.
     subscription_signed_in = pyqtSignal(str)
@@ -171,7 +174,6 @@ class SettingsDialog(QDialog):
         self.oauth_status_changed.connect(self._set_openai_oauth_status)
         self.claude_oauth_status_changed.connect(self._set_claude_oauth_status)
         self.gemini_oauth_status_changed.connect(self._set_gemini_oauth_status)
-        self.gemini_install_finished.connect(self._on_gemini_install_finished)
         self.subscription_signed_in.connect(self._verify_subscription)
         self.sign_in_finished.connect(self._end_sign_in)
         # Providers with a sign-in under way: installing, in the browser,
@@ -179,6 +181,12 @@ class SettingsDialog(QDialog):
         self._signing_in: set[str] = set()
         self._gemini_generation = 0
         self.gemini_status_found.connect(self._apply_initial_gemini_status)
+        self.gemini_account_found.connect(self._on_gemini_account_found)
+        self.gemini_step_finished.connect(self._finish_gemini_step)
+        self.finished.connect(self._cancel_gemini_steps)
+        # The address the card shows, and the status line last set.
+        self._gemini_account_name = ""
+        self._gemini_status = ("", tc.get("text_tertiary"))
 
         # Main layout: sidebar | content
         main_layout = QHBoxLayout(self)
@@ -451,6 +459,31 @@ class SettingsDialog(QDialog):
         self._gemini_logout_btn.setEnabled(False)
         gemini_row.addWidget(self._gemini_logout_btn)
         gemini_inner.addLayout(gemini_row)
+
+        # Which account it is, and the way to another one. Disconnect
+        # alone can't do that: Antigravity stays signed in, and signing
+        # in again finds the same account without opening the browser.
+        account_row = QHBoxLayout()
+        self._gemini_account = QLabel("")
+        self._gemini_account.setStyleSheet(
+            f"font-size: {tc.FONT_SM}px; color: {tc.get('text_secondary')};"
+        )
+        self._gemini_account.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        account_row.addWidget(self._gemini_account, stretch=1)
+        self._gemini_switch_btn = QPushButton("Use a different account…")
+        self._gemini_switch_btn.setStyleSheet(
+            _BTN_OUTLINE + f"QPushButton:disabled {{ color: {tc.get('text_disabled')}; "
+            f"border-color: {tc.get('border_secondary')}; }}"
+        )
+        self._gemini_switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gemini_switch_btn.setToolTip(
+            "Sign this Google account out of Antigravity, then choose\n"
+            "another account in your browser"
+        )
+        self._gemini_switch_btn.clicked.connect(self._switch_gemini_account)
+        self._gemini_switch_btn.setEnabled(False)
+        account_row.addWidget(self._gemini_switch_btn)
+        gemini_inner.addLayout(account_row)
 
         # Shown only when the CLI is missing: the command to install it,
         # on a line of its own so it can be selected and copied.
@@ -1207,6 +1240,7 @@ class SettingsDialog(QDialog):
         if provider_name == "gemini_oauth":
             self._gemini_generation += 1
             self._gemini_logout_btn.setEnabled(False)
+            self._gemini_switch_btn.setEnabled(False)
         self._signing_in.add(provider_name)
         self._sign_in_button(provider_name).setEnabled(False)
         return True
@@ -1335,12 +1369,29 @@ class SettingsDialog(QDialog):
 
     def _set_gemini_oauth_status(self, text: str, color: str) -> None:
         try:
+            self._gemini_status = (text, color)
             self._gemini_oauth_status.setText(text)
             self._gemini_oauth_status.setStyleSheet(f"font-size: {tc.FONT_MD}px; color: {color};")
             self._gemini_oauth_btn.setEnabled("gemini_oauth" not in self._signing_in)
-            self._gemini_logout_btn.setEnabled(
-                "gemini_oauth" not in self._signing_in and text.startswith("Signed in")
-            )
+            signed_in = text.startswith("Signed in")
+            idle = "gemini_oauth" not in self._signing_in
+            self._gemini_logout_btn.setEnabled(idle and signed_in)
+            self._gemini_switch_btn.setEnabled(idle and signed_in)
+            self._show_gemini_account(signed_in)
+        except RuntimeError:
+            pass  # the dialog was closed while a check was running
+
+    def _show_gemini_account(self, signed_in: bool) -> None:
+        """Name the account under the status line, while one is in use."""
+        name = self._gemini_account_name if signed_in else ""
+        self._gemini_account.setText(f"Account: {name}" if name else "")
+
+    def _on_gemini_account_found(self, generation: int, account: str) -> None:
+        if generation != self._gemini_generation:
+            return  # asked before a sign-in or a disconnect that came since
+        self._gemini_account_name = account
+        try:
+            self._show_gemini_account(self._gemini_status[0].startswith("Signed in"))
         except RuntimeError:
             pass  # the dialog was closed while a check was running
 
@@ -1378,8 +1429,6 @@ class SettingsDialog(QDialog):
         return box.clickedButton() is install
 
     def _install_antigravity_then_sign_in(self) -> None:
-        import threading
-
         from polyglot_ai.core.ai.gemini_oauth import install_cli
 
         self._gemini_install_hint.hide()
@@ -1387,18 +1436,11 @@ class SettingsDialog(QDialog):
         self._gemini_oauth_status.setStyleSheet(
             f"font-size: {tc.FONT_MD}px; color: {tc.get('text_secondary')};"
         )
-
-        def run() -> None:
-            try:
-                installed, message = install_cli()
-                self.gemini_install_finished.emit(installed, message)
-            except RuntimeError:
-                pass  # the dialog was closed before the installer finished
-            except Exception:
-                logger.exception("Antigravity install failed")
-                self.gemini_install_finished.emit(False, "The installer failed")
-
-        threading.Thread(target=run, daemon=True, name="gemini-install").start()
+        self._run_on_worker(
+            install_cli,
+            lambda result: self._on_gemini_install_finished(*result),
+            name="gemini-install",
+        )
 
     def _on_gemini_install_finished(self, installed: bool, message: str) -> None:
         if installed:
@@ -1422,34 +1464,221 @@ class SettingsDialog(QDialog):
             self._install_antigravity_then_sign_in()
 
     def _start_gemini_login(self) -> None:
-        import threading
+        """A sign-in is under way: is Antigravity signed in already?
 
+        When it is, signing in would take that account without opening
+        the browser, so the person is asked first whether that is the
+        account they mean.
+        """
         from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
 
         self._gemini_install_hint.hide()
-        self.gemini_oauth_status_changed.emit(
-            "Signing in: finish in your browser…", tc.get("text_secondary")
+        self._gemini_oauth_status.setText("Checking Antigravity…")
+        self._gemini_oauth_status.setStyleSheet(
+            f"font-size: {tc.FONT_MD}px; color: {tc.get('text_secondary')};"
         )
+        self._run_on_worker(GeminiOAuthClient.signed_in_account, self._choose_or_login)
+
+    def _choose_or_login(self, account: str | None) -> None:
+        if account is None:
+            self._open_google_login()
+        else:
+            self._on_gemini_already_signed_in(account)
+
+    def _ask_which_google_account(self, account: str) -> str:
+        """Antigravity is signed in already: "keep" it, "switch", or "cancel"."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Sign in with Google")
+        who = f"as {account}" if account else "with a Google account"
+        box.setText(f"Antigravity is already signed in {who}.")
+        box.setInformativeText(
+            "Use this account here, or sign it out and choose another in your "
+            "browser?\n\nSigning out applies to the Antigravity CLI (agy) everywhere "
+            "on this computer, the terminal included."
+        )
+        keep = box.addButton("Use this account", QMessageBox.ButtonRole.AcceptRole)
+        switch = box.addButton("Use a different account", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(keep)
+        box.exec()
+        clicked = box.clickedButton()
+        return "keep" if clicked is keep else "switch" if clicked is switch else "cancel"
+
+    def _on_gemini_already_signed_in(self, account: str) -> None:
+        if "gemini_oauth" not in self._signing_in:
+            return
+        before = self._gemini_status
+        generation = self._gemini_generation
+        choice = self._ask_which_google_account(account)
+        if generation != self._gemini_generation:
+            return
+        if choice == "cancel":
+            self._end_sign_in("gemini_oauth")
+            self._set_gemini_oauth_status(*before)
+            if not before[0]:
+                # Pressed before the card had found the sign-in, and the
+                # press discarded that answer: look again.
+                self._check_gemini_status_in_background()
+            return
+        self._verify_google_choice(account, switch=choice == "switch")
+
+    def _confirm_google_switch(self, account: str) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Use a different Google account")
+        who = account or "this Google account"
+        box.setText(f"Sign out of {who} and sign in with another account?")
+        box.setInformativeText(
+            "This signs the Antigravity CLI (agy) out everywhere on this computer, "
+            "the terminal included, then opens your browser so you can choose the "
+            "account to use."
+        )
+        go = box.addButton("Sign out and choose", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        return box.clickedButton() is go
+
+    def _switch_gemini_account(self) -> None:
+        """Use a different account… was pressed."""
+        from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+
+        if "gemini_oauth" in self._signing_in or not GeminiOAuthClient.is_cli_available():
+            return
+        account = self._gemini_account_name
+        generation = self._gemini_generation
+        if not self._confirm_google_switch(account) or generation != self._gemini_generation:
+            return
+        if self._begin_sign_in("gemini_oauth"):
+            self._gemini_install_hint.hide()
+            self._verify_google_choice(account, switch=True)
+
+    def _cancel_gemini_steps(self) -> None:
+        # A parented dialog can be hidden but still receive queued signals.
+        self._gemini_generation += 1
+        self._signing_in.discard("gemini_oauth")
+
+    def _finish_gemini_step(self, generation: int, done, result) -> None:
+        if generation == self._gemini_generation and "gemini_oauth" in self._signing_in:
+            done(result)
+
+    def _run_on_worker(self, work, done, *, name="gemini-login") -> None:
+        """Deliver every blocking step on the GUI thread only if still current."""
+        import threading
+
+        from polyglot_ai.core.ai.gemini_oauth import StatusUnavailable
+
+        generation = self._gemini_generation
 
         def run() -> None:
+            if generation != self._gemini_generation:
+                return
             try:
-                if GeminiOAuthClient.run_login():
-                    self.gemini_oauth_status_changed.emit(
-                        "Signed in ✓ · checking chat…", tc.get("accent_success_muted")
-                    )
-                    # The chat check ends the sign-in when it is done.
-                    self.subscription_signed_in.emit("gemini_oauth")
-                else:
-                    self.gemini_oauth_status_changed.emit(
-                        "Sign-in failed or was cancelled", tc.get("accent_error")
-                    )
-                    self.sign_in_finished.emit("gemini_oauth")
+                result = work()
+                callback = done
+            except StatusUnavailable:
+                result = "Could not verify the Antigravity account. Please try again."
+                callback = self._google_login_failed
+            except Exception:
+                logger.exception("Google sign-in failed")
+                result = "Google sign-in failed"
+                callback = self._google_login_failed
+            try:
+                self.gemini_step_finished.emit(generation, callback, result)
             except RuntimeError:
-                pass  # the dialog was closed before sign-in finished
+                pass  # the dialog has been deleted
 
-        threading.Thread(target=run, daemon=True, name="gemini-login").start()
+        threading.Thread(target=run, daemon=True, name=name).start()
 
-    def _logout_gemini_oauth(self) -> None:
+    def _google_login_failed(self, message: str) -> None:
+        self._end_sign_in("gemini_oauth")
+        self._set_gemini_oauth_status(message, tc.get("accent_error"))
+
+    def _verify_google_choice(self, expected: str, *, switch: bool) -> None:
+        """The terminal may have changed accounts while the question was open."""
+        from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+
+        generation = self._gemini_generation
+
+        def sign_out() -> tuple[str | None, bool]:
+            # Disconnecting the live provider requires a GUI round trip.
+            # Check again at the global CLI boundary before running logout.
+            current = GeminiOAuthClient.signed_in_account()
+            if generation != self._gemini_generation or current != expected:
+                return current, False
+            return current, GeminiOAuthClient.sign_out_of_cli()
+
+        def after_logout(result: tuple[str | None, bool]) -> None:
+            current, confirmed = result
+            if current != expected:
+                self._set_gemini_oauth_status("Disconnected", tc.get("text_secondary"))
+                verified(current)
+            elif confirmed:
+                self._open_google_login()
+            else:
+                self._end_sign_in("gemini_oauth")
+                self._on_gemini_sign_out_failed()
+
+        def verified(current: str | None) -> None:
+            if current is None:
+                self._google_login_failed("Antigravity signed out. Please sign in again.")
+            elif current != expected:
+                if self._gemini_status[0].startswith("Signed in"):
+                    self._gemini_account_name = current
+                    self._set_gemini_oauth_status("Signed in ✓", tc.get("accent_success_muted"))
+                self._on_gemini_already_signed_in(current)
+            elif switch:
+                self._disconnect_gemini()
+                self._set_gemini_oauth_status(
+                    "Signing out of Antigravity…", tc.get("text_secondary")
+                )
+                self._run_on_worker(sign_out, after_logout)
+            else:
+                self._complete_google_login(current)
+
+        self._run_on_worker(GeminiOAuthClient.signed_in_account, verified)
+
+    def _open_google_login(self) -> None:
+        from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+
+        self._set_gemini_oauth_status(
+            "Signing in: finish in your browser…", tc.get("text_secondary")
+        )
+        self._run_on_worker(GeminiOAuthClient.browser_login, self._complete_google_login)
+
+    def _complete_google_login(self, account: str | None) -> None:
+        from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
+
+        if account is None:
+            self._google_login_failed("Sign-in failed or was cancelled")
+            return
+        try:
+            GeminiOAuthClient.connect_account()
+        except OSError:
+            self._google_login_failed("Could not enable the Google sign-in")
+            return
+        self._gemini_account_name = account
+        self._set_gemini_oauth_status(
+            "Signed in ✓ · checking chat…", tc.get("accent_success_muted")
+        )
+        self.subscription_signed_in.emit("gemini_oauth")
+
+    def _on_gemini_sign_out_failed(self) -> None:
+        """``agy logout`` left the account signed in: say how to do it by hand."""
+        try:
+            self._set_gemini_oauth_status(
+                "Could not sign out of Antigravity", tc.get("accent_error")
+            )
+            self._gemini_install_hint.setText(
+                "Check the current account with agy login --status. If it is still signed in "
+                "and you want to sign it out, run agy logout. Then press Sign in with Google again."
+            )
+            self._gemini_install_hint.show()
+        except RuntimeError:
+            pass  # the dialog was closed while it was signing out
+
+    def _disconnect_gemini(self) -> None:
+        """Stop using the Google sign-in, here and in the provider the chat uses."""
         from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
         from polyglot_ai.core.bridge import EventBus
 
@@ -1466,6 +1695,10 @@ class SettingsDialog(QDialog):
                 live.logout()
             except Exception:
                 logger.exception("Could not disconnect the Google sign-in in use")
+        self._gemini_account_name = ""
+
+    def _logout_gemini_oauth(self) -> None:
+        self._disconnect_gemini()
         self._gemini_generation += 1
         self._end_sign_in("gemini_oauth")
         self._set_gemini_oauth_status("Disconnected", tc.get("text_secondary"))
@@ -1481,13 +1714,11 @@ class SettingsDialog(QDialog):
 
         def run() -> None:
             from polyglot_ai.core.ai.gemini_oauth import GeminiOAuthClient
-            from polyglot_ai.core.bridge import EventBus
 
             try:
-                if not GeminiOAuthClient.is_cli_available():
-                    return
-                client = GeminiOAuthClient(EventBus())  # runs the CLI: fine on this thread
-                if client.is_authenticated:
+                account = GeminiOAuthClient.signed_in_account(connected_only=True)
+                if account is not None:
+                    self.gemini_account_found.emit(generation, account)
                     self.gemini_status_found.emit(generation)
             except RuntimeError:
                 pass  # the dialog was closed before the answer came back

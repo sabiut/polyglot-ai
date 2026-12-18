@@ -44,7 +44,11 @@ class _Cli:
         self.runs.append((list(args), kw))
         if args[1:] == ["login", "--status"]:
             said = f"Signed in as {self.who} (Google OAuth).\n" if self.who else ""
-            return subprocess.CompletedProcess(args, 0 if self.signed_in else 1, said.encode(), b"")
+            if not self.signed_in:
+                return subprocess.CompletedProcess(
+                    args, 1, b"", b"Error: not signed in; run 'agy login' to sign in"
+                )
+            return subprocess.CompletedProcess(args, 0, said.encode(), b"")
         if args[1:] == ["models"]:
             return subprocess.CompletedProcess(args, self.models_exit, self.models.encode(), b"")
         if args[1:] == ["login"]:
@@ -2803,3 +2807,34 @@ async def test_off_linux_the_google_sign_in_says_so_and_starts_no_cli(cli, monke
     assert chunks[-1].finish_reason == "error"
     assert "requires Linux" in chunks[-1].delta_content
     assert starts == [] and client._warm is None
+
+
+async def test_warm_prompt_is_written_in_the_same_turn_as_authorization(cli, monkeypatch, ahead):
+    waiting = _Waiting(_REPLY)
+    _spawn_each(monkeypatch, waiting, _Waiting([]))
+    client = GeminiOAuthClient(EventBus())
+    client.warm_up("gemini-4-neon-xhigh", _APP_TOOLS)
+    await _settle()
+
+    order = []
+    check = client._check_still_signed_in
+    write = waiting.stdin.write
+
+    def disconnect():
+        order.append("logout")
+        client.logout()
+
+    def authorize(run):
+        check(run)
+        order.append("authorized")
+        asyncio.get_running_loop().call_soon(disconnect)
+
+    def record(data):
+        order.append("write")
+        write(data)
+
+    monkeypatch.setattr(client, "_check_still_signed_in", authorize)
+    monkeypatch.setattr(waiting.stdin, "write", record)
+    await _chat(client, tools=_APP_TOOLS)
+    await _settle()
+    assert order == ["authorized", "write", "logout"]
