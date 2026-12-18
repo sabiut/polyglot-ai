@@ -23,6 +23,23 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.36" date="2026-12-18">
+      <description>
+        <p>Use a different Google account for Gemini. The Google card
+        in Settings, Accounts now names the account in use and has a
+        "Use a different account" button, which signs the Antigravity
+        CLI out and opens your browser to choose another. Sign in with
+        Google asks which account you want when Antigravity is already
+        signed in.</p>
+        <p>AWS panel. Secrets such as environment variables, stack
+        outputs and signed links are withheld from what the AI is
+        shown, in Send to AI, in the AI's reading of the panel and in
+        its AWS commands. Services appear as each one loads, long
+        listings have Load more, confirmations name the account and
+        role, and a region that is not valid leaves the field on the
+        region in use.</p>
+      </description>
+    </release>
     <release version="0.18.35" date="2026-12-18">
       <description>
         <p>Sign in with Google. Use Gemini on your Google account
