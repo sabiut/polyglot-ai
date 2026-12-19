@@ -336,7 +336,8 @@ class ProjectIndexer:
             return sorted(f for f in self._files if f != rel and self._imports_file(f, rel))
 
     def _imports_file(self, source, target):
-        module = str(Path(target).with_suffix("")).replace("/", ".")
+        # as_posix: on Windows str() gives "src\\upload", which matched no import.
+        module = Path(target).with_suffix("").as_posix().replace("/", ".")
         for imp in self._imports[source]:
             target_module = imp.replace("/", ".").strip(".")
             if target_module and (module == target_module or module.endswith("." + target_module)):

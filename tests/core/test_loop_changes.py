@@ -462,7 +462,7 @@ def test_backup_ignore_overrides_negation_only_once(repo):
     folder = repo / ".polyglot-backups"
     folder.mkdir()
     marker = folder / ".gitignore"
-    marker.write_text("*\n!*.bak")
+    marker.write_bytes(b"*\n!*.bak")  # bytes: text mode writes \r\n on Windows
     assert _create_backup(repo / "a.py")
     rules = marker.read_bytes()
     assert rules.startswith(b"*\n!*.bak\n")
