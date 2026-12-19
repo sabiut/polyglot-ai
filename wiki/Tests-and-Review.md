@@ -109,6 +109,31 @@ Pick a mode, click **Run review**. The engine:
 
 Output is streamed into the panel.
 
+### Who reviews
+
+*(from 0.18.37)* **Reviewed by**, under the header, chooses the model
+that reviews:
+
+- **Chat's model** (the default) follows whichever model is selected in
+  Chat, as before.
+- Any other model in the list reviews whatever Chat is on. Choose one
+  other than the model that wrote the change for an independent second
+  opinion: for example, Claude does the work in Chat and GPT reviews it
+  here. Diff reviews send the diff and review prompt. Infrastructure
+  and frontend reviews send the files collected for that mode.
+  Both keep your chat history separate.
+
+The list includes older models tucked under **Show more** in Chat. A model you can
+reach both through a subscription and an API key appears once for each,
+marked, because they are billed differently. The choice is remembered
+and also applies to `/review` typed in Chat. The summary card names the
+model and provider that produced the review.
+
+Clicking **Run Review** locks in the model and connection for that run.
+If you sign out while the diff loads, the review stops. It never switches
+to another provider or billing method. Reconnect the chosen provider or
+select another reviewer before retrying.
+
 ### Findings
 
 Each finding has:

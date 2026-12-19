@@ -52,6 +52,8 @@ command (e.g. `/wat`) falls through as a regular chat message.
 | `/commit [message]` | Stage changes and commit; generates a message if omitted |
 | `/git [command]` | Run a git command (no arg → current status) |
 | `/workflow …` | Run a multi-step workflow — see [Workflows](#workflows) below |
+| `/loop [task] [--builder M] [--reviewer M] [--rounds N] [--floor S] [--depth D] [--from-commit] [--audit]` | One model builds, another reviews, until approved — see [Review loop](#review-loop). No task opens its setup |
+| `/audit [what to look at]` | The reviewer reads the code as it is and lists what it finds; you choose which findings the builder fixes — see [Reviewing a project you already have](#reviewing-a-project-you-already-have). Takes the same options as `/loop` |
 
 ### Each command in detail
 
@@ -84,8 +86,8 @@ undoable.** Use `/new` instead if you want to keep the old one.
 Without an argument, prints the current model (e.g. "Current model:
 GPT-5.5"). With an argument, it searches the same way the model
 picker's search box does: every word you type must appear in the
-model's name, id or provider. The closest match wins, and an API-key
-entry is preferred over a subscription one.
+model's name, id or provider. For equally close matches, the picker prefers a subscription.
+Use a full ID such as `openai:gpt-5.5` to specify the API key.
 
 ```
 /model sonnet        → Claude Sonnet 5
@@ -237,6 +239,8 @@ switching to it is left to you.
 
 The new provider can receive earlier messages, tool results and selected project context. Choose **+ New** before switching if you want a separate conversation. Review **Context** before sending if you also want to limit project files.
 
+To have a second model check the first one's work without switching by hand, run the [Implement and Review](#two-models-on-one-task) workflow, or choose a reviewer under **Reviewed by** in the [Review panel](Tests-and-Review#who-reviews).
+
 Changing providers leaves the [AWS profile and region](AWS#connect-your-account) alone. To change the Google identity behind Gemini, use [Use a different account…](Troubleshooting-FAQ#how-do-i-sign-in-to-gemini-with-a-different-google-account).
 
 ## Conversations
@@ -298,6 +302,27 @@ right-clicking a message offers **Fork from here** — see
 The send button turns into a red stop button while the model is streaming.
 Press it to cancel. The partial reply is kept.
 
+### Knowing the AI is still working
+
+From 0.18.37, a line with three moving dots stays at the end of the
+conversation for as long as a run is going, including the quiet stretches
+between tool calls. It names what is happening and, once that has taken
+more than a couple of seconds, counts the time:
+
+| The line says | What is happening |
+|---|---|
+| **Thinking…** | The request has been sent and the model has not answered yet |
+| **Writing…** | The reply is arriving |
+| **Preparing the next step…** | The model is composing a tool call, such as the contents of a file. Nothing shows in the conversation while it does |
+| **Running command…**, **Reading file…** and so on | A tool is running. A slow command keeps counting here |
+| **Analyzing results… · round 4 of 50** | The model is reading the tool results and deciding what to do next |
+| **Waiting for your approval** (amber, not moving) | Nothing is running. The AI needs you to approve or reject the card above |
+
+When the line disappears the run is over. The same status is repeated
+under the input box, so it is still in view if you scroll up. Long tool
+names shorten to leave room for the timer. Hover over a shortened name
+to see it in full.
+
 ## Context: @mentions, attachments, drag-and-drop
 
 ### Project context
@@ -349,6 +374,36 @@ for a local preview of the automatic prompt. Explicit attachments, tool
 schemas and conversation history are separate from this preview.
 Long conversations use recent complete turns and short excerpts from
 earlier messages. The full transcript stays in the conversation database.
+
+A long Agent run is a single turn that grows with every tool call. From
+0.18.37, when it no longer fits, Chat shortens earlier tool output and
+large arguments first. If needed, it leaves out whole exchanges, oldest
+first. Each call stays with its result. **Context** shows how many steps
+were shortened or left out.
+
+Chat uses any remaining space to summarize omitted calls. The summary
+prioritizes rejected, blocked and failed actions. When a result doesn't
+confirm the outcome, Chat marks it unknown. The summary omits raw commands,
+queries, URLs and tool output. It can shrink to counts or disappear to
+keep the latest step intact. These changes affect only the outgoing request.
+
+**Task notes.** At about 80% of the input limit, Chat can ask the model
+to summarize the objective, constraints, decisions, changes, blockers and
+remaining work. This uses a separate request with its own budget and no
+tools. When earlier steps no longer fit, Chat can include those notes
+as history. They grant no permission to act.
+
+Chat keeps the latest notes with the conversation. Short requests such
+as “continue”, “carry on” or “keep going” resume the current task, even
+after reopening the conversation. A new request gets a separate task ID,
+even if its wording matches an older one. Forks don't inherit saved notes.
+
+Chat filters recognized secrets before saving notes. After an interrupted
+or failed notes request, it keeps the last valid notes and waits for 20
+more messages before retrying. Turn off **Settings → AI → Keep task notes
+on long runs** to stop generating, loading and sending notes. Existing
+notes stay in the local database.
+
 The input limit is an application estimate and can differ from provider
 token counts.
 
@@ -408,15 +463,39 @@ tool name, arguments, and a preview. You can:
 ### How long the AI works on its own
 
 Each **round** is the AI calling one or more tools and then reading the
-results. It keeps going round after round until it answers, up to
-**Settings → AI → Max Tool Rounds** (default 50). The status line under
-the input shows the round count ("Analyzing results… (round 12 of 50)").
+results. It keeps going round after round until it answers. The
+[working line](#knowing-the-ai-is-still-working) at the end of the
+conversation and the status under the input show the round count
+("Analyzing results… · round 12 of 200").
 
-When the limit is reached the AI pauses with a note and a **Continue**
-button, which gives it another full set of rounds from where it stopped.
-You can also just type a new message instead. It also pauses early if it
-makes the exact same tool call three rounds in a row, since that usually
-means it's stuck. **Stop** works at any point during a run.
+From 0.18.37 a run is not stopped just because it is long:
+
+- **Progress checks.** Every 50 rounds by default, Chat checks whether
+  at least half the rounds did new work. A new error alone doesn't count.
+  A drop in the number of failing tests for the same command does.
+- **Tool round limit.** A run pauses after 200 rounds by default. Lowering
+  **Settings → AI → Most Tool Rounds** also shortens the progress check
+  interval if needed. A progress check never raises your limit.
+- **Repeats.** Chat ignores common timing and retry counters when comparing
+  command output. After three equivalent rounds it asks the AI to change
+  approach. After five it pauses.
+
+A pause shows a note and a **Continue** button, which starts a fresh run
+from where it stopped. You can also just type a new message instead.
+**Stop** works at any point during a run.
+
+**Checking the work (Agent mode).** When an Agent run that used tools
+ends, the AI is asked once to check its work against your request. If
+something you asked for isn't done and needs no decision from you, it
+carries on; otherwise it says in a line that it's finished and how it
+checked. It is not asked when its reply ended with a question for you,
+or inside a workflow. The check is part of the conversation but isn't
+shown. It costs one more request per run; turn it off with **Settings →
+AI → Check the work before finishing**.
+
+A long run does not stop when it outgrows the model's input limit: the
+earlier steps are shortened or left out to make room (see
+[Project context](#project-context)).
 
 ### Agent mode
 
@@ -467,7 +546,7 @@ rolling back a change found this way always asks first. If you press
 ended, and what it had already changed is still listed.
 Several edits to one file are shown as a single change from the
 content before the first edit. When a run ends, the chat shows which
-files were edited with a **Review changes** button that opens the tab.
+files were edited with a **View changes** button that opens the tab.
 Rollback restores the file as it was (or removes a file the AI
 created). If you have edited the file since, it asks before discarding
 your edit. **Clear** tidies finished entries out of the list without
@@ -548,7 +627,12 @@ Docker, DB, Git) as needed, then the engine advances to the next step.
 
 ### Bundled workflows
 
-18 workflows ship out of the box, organized by category:
+19 workflows ship out of the box, organized by category:
+
+#### Implementation and review
+- **implement-and-review** *(from 0.18.37)* — One model does the task, a
+  second model reviews the changes from the diff, and the first deals
+  with what the review found. See [Two models on one task](#two-models-on-one-task).
 
 #### QA & Testing
 - **verify-deploy** — Navigate to a URL, take a screenshot, check for
@@ -640,6 +724,74 @@ steps:
 | `steps` | yes | Ordered list of steps |
 | `steps[].name` | yes | Step label shown in the chat |
 | `steps[].prompt` | yes | Template string — `{{variable}}` placeholders are replaced with input values |
+| `steps[].model` | no | The model this step runs on *(from 0.18.37)*. Part of a name or an id, as you would type it after `/model`, or a `{{variable}}`. Left out, the step runs on the model selected when the workflow started |
+| `steps[].permissions` | no | `standard` uses the usual chat permissions. `read_only` limits the step to project inspection. Other values are invalid. |
+
+### Two models on one task
+
+For a loop that keeps going between two models until the reviewer
+approves, use the [review loop](#review-loop). The workflow below makes
+one pass.
+
+*(from 0.18.37)* A step can name the model it runs on, so one workflow
+can hand work from one provider to another. The bundled
+**implement-and-review** does this in three steps:
+
+```
+/workflow implement-and-review --task "add a retry to the uploader" --reviewer gpt-5.5
+```
+
+1. **Implement** runs on the model selected in the chat (or the one
+   given with `--implementer`).
+2. **Review** runs on the `--reviewer` model with `permissions: read_only`.
+   It can read and search files, list directories and inspect Git history
+   and diffs. Even in Agent mode, Chat blocks writes, shell commands, MCP
+   tools and plan creation, and skips automatic application of suggestions.
+3. **Address the review** goes back to the first model, which fixes the
+   findings it agrees with and says why it left the others.
+
+Turn **Agent** on first if the implementer should edit files and run
+tests without an approval card for each step.
+
+**Before sending**, Chat checks all the models and fixes the order for
+this run. If a model is missing, no step starts. When models differ,
+the banner lists each step's model and connection. API requests may incur
+charges. Selecting a new model during a run sets the model to use
+afterward. Otherwise Chat returns to the original model.
+
+**What the reviewer receives** depends on where you run the review.
+Workflow steps share a conversation, including earlier messages, project
+context and tool results. A project workflow can override a bundled one.
+If it switches providers, Chat asks you to confirm the destinations
+before sending the first message. For a separate review of a diff, use
+the [Review panel](Tests-and-Review#who-reviews).
+
+**Stop** cancels the active step and skips later steps. A disconnected
+model, failed or truncated reply, or a pause for a plan or tool limit
+also ends the run. The final count includes only completed steps.
+Earlier edits remain on disk. Check them before restarting the workflow.
+
+Here is a custom workflow with a read-only second step.
+
+```yaml
+name: Migration review
+inputs:
+  - name: change
+    description: The database change to make
+  - name: reviewer
+    description: The model that reviews
+steps:
+  - name: Write the migration
+    prompt: "Write the migration for {{change}}"
+  - name: Second opinion
+    model: "{{reviewer}}"        # or a fixed name, e.g. model: gpt-5.5
+    permissions: read_only
+    prompt: "Review the migration above. Do not change any file."
+```
+
+A `{{variable}}` in `model:` must be one of the workflow's inputs; a
+misspelt one stops the workflow instead of quietly running the step on
+the starting model.
 
 ### How it works under the hood
 
@@ -832,6 +984,122 @@ infrastructure. Terraform is the artifact, not the product.
   without flags.
 - **Stronger models = better automation.** For complex multi-step
   workflows, use GPT-4o/4.1, Claude Sonnet/Opus, or Gemini 2.5 Pro.
+
+## Review loop
+
+*(from 0.18.37)* One model does the task, a model from another family
+reviews the changes, and the first fixes what the reviewer found. The two
+take turns until the reviewer approves, or the loop stops and says why.
+Either model can take either role.
+
+### Setting it up
+
+Click **Loop** beside **Agent** to save defaults. Enable **Use the review loop for my next messages** for repeated use, or run one task with `/loop add a retry limit to the upload`. To override defaults once, try `/loop "fix the login" --reviewer gpt-5.5 --rounds 2 --floor high`.
+
+- **Builder** and **Reviewer** default to the Claude and GPT families. Use **⇄ Swap roles** or pin exact tool-capable models. The preview shows what will run.
+- **Review depth** sets how far the reviewer looks beyond the changed code. **Quick** checks the changed code against your request and the tests for it. **Standard**, the default, also reads what depends on the changed code and the related tests. **Deep** follows each change through the rest of the project: other components, saved data, failure and concurrency paths. Deeper reviews read more files and use more of the reviewer's allowance. Choosing a depth sets its usual number of rounds (two, three, five), which you can then change. For one loop, add `--depth quick`, `--depth standard` or `--depth deep` to `/loop`; that leaves the number of rounds as it is.
+- **Review rounds** defaults to three. **One more round** extends a capped run by one, up to ten completed reviews.
+- **Fix findings** defaults to medium and above. Lower severities appear as parked findings.
+- **Approve only when the project's checks pass** is on by default. At least one recognized test, lint, type check or build must run and the latest result for each full command and working directory must pass on the reviewed snapshot. If a runner couldn't start, a later pass of the same kind in that directory can replace it. If tests ran and failed, rerun the same command in the same directory after fixing them. A passing check in another service won't clear that failure.
+  - Container checks count, including `docker compose exec -T backend pytest`, `docker compose run --rm backend python manage.py test`, `docker compose config --format json` and `docker compose build`. The loop also recognizes Django's `manage.py check` and known tools launched with `npx`.
+  - Help, previews, listing services, starting containers, formatting alone and `curl` requests don't satisfy the requirement. A passing check doesn't guarantee full coverage.
+- **The loop works on the project.** The builder changes files only in the project, the first folder in the Explorer. Other folders you added to the Explorer can be read but not changed. When your task names one of them ("in the django project, add a compose file"), the app asks before anything is sent: **Set *folder* as Project and start** switches to that folder and starts the loop there (the old project stays open as an extra folder), **Start in *project*** keeps the current project, and **Cancel** gives your task back in the message box. The report names the project the loop worked on.
+- **The project folder must be writable.** If the loop can't write to the folder, it stops before sending the task. Check permissions and read-only mounts, ask the owner for write access or open a writable copy.
+- **Review from the last commit** is off by default. Off, the reviewer sees only what the loop itself changes, and the report says how many files already had uncommitted changes when it started. On, the loop counts from the project's last commit, so round 1 also reviews work you hadn't committed yet. Turn it on to review work done before the loop, as in "have my changes reviewed". It needs a Git repository; elsewhere the loop says so and reviews only its own changes. For one loop, add `--from-commit` to `/loop`.
+
+### What "Latest" means
+
+Family choices resolve when a loop starts. **Subscription preferred** favors subscription access and provider ordering. **Recommended** prioritizes featured models. **Latest available** uses catalogue order and version comparisons, which can differ from release dates. Family choices favor stable models. The loop keeps both exact IDs through retries and restarts. If a model disappears, reconnect it or start another loop with an available model.
+
+### What happens
+
+1. **Build.** The builder starts a fresh chat if the current chat has messages. It uses Agent mode, your enabled tools and context, and the usual approval cards. The app asks before first use of a provider connection in each project. The builder is told it's in a review loop: the review follows automatically, so it doesn't ask you how to get one, and it doesn't commit or push during the loop. If you asked for a commit, it says that's left for after the review. If a direct test command isn't available, it looks for the project's own way to run the tests (a Makefile, package scripts, Docker) before giving up.
+   - The builder is asked to work the way a careful engineer would: read the request and the code around it first, change only what the task needs, add a regression test for a defect it fixed, read its own final diff, run the checks and say what it couldn't verify. It reports at milestones, not for every file it opens.
+   - The builder ends its turn with a `STATUS:` line. If it corrects itself, the last valid status line wins. `completed` starts the review, even when the summary closes with an offer such as "Want me to walk you through it?". `needs_input` and `blocked` pause the loop for your reply, with the reason in the report. `partial` and `verification_failed` send the builder back to finish, up to twice (shown as **Continue** in the chat); after that the loop pauses for you. A reply with no `STATUS:` line is read as before: one that ends with a question pauses the loop.
+2. **Review.** The read-only reviewer gets the task, clarifications, checks, findings and changes since the baseline. It can read the project independently. The builder's conversation and extra explorer folders are outside its tools. **Review details** expands evidence and tool activity.
+   - **Your request, part by part.** The review card and report keep a checklist across rounds and restarts. Every **partial** or **missing** item goes back to the builder as a **Not done** finding alongside any code defects. It blocks approval until the reviewer confirms it is **met** or explicitly withdraws it. Skipping an item in a later review won't clear it. An item marked **unverified** from the start appears under **Not verified by the review** and doesn't block approval.
+   - **What it looks for.** Correctness, missing parts of the request, regressions in code that depends on the change, error handling, security and data safety, tests, and whether the change fits the project. It is told not to invent findings and not to report style preferences.
+   - **Findings need evidence.** Each finding says where it is, what happens and what should happen, when it happens, the impact, the lines that show it, a suggested fix and a regression test. A finding with no evidence is asked about once. If the reviewer still can't show it, the finding isn't sent to the builder: it is listed in the report under **Not sent back** as *no evidence given*. Critical findings are sent either way.
+   - **Related files.** In a Standard or Deep review of an indexed project, the reviewer can ask the project's index for files related to a topic (callers, tests, similar code) and then read them. It is offered only files its read tools may open.
+   - **Where the changed code is used.** Standard and Deep reviews can automatically include an impact map when the project index is ready and project context is Smart or Deep. Off and Minimal skip the map. Files marked **Exclude** stay out of its excerpts, counts and importer lists. The requested diff and explicit tool reads still follow their own rules.
+     - The map shows references to changed, removed or renamed definitions, files that import the changed files, and names missing from tests. A textual match helps the reviewer find potential callers. It can't prove that a call runs.
+     - Only files containing the exact identifier count toward the 80-file threshold for hiding long lists. Deep reviews show more examples. **Incomplete search** means a limit or an unavailable test file prevented a full search. Counts may be low and the reviewer should check test coverage separately.
+3. **Fix.** The builder fixes or disputes numbered findings. Later reviews see both the latest changes and the overall result. Large patches are available on request. New findings outside the latest changed files are parked unless critical.
+
+By default the loop counts changes from the project as it was when the loop started, so uncommitted work from before isn't reviewed; **Review from the last commit** counts from the last commit instead. The app's own `.polyglot-backups/` folders are never included. Avoid editing the project during a run because concurrent edits can enter the diff. Git projects include tracked and non-ignored untracked files. Untracked nested repositories use their own Git ignore rules. For unreadable files, the loop uses file metadata to detect changes when available. Plain folders skip common build and dependency directories. Symlinks are skipped. Blocked and secret files are listed without contents, and known secret patterns are redacted. Binary files and files over 2 MB have no text patch.
+
+### Reviewing a project you already have
+
+A loop normally starts from a change to make: the builder makes it and the
+reviewer checks that change. "Review this project and improve it" names no
+change, so in an ordinary loop the builder alone decides what is wrong, and
+the reviewer sees only what the builder chose to touch. Starting with an
+audit turns that round: the reviewer reads the existing code first, and you
+decide what gets fixed.
+
+Start one with `/audit`, or `/audit the upload and retry code` to point it
+at a part of the project. `/loop --audit <task>` does the same. With the
+loop on, a message that asks for code to be looked over ("review this
+project", "can you audit the API") brings up a question before anything is
+sent: **Audit first**, **Build as usual** or **Cancel**, which gives your
+message back.
+
+1. **Audit.** The reviewer starts with your request and a short project
+   outline. The outline filters out sensitive paths, ignored files and files
+   excluded from Chat context. Turning off automatic context or setting
+   context mode to **Off** omits the outline. The reviewer can still ask
+   its read-only tools to inspect the project.
+
+   An audit requires at least one successful read of a nonempty current
+   project file. A directory listing, search or Git history alone won't
+   count. If the reviewer skips that step, use **Start audit** to try again.
+   **Audit coverage** counts distinct files read and identifies how many
+   look like tests by name or path. **Looked at** is the reviewer's own
+   description. Neither guarantees that the reviewer covered the whole project.
+
+2. **Choose.** The app removes duplicate findings, puts the most severe
+   first and keeps up to 6 for Quick, 12 for Standard or 20 for Deep.
+   The report shows how many more were omitted. Findings at or above your
+   **Fix findings** level are ticked only when the reviewer supplied
+   evidence. Even a critical finding without evidence requires you to tick
+   it yourself. Hover over an unticked finding to see why.
+
+   Click **Fix selected** to start the builder. You can reopen the
+   conversation to make your choice later. If project files change during
+   the audit or before the builder starts, use **Refresh audit** to get a
+   new list. The app discards stale selections.
+
+3. **Fix and review.** The builder receives the findings you selected.
+   If it changes nothing, the loop waits for your reply. Earlier edits
+   included by **Review from the last commit** don't count as fixes.
+   Every selected finding must be resolved, regardless of severity.
+   If the reviewer only repeats findings you declined and required checks
+   pass, the result is **Approved for selected scope**. The report keeps
+   the reviewer's request for changes and names the declined findings.
+
+The audit counts as round 1. A three-round loop therefore shows "of 4"
+and still allows three reviews of changes. Your selection replaces the
+usual requirements checklist. An audit with no findings ends without edits.
+
+### When it stops
+
+| Result | What to do |
+|---|---|
+| **Audit finished: choose what to fix** | Tick the findings you want fixed and click **Fix selected**; see [Reviewing a project you already have](#reviewing-a-project-you-already-have). Nothing has been changed. |
+| **Approved by the reviewer** | The reviewer explicitly approved, no blocking finding remains, and required checks passed. Inspect the result with **View changes**. |
+| **The models disagree** | Read both arguments and choose which one to accept. A ruling alone cannot approve the task. |
+| **Going in circles** | A fixed issue returned or the blocking count stalled twice. Inspect the findings before starting another task. |
+| **Round limit** | Use **One more round** if available. A capped run has not converged. |
+| **The builder needs an answer** | Send a text reply in this chat. The report says what the builder needs: a decision, a blocker, work it couldn't finish or checks that still fail. A question, rejected tool or unresolved fix keeps the same task and baseline. So does a first build that changed no files: the builder was blocked or thinks nothing is needed, and its last message says which. Your reply goes to the builder and the loop carries on. |
+| **Stopped**, **request failed** or **provider limit** | Use the button under the report, named for what happens next: **Start review** sends the changes to the reviewer, **Start audit** runs an interrupted audit again, **Continue build** or **Continue fix** hands back to the builder. The line above it says which model that is. A partial or inconsistent verdict cannot approve or consume a round. Nor can a review that asks for changes but shows no evidence for any of its findings: the report names them, and **Start review** asks again. |
+| **Review invalidated by edits** | Inspect concurrent changes, then choose **Review updated files** to include them. |
+| **Nothing to review** | After a fix round, no difference remains from the baseline: the builder undid its own changes. |
+
+The report leads with the outcome: why the loop stopped, what was done, your request part by part, the findings in a table, the checks and what the review could not verify. The changed files, models, rounds, depth and token use come after. **Copy report** copies all of it. API costs are estimates when pricing and usage are available. Subscription limits still apply. Retries and tool calls may incur additional charges.
+
+If you have moved to another window, a desktop notification tells you when the loop needs you, is approved or stops, and when a command is waiting for your approval; see [Settings → Notifications](Settings-and-Shortcuts).
+
+Reopen the original conversation and project to continue after a restart. A loop waiting for your reply takes it only in its own project: after you switch to another project, your messages there are ordinary messages (or a new loop, with the loop on). Private snapshots live under the app's data directory. Finished loops remove them. Starting or resuming a loop cleans up interrupted stores older than seven days. Reports remain in the chat database. The app restores the previous model and Agent setting when the loop stops.
 
 ## Plans
 

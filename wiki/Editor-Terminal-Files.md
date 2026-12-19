@@ -178,6 +178,14 @@ Open with `Ctrl+Shift+E` or the first activity-bar icon (after Today/Tasks).
   Right-click an extra folder's header for **Set as Project** (the two
   swap places) or **Remove Folder from Explorer**. Extra folders are
   remembered across restarts.
+- **The AI can read extra folders** *(from 0.18.37)* — ask "what is left
+  to build in Pathfinder?" and it reads, lists and searches that folder
+  too. It cannot change anything there: file edits, shell commands and
+  git stay in the project. To have it work on an extra folder, make
+  that folder the project with **Set as Project**. Secret files
+  (`.env`, keys) and hidden directories such as `.git` are withheld in
+  extra folders as they are in the project, and the AI is given each
+  folder's name, never its location on disk.
 - **Dotfiles** (`.env`, `.gitignore`, `.github`, …) are shown by default.
   The eye button in the explorer header hides or shows them; the choice
   is remembered. `.git`, virtualenvs, `__pycache__` and other caches and

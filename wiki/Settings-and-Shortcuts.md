@@ -4,6 +4,10 @@
 
 Open with `Ctrl+,`. Choose **Accounts**, **Editor**, **Panels**, **AI**, **Terminal** or **MCP Servers**. Click **Save Changes** to keep edited settings and keys. Signing in or disconnecting takes effect immediately.
 
+### Review loop controls
+
+Open **Loop** on the chat toolbar to set the builder, reviewer, family selection policy, severity threshold, passing checks and round limit. The app remembers these defaults across projects. Permission to share a project's data with a provider is specific to that project. Use [a one-off loop](Chat#review-loop) to override models or the round limit for a single task.
+
 ### Sections
 
 #### Accounts & API Keys
@@ -73,13 +77,44 @@ and Source Control are always shown.
 - **Default model** — the model new sessions start on. The same list as
   the chat's model picker; starring a model there (★) sets this too.
 - **Temperature** / **max tokens**.
-- **Max tool rounds** — how many rounds of tool calls the AI may make for
-  one message before it pauses with a **Continue** button (default 50,
-  5–500). See [Chat → How long the AI works on its own](Chat#how-long-the-ai-works-on-its-own).
+- **Check progress every** — how often, in tool rounds, a run's progress
+  is checked (default 50, 5–500). A run still doing new work carries on;
+  one that mostly repeats earlier work pauses with a **Continue** button.
+- **Most tool rounds** — the most rounds for one message, however well it
+  is going (default 200, 10–1000). If this is lower than the progress
+  interval, the interval is shortened to match.
+- **Check the work before finishing** — after an Agent run that used
+  tools, the AI checks its work against your request and carries on if
+  something isn't done (on by default; one extra request per run).
+- **Keep task notes on long runs** — as a run nears the input limit, the
+  AI writes notes on the task that stand in for the steps left out (on by
+  default). Each update uses an extra request. Turning it off stops note
+  generation, loading and transmission while keeping saved notes on disk.
+  See [Chat → How long the AI works on its own](Chat#how-long-the-ai-works-on-its-own).
 - **System prompt** — extra instructions appended to every conversation.
 - **Notifications** — enable/disable desktop notifications, and set the
   threshold (in seconds) below which a finished AI response doesn't
-  trigger one.
+  trigger one. From 0.18.37 they tell you when the app needs you while
+  you are in another window:
+  - **Approval needed** shows the operation type, such as **Run command**.
+    Open the approval card in chat to see the command, SQL, file path or
+    other arguments. These details stay off the lock screen.
+  - **AI response ready** appears once when a successful reply or Agent run
+    takes longer than the threshold. Cancelled turns stay silent.
+  - **AI needs your attention** means a paused turn needs input. **AI error**
+    means the request failed. Open chat for details.
+  - **Review loop** tells you when the loop needs your answer or ruling,
+    receives approval or stops.
+  - **Workflow finished** reports how many steps completed.
+
+  Nothing is shown outside the window while any Polyglot AI window is in
+  front: the approval card or the reply is already on screen. On Linux
+  the notification goes to the desktop's own notification list (no tray
+  icon needed), the taskbar entry is marked, and clicking the
+  notification brings the app back. While Linux is processing an alert, the app
+  queues only the latest update. Returning to the app clears pending alerts
+  and withdraws the desktop notification. On macOS
+  and Windows the tray icon's message is used.
 
 #### MCP Servers
 See **[MCP Servers](MCP-Servers)**. Add / edit / remove server configs,

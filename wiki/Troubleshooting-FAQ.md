@@ -274,6 +274,188 @@ is usually the same model under an API key, which is billed per use.
 Sign in again in **Settings → Accounts** and the model comes back, or
 pick another model yourself.
 
+### The conversation stops after a tool call and nothing seems to happen
+
+The AI is usually still working: after each tool call the model reads the
+result before it does anything else, and with a large model that can take
+a while. From 0.18.37 a line with moving dots stays at the end of the
+conversation for the whole run and says what is going on, with a count of
+the seconds ("Analyzing results… · round 4 of 50 · 14s"). If the dots are
+amber and still, the line reads **Waiting for your approval** and the run
+is paused on the approval card above it. When the line is gone the run
+has ended. See
+[Knowing the AI is still working](Chat#knowing-the-ai-is-still-working).
+
+### "The AI's follow-up failed: This request exceeds the input budget"
+
+Before 0.18.37 a long Agent run stopped with this once its tool calls and
+results no longer fitted the model's input limit. From 0.18.37 the earlier
+steps of the task are shortened or left out instead, and the run carries
+on. Nothing already done is lost: files the AI wrote stay on disk and
+**View changes** still lists them. To pick up a run that stopped this
+way, send a message such as "carry on", which starts a fresh turn.
+
+If you still see the message, the request is too large even with only the
+latest step in it: usually a very large attachment, a lot of project
+context or many enabled MCP tools. Remove some of them, or start a new
+conversation with **+ New**.
+
+### The review loop says a model "isn't a model you can use with tools right now"
+
+The loop's builder or reviewer is set to a family with no usable model.
+For example, **Latest DeepSeek** with no DeepSeek key, or a model that
+can't call tools. Open **Loop** on the chat toolbar and choose another,
+or connect the provider in **Settings → Accounts**. The line under each
+choice shows the model it means right now.
+
+### `.polyglot-backups/` folders show up in `git status`
+
+Polyglot AI keeps a backup of each file it edits in a `.polyglot-backups/`
+folder next to it. These folders can hold old versions of files, secrets
+included, so they must not be committed. From 0.18.37 each one contains a
+`.gitignore` that makes Git ignore it. Folders made by older versions get
+one when you open the project, so they drop out of `git status` too. The
+AI's commit tool skips backup folders. If a backup addition or edit is
+already staged, the tool stops before staging anything else. Unstage the
+backup and retry. Staged deletions are allowed. If a backup was already
+committed, remove it from the repository with
+`git rm -r --cached path/to/.polyglot-backups`.
+
+### The AI's commit failed with "Git subcommand 'add' requires approval"
+
+Before 0.18.37 the AI's commit tool failed every time, even after you
+approved it. The sandbox's read-only git rule refused its own `git add`
+regardless of approval. From 0.18.37 an approved commit (or an approved
+`git` command) runs. Options that can run arbitrary code (`git -c`,
+`--exec-path`, `--config-env`), `git -C` outside the project and changes to
+your global Git config stay blocked even when approved.
+
+### The review loop says "No files changed yet" though I have uncommitted changes
+
+By default a review loop reviews only what it changes itself, so work you
+hadn't committed before it started isn't part of the review. The report
+says how many files that is. To have that work reviewed too, open **Loop**
+on the chat toolbar and turn on **Review from the last commit**, or add
+`--from-commit` to `/loop`.
+
+### The review loop changed nothing, or the builder says a folder is read-only
+
+The loop changes files only in the project, the first folder in the
+Explorer. Folders added with **File → Add Folder to Explorer…** can be
+read but not changed. If your task is about one of them, right-click its
+header in the Explorer → **Set as Project**, then send the task again.
+From 0.18.37 the app asks about this before the loop starts when the task
+names such a folder, and offers to switch for you.
+
+A first build that changes no files pauses the loop instead of ending it:
+read the builder's last message, then reply in the same chat to continue.
+
+### The AI says "Permission denied" for every file, or the review loop won't start in my folder
+
+The app runs with your account's permissions. Check whether the project
+folder is writable and whether a container or shared volume mounted it
+read-only. Ask the owner for access or open a writable copy. Avoid changing
+ownership across a shared project.
+
+The review loop checks access before sending the task. If you're replying
+to a paused loop, your reply stays in the message box until you can retry.
+
+### I approved `docker compose exec …` and it was still blocked
+
+Before 0.18.37 the word `exec` anywhere in a command was refused as a
+"dangerous flag", even on a command you had just approved, while
+`docker compose run` doing the same thing was allowed. An approved
+`exec` on docker, docker compose, podman or kubectl now runs. What the
+command runs inside the container is still read by the same rules, so
+`find … -exec` or `rm --force` there is still refused.
+
+### The review loop says "Checks required" but my checks run in Docker
+
+Before 0.18.37 only commands run directly on your machine counted, so a
+project whose tools live in its containers always showed "Checks: (none
+were run)" and could not be approved with **Approve only when the
+project's checks pass** on. Checks run through `docker compose exec` or
+`run` now count; see the list under [Review loop](Chat#review-loop).
+
+### The AI says it can't write `.gitignore` or `.dockerignore`
+
+Before 0.18.37 the file tool refused every file whose name starts with a
+dot at the top of the project, calling it a "hidden directory", though the
+same file inside a subfolder was fine. Ordinary project dotfiles
+(`.gitignore`, `.dockerignore`, `.gitattributes`, `.editorconfig`,
+`.env.example`, version pins and linter settings) can now be written
+there. Real env files (`.env`, `.env.local`), shell and credential files,
+and hidden directories such as `.git` and `.ssh` stay off limits.
+
+### The reviewer approved, but the loop went on with a finding called "Not done"
+
+The reviewer lists each thing your request asks for and marks it met,
+partial, missing or unverified. An approval with a part still partial or
+missing is sent back to the builder as **Not done: …**, so a loop can't
+end approved with part of the request left out. If the reviewer misread
+your request, the builder can dispute the finding and you settle it.
+
+### A finding is listed under "Not sent back" as "no evidence given"
+
+The reviewer named a problem but didn't quote the lines that show it,
+even when asked. The finding stays in the report for you to judge; it
+doesn't cost the builder a round. Critical findings are sent regardless.
+
+### The review loop stopped with "going in circles"
+
+The reviewer raised again a finding the builder had already fixed, or
+the open findings stopped going down for two rounds. The two models are
+pulling in different directions. Read the findings in the last review
+card and decide yourself, then send a message to the builder, or start a
+new loop with clearer instructions.
+
+### I asked the loop to "review and improve" my project and it changed things I didn't expect
+
+An ordinary loop gives your message to the builder, which decides alone
+what to change; the reviewer then sees only those changes. For an existing
+project, start with an audit instead: type `/audit`, or choose **Audit
+first** when the app asks. The reviewer lists what it finds, nothing is
+changed, and only the findings you tick are fixed. See
+[Reviewing a project you already have](Chat#reviewing-a-project-you-already-have).
+
+### The audit listed a finding but didn't tick it
+
+Unticked findings are below your **Fix findings** level, or the reviewer
+couldn't quote the lines that show the problem. The tooltip says which.
+Tick it yourself if you want it fixed: a ticked finding is fixed whatever
+its severity.
+
+### After an audit, the reviewer keeps raising a finding I left out
+
+It isn't sent to the builder and it doesn't hold up approval. The last
+review's summary says which findings the reviewer still raises. To have it
+fixed after all, start a new `/audit` or ask for that change in a new loop.
+
+### Why did my review loop pause?
+
+- For a question, rejected tool or unresolved fix, type instructions in the same chat. This continues the original loop.
+- The report says what the builder reported: it needs a decision, it is blocked, the work isn't finished or its checks still fail. The builder says this itself in a `STATUS:` line at the end of its turn. Unfinished work and failing checks are first sent back to the builder twice without asking you. A finished build no longer pauses because its summary ends with a question.
+- **The reviewer asked for changes but showed no evidence** means every finding in that review came without the lines that show the problem, even after the app asked for them. Nothing was sent to the builder and the round doesn't count. **Start review** asks again; if it keeps happening, choose another reviewer in **Loop**.
+- For a provider limit or incomplete verdict, use the button under the report (**Start review**, **Continue build** or **Continue fix**) once the provider is available. The attempted review keeps its round number. Reconnect the original model if necessary.
+- **Review updated files** includes edits made while the review was pending. Check those files before sending them. A check marked stale needs to run again.
+- Reopen the original project to resume. Start a new loop if the snapshot has expired or the saved loop predates project binding. Ten completed rounds is the absolute limit.
+
+### I don't get a notification when the app needs me
+
+Notifications are sent only while no Polyglot AI window is in front, so
+test by starting an Agent task and switching to another application.
+
+- Check **Settings → AI → Notifications → Enable notifications**.
+- A reply shorter than the threshold there (8 seconds by default) says
+  nothing when it finishes. Approvals and review-loop stops always do.
+- Check that the desktop isn't in Do Not Disturb, and that Polyglot AI
+  isn't switched off in the desktop's notification settings.
+- On Linux the app talks to the desktop's notification service, so no
+  tray icon or extension is needed from 0.18.37. A desktop with no
+  notification service falls back to the tray icon's message.
+- In the Flatpak build, notifications need the permission added in
+  0.18.37; update the app.
+
 ### Chat reply cuts off
 
 - Check the model's context limit vs your conversation length.
@@ -356,7 +538,9 @@ One *project* per window, but the explorer can show several folders:
 **File → Add Folder to Explorer…** stacks extra folders beneath the
 project for browsing and editing. Git, tests, indexing and the AI's
 tools work on the project folder (marked PROJECT); right-click an extra
-folder's header → **Set as Project** to switch. You can also open
+folder's header → **Set as Project** to switch. From 0.18.37 the AI can
+also read, list and search the extra folders, but only changes files in
+the project. You can also open
 multiple windows — each has its own task manager scope. Chat
 conversations are shared across windows.
 

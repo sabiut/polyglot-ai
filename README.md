@@ -46,7 +46,7 @@ Chat can also query AWS directly. Routine listing and log reads can run without 
 
 - **Multi-provider AI chat** — OpenAI, Anthropic (Claude), Google (Gemini), DeepSeek with streaming responses
 - **Integrated code editor** — Syntax highlighting via QScintilla, multi-tab editing
-- **Multi-folder explorer** — add extra folders beside the project (File → Add Folder to Explorer…), each with its own collapsible tree; dotfiles shown by default with a one-click toggle
+- **Multi-folder explorer** — add extra folders beside the project (File → Add Folder to Explorer…), each with its own collapsible tree, and readable by the AI (it changes files only in the project); dotfiles shown by default with a one-click toggle
 - **Inline diagnostics** — ruff lints Python as you type (JSON/YAML parse errors too): squiggles, hover messages, a problems count in the status bar, F8 to jump, right-click "Fix with AI" or apply ruff's auto-fixes
 - **Built-in terminal** — Full PTY terminal with mouse text selection, copy/paste, right-click context menu, and one-click SSH sessions (recent targets + `~/.ssh/config` aliases)
 - **Per-project chat history** — the conversation sidebar shows the current project's chats by default, with an "All projects" toggle
@@ -60,7 +60,9 @@ Chat can also query AWS directly. Routine listing and log reads can run without 
 - **Session restore & branching** — Save workspace state, fork conversations
 
 ### Workflows
-- **18 built-in workflows** — Repeatable multi-step AI automations in YAML
+- **19 built-in workflows** — Repeatable multi-step AI automations in YAML
+- **[Review loop](wiki/Chat.md#review-loop)** — choose a builder and an independent read-only reviewer. Follow numbered findings through fixes, answer questions in chat, and resume interrupted reviews. Approval requires a reviewer verdict and, by default, passing checks. Use `/audit` to inspect existing code and choose which findings to fix. If the reviewer only repeats findings you declined, the report labels approval as limited to your selection.
+- **Two models on one task** — [`implement-and-review`](wiki/Chat.md#two-models-on-one-task) runs a read-only review between implementation and fixes. For a second opinion without sharing Chat history, choose an independent model in the [Review panel](wiki/Tests-and-Review.md#who-reviews).
 - **QA & Testing** — verify-deploy, reproduce-bug, record-test, record-test-interactive
 - **Record Test Interactive** — Click through a site while Playwright records, AI hardens the code with 10 rules (resilient selectors, smart waits, assertions), auto-validates and fixes failures up to 3x
 - **DevOps** — infra-health-check, incident-response, pre-deploy-check, resource-optimization
