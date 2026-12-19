@@ -35,6 +35,8 @@ HELP_TEXT = (
     "• `/explain [target]` — Explain code or project\n"
     "• `/commit [message]` — Stage and commit changes\n"
     "• `/git [command]` — Run a git command\n"
+    "• `/loop <task> [--builder M] [--reviewer M] [--rounds N]` — One model builds, another reviews, until approved\n"
+    "• `/audit [what to look at]` — One model audits the code as it is; you choose what the other fixes\n"
     "• `/workflow [name] [--key value]` — Run a multi-step workflow\n"
     "• `/status` — Show session info\n"
     "• `/help` — Show this help"
@@ -176,6 +178,27 @@ def handle_slash_command(panel: "ChatPanel", text: str) -> bool:
                 "Show me the current git status including branch, staged/unstaged "
                 "changes, and recent commits."
             )
+        return True
+
+    if cmd == "/loop":
+        from polyglot_ai.ui.panels.chat_review_loop import parse_loop_command, start_loop
+
+        if not arg.strip():
+            panel._open_loop_setup()
+            return True
+        task, overrides = parse_loop_command(arg)
+        start_loop(panel, task, overrides)
+        return True
+
+    if cmd == "/audit":
+        from polyglot_ai.ui.panels.chat_review_loop import (
+            AUDIT_TASK,
+            parse_loop_command,
+            start_loop,
+        )
+
+        task, overrides = parse_loop_command(arg)
+        start_loop(panel, task or AUDIT_TASK, {**overrides, "audit": True})
         return True
 
     if cmd == "/workflow":

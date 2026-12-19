@@ -628,6 +628,12 @@ class ChangesetPanel(QWidget):
         self._reject_all_btn.setEnabled(pending > 0)
         self._clear_btn.setEnabled(len(self._changes) > pending)
         self._update_nav_buttons()
+        if self._file_list.count() and self._file_list.currentRow() < 0:
+            # A list with files in it always shows one of them. With
+            # nothing selected the pane kept its "No pending changes"
+            # text beside a full list of the agent's edits, which read
+            # as "there is nothing to look at".
+            self._file_list.setCurrentRow(0)
 
     def _on_file_selected(self, row: int) -> None:
         if row < 0:

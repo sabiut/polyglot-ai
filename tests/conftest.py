@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+
 import pytest
 import pytest_asyncio
 
@@ -10,6 +14,32 @@ from polyglot_ai.core.bridge import EventBus
 from polyglot_ai.core.database import Database
 
 _REAL_RUNNING_INSTANCES = aws_resources.running_instances
+
+# The developer's own ``aws`` program, if this machine has one. No test
+# may start it: it would run with their credentials against their
+# account. Replacing ``aws_cli.run`` per test is not enough, because a
+# panel's background thread can outlive its test, and once that test's
+# stand-in is removed the thread's next call reached the real program
+# (three AWS panel tests did this on every run). So the block sits
+# where every route ends, and stays for the whole session. A test that
+# puts its own stand-in ``aws`` first on PATH still runs that.
+_REAL_AWS = shutil.which("aws")
+_Popen = subprocess.Popen
+
+
+class _NoRealAws(_Popen):
+    def __init__(self, args, *rest, **kwargs):
+        program = args[0] if isinstance(args, (list, tuple)) and args else args
+        if _REAL_AWS and isinstance(program, str) and os.path.basename(program) == "aws":
+            env = kwargs.get("env") or os.environ
+            if shutil.which("aws", path=env.get("PATH")) == _REAL_AWS:
+                self._child_created = False  # what Popen's own cleanup looks at
+                raise FileNotFoundError("Tests don't run the real AWS CLI.")
+        super().__init__(args, *rest, **kwargs)
+
+
+if _REAL_AWS:
+    subprocess.Popen = _NoRealAws
 
 
 @pytest.fixture(autouse=True)

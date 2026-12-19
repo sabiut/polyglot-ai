@@ -374,3 +374,45 @@ def test_a_formatter_pass_over_an_agent_edit_marks_the_whole_entry(panel, tmp_pa
     change = panel._changes["a.py"]
     assert (change.original, change.proposed) == ("v0\n", "v1 formatted\n")
     assert change.during_command == "black ."
+
+
+# ── A list with files in it always shows one ────────────────────────
+
+
+def test_the_first_recorded_edit_is_shown_without_a_click(panel, tmp_path):
+    """The pane said "No pending changes" beside a full list of the agent's edits."""
+    assert "No pending changes" in panel._diff_view.toPlainText()
+    (tmp_path / "a.py").write_bytes(b"new\n")
+    (tmp_path / "b.py").write_bytes(b"other\n")
+
+    panel.record_applied("a.py", "old\n", "new\n")
+    panel.record_applied("b.py", "", "other\n")
+
+    assert panel._file_list.currentRow() == 0
+    assert panel._file_path_label.text() == "a.py"
+    shown = panel._diff_view.toPlainText()
+    assert "No pending changes" not in shown and "new" in shown
+    assert panel._rollback_btn.isVisibleTo(panel)
+
+
+def test_later_edits_dont_move_what_you_are_looking_at(panel, tmp_path):
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_bytes(b"x\n")
+    panel.record_applied("a.py", "", "x\n")
+    panel.record_applied("b.py", "", "x\n")
+    assert panel.show_change("b.py")
+
+    panel.record_applied("c.py", "", "x\n")
+
+    assert panel._file_path_label.text() == "b.py"
+    assert panel._file_list.currentRow() == 1
+
+
+def test_an_emptied_list_says_there_is_nothing_pending(panel, tmp_path):
+    (tmp_path / "a.py").write_bytes(b"new\n")
+    panel.record_applied("a.py", "old\n", "new\n")
+
+    panel.clear_reviewed()
+
+    assert panel._file_list.count() == 0
+    assert "No pending changes" in panel._diff_view.toPlainText()

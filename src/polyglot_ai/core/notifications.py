@@ -23,6 +23,14 @@ never spammy":
 * ``EVT_TASK_STATE_CHANGED`` only fires on transition into a
   terminal state (``done``/``failed``); intermediate updates are
   swallowed.
+* While the chat is in the middle of a turn (an agent run makes many
+  requests, a review loop many more), a finished request says nothing:
+  the chat reports the end of the whole turn itself with
+  :py:meth:`Notifier.turn_finished`.
+* :py:meth:`Notifier.needs_you` is for work that has stopped to wait
+  for the user (a command to approve, a question, a paused loop). It
+  fires only when the user is away from the app: someone looking at
+  the window can see the card that is waiting.
 
 The class is deliberately not a QObject — it's wired before the Qt
 event loop starts (see ``startup/services.py``).
@@ -91,6 +99,7 @@ class Notifier:
         self._settings = settings
         self._deliver: DeliveryFn = lambda _n: None
         self._window_focused: WindowFocusedFn = lambda: True
+        self._busy: WindowFocusedFn = lambda: False
         # AI streaming state. The bus emits one
         # EVT_AI_STREAM_CHUNK per delta and a single EVT_AI_STREAM_DONE
         # at the end; we capture the timestamp of the *first* chunk
@@ -107,6 +116,46 @@ class Notifier:
     def set_window_focused_check(self, check: WindowFocusedFn) -> None:
         """Register a callable that returns True iff the main window has focus."""
         self._window_focused = check
+
+    def set_busy_check(self, check: WindowFocusedFn) -> None:
+        """Register a callable that is True while the chat is in the middle of a turn."""
+        self._busy = check
+
+    # ── For the panels ──────────────────────────────────────────────
+
+    def needs_you(
+        self, title: str, body: str, level: NotificationLevel = NotificationLevel.WARN
+    ) -> bool:
+        """Work has stopped to wait for the user. Said only when they are away.
+
+        Returns whether a notification was sent.
+        """
+        if not self._enabled() or self._window_focused():
+            return False
+        self._deliver(Notification(title=title, body=body, level=level, prefer_os=True))
+        return True
+
+    def turn_finished(
+        self,
+        elapsed: float,
+        title: str = "AI response ready",
+        body: str = "",
+        level: NotificationLevel = NotificationLevel.SUCCESS,
+    ) -> bool:
+        """A whole chat turn has ended: quick ones, or with the user watching, say nothing."""
+        if not self._enabled() or self._window_focused():
+            return False
+        if elapsed < self._long_response_seconds():
+            return False
+        self._deliver(
+            Notification(
+                title=title,
+                body=body or f"Your AI request finished after {elapsed:.0f}s.",
+                level=level,
+                prefer_os=True,
+            )
+        )
+        return True
 
     def start(self) -> None:
         """Subscribe to the event bus. Idempotent."""
@@ -144,6 +193,10 @@ class Notifier:
         self._stream_started_at = None
         if not self._enabled() or started is None:
             return
+        if self._busy():
+            # One request of many in a turn that is still going. The
+            # chat says so itself when the whole turn has ended.
+            return
         elapsed = time.monotonic() - started
         if elapsed < self._long_response_seconds():
             return
@@ -161,7 +214,10 @@ class Notifier:
         )
 
     def _on_ai_error(self, *, error: str = "", **_kwargs) -> None:
-        if not self._enabled():
+        # A provider can emit an error and return a failed stream for the
+        # same request. The active chat owns its final outcome notification.
+        self._stream_started_at = None
+        if not self._enabled() or self._busy():
             return
         # Trim long error bodies — toasts get unreadable past ~140 chars,
         # and the original message is already in the chat anyway.

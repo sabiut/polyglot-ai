@@ -592,5 +592,5 @@ class ElidedLabel(QLabel):
         self._fit()
 
     def _fit(self) -> None:
-        width = max(self.width() - 2, 0)
+        width = max(self.contentsRect().width() - 2, 0)
         self.setText(self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideMiddle, width))

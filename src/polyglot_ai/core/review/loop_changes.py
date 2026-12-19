@@ -1,0 +1,494 @@
+"""Private, content-addressed snapshots. Git only supplies the project file list."""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import hashlib
+import json
+import subprocess
+import time
+import os
+import re
+import shutil
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from polyglot_ai.core.security import is_secret_file, redact_secrets_in_content
+
+from polyglot_ai.core.file_safety import check_blocked_file, resolve_project_path
+
+#: Seconds any one git command may take.
+_TIMEOUT = 120
+#: Left out of a folder that isn't a git repository.
+_DEFAULT_EXCLUDES = (
+    ".git/",
+    "node_modules/",
+    ".venv/",
+    "venv/",
+    "__pycache__/",
+    "*.pyc",
+    "dist/",
+    "build/",
+    "target/",
+    ".mypy_cache/",
+    ".pytest_cache/",
+    ".ruff_cache/",
+    ".tox/",
+    ".idea/",
+    ".DS_Store",
+    ".polyglot-backups/",
+)
+#: Never part of a loop's changes: the app's own backups of edited files.
+_BACKUPS = ".polyglot-backups"
+
+
+def _is_backup(name: str) -> bool:
+    return _BACKUPS in name.split("/")
+
+
+class TrackingError(Exception):
+    """The project's changes can't be tracked; the message says why."""
+
+
+@dataclass(frozen=True)
+class FileChange:
+    status: str  # "added" | "modified" | "deleted" | "renamed"
+    path: str
+    old_path: str | None = None
+
+
+@dataclass
+class Changes:
+    files: list[FileChange] = field(default_factory=list)
+    #: Unified diff per path, with secrets withheld or redacted.
+    patches: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def empty(self) -> bool:
+        return not self.files
+
+    @property
+    def paths(self) -> set[str]:
+        return {f.path for f in self.files}
+
+    def summary(self) -> str:
+        lines = [
+            f"{f.status:<8} {f.path}" + (f" (from {f.old_path})" if f.old_path else "")
+            for f in self.files
+        ]
+        return "\n".join(lines) or "(no changes)"
+
+    def render(self, max_chars: int) -> str:
+        """The diff, whole if it fits; otherwise the file list and the smallest patches.
+
+        What is left out is named, so the reviewer knows to ask for it
+        with the ``loop_changes`` tool.
+        """
+        whole = "\n".join(self.patches[f.path] for f in self.files if f.path in self.patches)
+        if len(whole) <= max_chars:
+            return whole
+        header = "Changed files:\n" + self.summary() + "\n\n"
+        if len(header) + 200 > max_chars:
+            return (
+                "[Partial file list. Call loop_changes without a path for the list, then with a path for a patch.]\n"
+                + header
+            )[:max_chars]
+        budget = max_chars - len(header) - 200
+        shown, left_out = [], []
+        for path in sorted(self.patches, key=lambda p: len(self.patches[p])):
+            patch = self.patches[path]
+            if len(patch) <= budget:
+                shown.append(patch)
+                budget -= len(patch)
+            else:
+                left_out.append(path)
+        note = ""
+        if left_out:
+            note = (
+                "\n\n[Diffs not shown to fit the limit; call loop_changes with a path to "
+                "read one: " + ", ".join(sorted(left_out)) + "]"
+            )
+        return (header + "\n".join(shown) + note)[:max_chars]
+
+    def for_path(self, path: str) -> str | None:
+        path = (path or "").strip().removeprefix("./")
+        return self.patches.get(path)
+
+
+def _ignored_by_repo(git: str, root: Path) -> bool:
+    """True when ``root`` lies in a repository whose ignore rules exclude it."""
+    top = subprocess.run(
+        [git, "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, timeout=_TIMEOUT
+    )
+    if top.returncode:
+        return False
+    toplevel = Path(os.fsdecode(top.stdout).strip()).resolve()
+    if toplevel == root:
+        return False
+    relative = root.relative_to(toplevel).as_posix() + "/"
+    check = subprocess.run(
+        [git, "check-ignore", "-q", "--", relative],
+        cwd=toplevel,
+        capture_output=True,
+        timeout=_TIMEOUT,
+    )
+    return check.returncode == 0
+
+
+def prune_stores(parent: Path) -> None:
+    """Expire interrupted sessions on the next launch."""
+    if not parent.is_dir():
+        return
+    for folder in parent.iterdir():
+        if (
+            re.fullmatch("[0-9a-f]{32}", folder.name)
+            and not folder.is_symlink()
+            and folder.is_dir()
+            and time.time() - folder.stat().st_mtime > 7 * 86400
+        ):
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+class ChangeTracker:
+    private = True
+
+    def __init__(self, root, store, git, *, ignored: bool = False):
+        self.root = root
+        self.store = store
+        self.git = git
+        #: The folder is inside a repository that ignores it: tracked as a
+        #: plain folder, and it has no last commit of its own.
+        self.ignored = ignored
+        #: Submodules, whose files Git can't list for the parent: changes
+        #: inside them can't be seen, so the loop says so.
+        self.skipped: set[str] = set()
+        # Hash on every pass, but only scan each distinct text for secrets once.
+        self._redacted: dict[str, str] = {}
+
+    @classmethod
+    async def open(cls, root: Path, store: Path) -> ChangeTracker:
+        root = Path(root).resolve()
+        if not root.is_dir():
+            raise TrackingError(f"The project folder {root.name} doesn't exist.")
+        if store.is_symlink() or store.resolve().is_relative_to(root):
+            raise TrackingError("The snapshot store must be outside the project.")
+        git = None
+        if (root / ".git").exists() or any(
+            (folder / ".git" / "HEAD").exists() or (folder / ".git").is_file()
+            for folder in root.parents
+        ):
+            git = shutil.which("git")
+            if not git:
+                raise TrackingError("Git is needed to respect this repository's ignore rules.")
+        ignored = bool(git) and _ignored_by_repo(git, root)
+        store.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.utime(store, None)
+        # A folder its repository ignores (a project under a home folder
+        # kept in Git with "*" in .gitignore) has no files for Git to
+        # list, so every change in it used to read as "nothing changed".
+        return cls(root, store, None if ignored else git, ignored=ignored)
+
+    def _paths(self):
+        if self.git:
+            yield from self._git_paths(self.root)
+            return
+
+        def fail(error):
+            raise error
+
+        for folder, dirs, files in os.walk(self.root, onerror=fail):
+            start = Path(folder)
+            if start != self.root and (".git" in dirs or ".git" in files):
+                dirs.clear()
+                yield from self._git_paths(start)
+                continue
+            dirs[:] = [d for d in dirs if d + "/" not in _DEFAULT_EXCLUDES]
+            for name in files:
+                if name not in _DEFAULT_EXCLUDES and not name.endswith(".pyc"):
+                    yield (start / name).relative_to(self.root).as_posix()
+
+    def _git_paths(self, root: Path):
+        # Git lists an untracked nested repository as a directory. Ask
+        # that repository for its files so its own exclusions still apply.
+        git = self.git or shutil.which("git")
+        if not git:
+            raise TrackingError("Git is needed to respect nested repository ignore rules.")
+        result = subprocess.run(
+            [git, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+            cwd=root,
+            capture_output=True,
+            timeout=_TIMEOUT,
+        )
+        if result.returncode:
+            raise TrackingError("Could not enumerate project files with Git.")
+        for name in os.fsdecode(result.stdout).split("\0"):
+            if not name or _is_backup(name):
+                continue
+            path = root / name
+            relative = path.relative_to(self.root).as_posix()
+            if name.endswith("/"):
+                nested, _ = resolve_project_path(self.root, relative)
+                if nested == root or not (nested / ".git").exists():
+                    raise TrackingError("Cannot identify a nested repository.")
+                yield from self._git_paths(nested)
+            elif path.is_dir() and not path.is_symlink():
+                self.skipped.add(relative)
+            else:
+                yield relative
+
+    def _path(self, key):
+        if not re.fullmatch("[a-f0-9]{64}", key):
+            raise TrackingError("Invalid or legacy snapshot. Start a new loop.")
+        path = self.store / key
+        if path.is_symlink():
+            raise TrackingError("Unsafe snapshot path.")
+        return path
+
+    def _put(self, data):
+        key = hashlib.sha256(data).hexdigest()
+        dest = self._path(key)
+        if not dest.exists():
+            # A crash must never leave a partially published snapshot.
+            from tempfile import NamedTemporaryFile
+
+            with NamedTemporaryFile(dir=self.store, delete=False) as tmp:
+                tmp.write(data)
+            os.replace(tmp.name, dest)
+        return key
+
+    def _snapshot(self):
+        entries = {}
+        for name in self._paths():
+            try:
+                path, _ = resolve_project_path(self.root, name)
+            except (PermissionError, OSError):
+                continue
+            if not path.is_file():
+                continue
+            try:
+                entries[name] = self._file_entry(path, name)
+            except OSError:
+                # One file the app may not read (a root-owned file from a
+                # Docker volume, say) or that vanished mid-scan used to
+                # stop every snapshot. It is listed, without contents.
+                try:
+                    info = path.stat()
+                except FileNotFoundError:
+                    continue
+                entries[name] = [
+                    info.st_mode,
+                    "unreadable",
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                ]
+        return self._put(json.dumps(entries, sort_keys=True).encode())
+
+    def _file_entry(self, path: Path, name: str) -> list:
+        stat = path.stat()
+        info = [stat.st_mode & 0o111]
+        if is_secret_file(path) or any(check_blocked_file(part) for part in Path(name).parts):
+            info.extend(["withheld", stat.st_size, stat.st_mtime_ns])
+        else:
+            with path.open("rb") as source:
+                digest = (
+                    hashlib.file_digest(source, "sha256").hexdigest()
+                    if stat.st_size > 2_000_000
+                    else None
+                )
+                data = b"" if digest else source.read()
+            if digest or b"\0" in data:
+                info.extend(["binary or large", digest or hashlib.sha256(data).hexdigest()])
+            else:
+                digest = hashlib.sha256(data).hexdigest()
+                if digest not in self._redacted:
+                    safe = redact_secrets_in_content(data.decode("utf-8", "replace"))
+                    self._redacted[digest] = self._put(safe.encode())
+                info.extend(["text", digest, self._redacted[digest]])
+        return info
+
+    async def snapshot(self) -> str:
+        return await asyncio.to_thread(self._snapshot)
+
+    def _entry_from_bytes(self, name: str, data: bytes, mode: int) -> list:
+        """A snapshot entry for content read from Git, in ``_snapshot``'s form."""
+        info: list = [mode & 0o111]
+        if is_secret_file(self.root / name) or any(
+            check_blocked_file(part) for part in Path(name).parts
+        ):
+            info.extend(["withheld", len(data), 0])
+        elif len(data) > 2_000_000 or b"\0" in data:
+            info.extend(["binary or large", hashlib.sha256(data).hexdigest()])
+        else:
+            digest = hashlib.sha256(data).hexdigest()
+            if digest not in self._redacted:
+                safe = redact_secrets_in_content(data.decode("utf-8", "replace"))
+                self._redacted[digest] = self._put(safe.encode())
+            info.extend(["text", digest, self._redacted[digest]])
+        return info
+
+    def _git(self, *args: str) -> bytes:
+        result = subprocess.run(
+            [self.git, *args], cwd=self.root, capture_output=True, timeout=_TIMEOUT
+        )
+        if result.returncode:
+            message = os.fsdecode(result.stderr).strip()[:200]
+            raise TrackingError(f"Git could not read the last commit ({args[0]}): {message}")
+        return result.stdout
+
+    def _committed(self, current_key: str) -> str:
+        """The folder as of its last commit, built on the snapshot ``current_key``.
+
+        Files Git says are unchanged since the commit keep their current
+        entry; changed and deleted ones are read from the commit; files
+        added since are left out. A repository without commits gives an
+        empty snapshot, so everything counts as new.
+        """
+        if self.ignored:
+            raise TrackingError(
+                "Git ignores this folder, so there is no last commit to review from."
+            )
+        if not self.git:
+            raise TrackingError(
+                "This folder isn't a Git repository, so there is no last commit to review from."
+            )
+        current = json.loads(self._read(current_key))
+        head = subprocess.run(
+            [self.git, "rev-parse", "--verify", "--quiet", "HEAD"],
+            cwd=self.root,
+            capture_output=True,
+            timeout=_TIMEOUT,
+        )
+        if head.returncode:
+            return self._put(json.dumps({}, sort_keys=True).encode())
+        committed: dict[str, tuple[int, str]] = {}
+        for item in self._git("ls-tree", "-r", "-z", "HEAD", "--", ".").split(b"\0"):
+            if not item or b"\t" not in item:
+                continue
+            meta, raw_path = item.split(b"\t", 1)
+            mode, kind, sha = meta.split()
+            name = os.fsdecode(raw_path)
+            # Git stores symlink targets as blobs too. Match the working
+            # snapshot, which only reads regular files.
+            file_mode = int(mode, 8)
+            if kind == b"blob" and stat.S_ISREG(file_mode) and not _is_backup(name):
+                committed[name] = (file_mode, sha.decode())
+        changed = {
+            os.fsdecode(name)
+            for name in self._git(
+                "diff", "HEAD", "--name-only", "--no-renames", "--relative", "-z", "--", "."
+            ).split(b"\0")
+            if name
+        }
+        entries = {}
+        for name, (mode, sha) in committed.items():
+            if name in current and name not in changed:
+                entries[name] = current[name]
+            else:
+                entries[name] = self._entry_from_bytes(name, self._committed_bytes(name, sha), mode)
+        return self._put(json.dumps(entries, sort_keys=True).encode())
+
+    def _committed_bytes(self, name: str, sha: str) -> bytes:
+        """The file as Git would check it out: line endings and filters applied.
+
+        The raw blob skips ``core.autocrlf``, ``eol`` and smudge filters,
+        so a one-line change to a CRLF file read as a rewrite of every
+        line, and an LFS file as its pointer. A filter that can't run here
+        (Git LFS not installed) falls back to the raw blob.
+        """
+        try:
+            return self._git("cat-file", "--filters", f"HEAD:./{name}")
+        except TrackingError:
+            return self._git("cat-file", "blob", sha)
+
+    async def committed_snapshot(self, current: str) -> str:
+        """A snapshot of the last commit, to review work done before the loop too."""
+        return await asyncio.to_thread(self._committed, current)
+
+    def _read(self, key):
+        path = self._path(key)
+        if not path.is_file():
+            raise TrackingError("Snapshot expired. Start a new loop.")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != key:
+            raise TrackingError("Damaged review snapshot.")
+        return data.decode()
+
+    def _changes(self, old, new):
+        before, after = json.loads(self._read(old)), json.loads(self._read(new))
+        result = Changes()
+        removed = {tuple(before[k]): k for k in before.keys() - after.keys()}
+        renamed = {}
+        for k in sorted(after.keys() - before.keys()):
+            source = removed.pop(tuple(after[k]), None)
+            if source:
+                renamed[k] = source
+
+        def lines(entry):
+            # Lines end at "\n" only: ``splitlines`` also breaks at form
+            # feeds and other Unicode separators, which put a stray "No
+            # newline at end of file" in the middle of a Python patch.
+            text = self._read(entry[-1]) if entry else ""
+            return [line for line in re.split(r"(?<=\n)", text) if line]
+
+        for name in sorted((before.keys() | after.keys()) - set(renamed.values())):
+            left, right = before.get(name), after.get(name)
+            if left == right:
+                continue
+            source = renamed.get(name)
+            status = (
+                "renamed"
+                if source
+                else "added"
+                if not left
+                else "deleted"
+                if not right
+                else "modified"
+            )
+            result.files.append(FileChange(status, name, source))
+            patch = f"diff --git a/{source or name} b/{name}\n"
+            if source:
+                patch += f"rename from {source}\nrename to {name}"
+            elif reason := next((x[1] for x in (left, right) if x and x[1] != "text"), None):
+                patch += f"[Contents withheld: {reason}]"
+            else:
+                if left and right and left[0] != right[0]:
+                    patch += f"Executable bits {left[0]:o} → {right[0]:o}\n"
+                diff = difflib.unified_diff(
+                    lines(left),
+                    lines(right),
+                    "a/" + name if left else "/dev/null",
+                    "b/" + name if right else "/dev/null",
+                )
+                patch += (
+                    "".join(
+                        line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                        for line in diff
+                    )
+                    or f"[{status}, no visible text diff]"
+                )
+            result.patches[name] = patch
+        return result
+
+    def files(self, tree: str, excluded: frozenset[str] = frozenset()) -> list[str]:
+        """Only paths safe to include in an automatic project outline."""
+        from polyglot_ai.core.context_files import may_enter_context
+        from polyglot_ai.core.file_ops import FileOperations
+
+        entries = json.loads(self._read(tree))
+        return sorted(
+            path
+            for path, entry in entries.items()
+            if entry[1] == "text"
+            and path not in excluded
+            and not FileOperations._read_block(Path(path), directory=False)
+            and may_enter_context(self.root / path, self.root, any_type=True)
+        )
+
+    async def changes(self, old: str, new: str) -> Changes:
+        return await asyncio.to_thread(self._changes, old, new)
+
+    def close(self):
+        shutil.rmtree(self.store, ignore_errors=True)

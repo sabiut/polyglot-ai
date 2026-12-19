@@ -16,27 +16,11 @@ logger = logging.getLogger(__name__)
 async def file_read(file_ops, args: dict) -> str:
     path = args.get("path", "")
 
-    # Block AI from reading secret/sensitive files
-    from polyglot_ai.core.security import is_secret_file
-    from polyglot_ai.core.file_safety import check_blocked_file
-
-    from pathlib import Path
-
-    # Judge the canonical project-relative path, not the raw string: an
-    # absolute path used to skip the hidden-directory rule (.git/config).
     try:
-        _resolved, rel = file_ops.project_path(path)
-    except (PermissionError, ValueError) as exc:
+        content = await asyncio.to_thread(file_ops.read, path)
+    except (PermissionError, ValueError, FileNotFoundError) as exc:
         return f"Error: {exc}"
-    p = Path(rel)
-    blocked = check_blocked_file(rel)
-    if blocked:
-        return f"Error: Cannot read {p.name} — {blocked}"
-    if is_secret_file(p):
-        return f"Error: Cannot read {p.name} — file appears to contain secrets"
-
-    content = await asyncio.to_thread(file_ops.read, path)
-    # The filename checks above only catch *known-secret* files (.env,
+    # The filename checks in FileOperations only catch *known-secret* files (.env,
     # id_rsa, …). A hardcoded key sitting inside an ordinary source file
     # would otherwise flow verbatim to the LLM provider. file_read is
     # auto-approved and the highest-traffic tool in the app, so redact
@@ -236,8 +220,10 @@ async def dir_delete(file_ops, args: dict) -> str:
 async def file_search(file_ops, args: dict) -> str:
     pattern = args.get("pattern", "")
     search_path = args.get("path", ".")
-    # Use async subprocess directly — avoids blocking a thread pool thread
-    results = await file_ops.search_async(pattern, path=search_path)
+    try:
+        results = await file_ops.search_async(pattern, path=search_path)
+    except (PermissionError, ValueError, NotADirectoryError) as exc:
+        return f"Error: {exc}"
     if not results:
         return "No matches found."
     return "\n".join(r["file"] for r in results)
@@ -246,4 +232,7 @@ async def file_search(file_ops, args: dict) -> str:
 async def list_directory(file_ops, args: dict) -> str:
     path = args.get("path", ".")
     depth = args.get("depth", 3)
-    return await asyncio.to_thread(file_ops.list_dir, path, depth)
+    try:
+        return await asyncio.to_thread(file_ops.list_dir, path, depth)
+    except (PermissionError, ValueError, NotADirectoryError) as exc:
+        return f"Error: {exc}"

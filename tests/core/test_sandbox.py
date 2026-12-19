@@ -334,3 +334,38 @@ class TestStopKillsTheWholeCommand:
 
         assert (code, "timed out" in output) == (1, True)
         assert await self._gone(child)
+
+
+# ── ``exec`` as a container tool's own subcommand ───────────────────
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "docker compose exec -T backend python manage.py check",
+        "docker exec web ls",
+        "docker-compose exec web npm test",
+        "podman exec web pytest",
+        "kubectl exec pod -- ls",
+    ],
+)
+def test_an_approved_container_exec_runs(sandbox, cmd):
+    """It was refused as a "dangerous flag" after the user had approved the command."""
+    assert sandbox.validate_command(cmd, user_approved=True) == (True, "Allowed")
+    # Without approval the tool itself is not on the list, as before.
+    assert sandbox.validate_command(cmd)[0] is False
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "docker compose exec backend find . -exec rm {} +",  # the inner command's own flag
+        "docker compose exec backend rm --force x",
+        "docker compose exec backend sh exec exec",  # only the subcommand itself
+        "docker compose exec backend sh eval x",
+        "grep exec notes.txt",  # not a container tool
+        "env exec ls",
+    ],
+)
+def test_exec_is_let_through_only_as_that_subcommand(sandbox, cmd):
+    assert sandbox.validate_command(cmd, user_approved=True)[0] is False

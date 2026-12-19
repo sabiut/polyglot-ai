@@ -275,18 +275,17 @@ class ReviewEngine:
 
         Returns a ``(provider, model)`` tuple on success, or a ``ReviewResult``
         with ``status='failed'`` that the caller should return directly.
-        Emits a warning when it falls back because the requested model_id
-        did not match any configured provider.
+        Only an unspecified reviewer may use the first available provider.
         """
-        result = self._provider_manager.get_provider_for_model(model_id)
-        if result:
-            return result
-
         if model_id:
-            logger.warning(
-                "Review: requested model_id '%s' not found — falling back to first "
-                "available provider. Review quality may differ from user expectation.",
-                model_id,
+            result = self._provider_manager.get_provider_for_model(model_id)
+            # Legacy resolution can guess another provider by model prefix.
+            if result and (":" not in model_id or f"{result[0].name}:{result[1]}" == model_id):
+                return result
+            return ReviewResult(
+                summary="Selected reviewer unavailable.",
+                status="failed",
+                error=f"{model_id} is no longer available. Reconnect it or choose another reviewer.",
             )
 
         providers = self._provider_manager.get_all_providers()

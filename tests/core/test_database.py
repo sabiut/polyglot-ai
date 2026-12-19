@@ -6,7 +6,7 @@ import pytest
 @pytest.mark.asyncio
 async def test_schema_created(db):
     row = await db.fetchone("SELECT MAX(version) as v FROM schema_version")
-    assert row["v"] == 6
+    assert row["v"] == 9
 
 
 @pytest.mark.asyncio
@@ -118,3 +118,46 @@ async def test_audit_log(db):
     rows = await db.fetchall("SELECT * FROM audit_log")
     assert len(rows) == 1
     assert rows[0]["event_type"] == "test_event"
+
+
+@pytest.mark.asyncio
+async def test_v7_upgrade_preserves_messages_and_only_unambiguous_notes(tmp_path):
+    import hashlib
+    import json
+    import sqlite3
+
+    from polyglot_ai.core.database import Database, SCHEMA_V1, SCHEMA_V7_SQL
+
+    path = tmp_path / "legacy.db"
+    key = hashlib.sha256(json.dumps("Continue").encode()).hexdigest()[:24]
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(SCHEMA_V1 + SCHEMA_V7_SQL)
+        connection.execute("INSERT INTO schema_version VALUES (7)")
+        for i in (1, 2):
+            connection.execute(
+                "INSERT INTO conversations (id, title, model) VALUES (?, 'demo', 'm')", (i,)
+            )
+            for _ in range(i):
+                connection.execute(
+                    "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'user', 'Continue')",
+                    (i,),
+                )
+            connection.execute(
+                "INSERT INTO task_notes (conversation_id, task, content, covers) VALUES (?, ?, 'old notes', 1)",
+                (i, key),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+    database = Database(path)
+    await database.init()
+    try:
+        (only,) = await database.get_messages(1)
+        assert only["origin"] == "user" and only["content"] == "Continue"
+        assert (await database.get_task_notes(1))["task"] == only["task_id"]
+        repeated = await database.get_messages(2)
+        assert len({m["task_id"] for m in repeated}) == 2
+        assert (await database.get_task_notes(2))["task"] not in {m["task_id"] for m in repeated}
+    finally:
+        await database.close()

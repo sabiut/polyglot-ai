@@ -1,0 +1,2420 @@
+"""Runs a review loop in the chat: one model builds, another reviews, until approved.
+
+The rules live in ``core.review.loop``; this module drives them with the
+chat panel. The builder works in the chat's own conversation, in Agent
+mode, through the normal agent loop (progress checks, task notes and the
+completion check included), so its tool calls, approval cards and
+working line look as they always do. The reviewer gets a fresh request
+of its own each round (``core.review.loop_reviewer``) and its review is
+shown as a card; it doesn't enter the builder's conversation, which gets
+the findings as a message from the app instead.
+
+While a loop runs the chat refuses other messages, as during a
+workflow, and Stop ends the loop. The loop's state is saved with the
+conversation after every phase, so a loop that stopped (Stop, a used-up
+allowance, a question for the user, the round limit, a disagreement)
+can be resumed from where it was, also after a restart.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from dataclasses import asdict
+import logging
+from pathlib import Path
+import re
+import subprocess
+import uuid
+from typing import TYPE_CHECKING
+
+from PyQt6.QtCore import QRectF, Qt
+from PyQt6.QtGui import QPainter, QPainterPath, QPen
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSpinBox,
+    QStyle,
+    QStyleOptionButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from polyglot_ai.core.ai import model_resolver
+from polyglot_ai.core.review.loop import (
+    DEPTH_ROUNDS,
+    DEPTH_TOOL_ROUNDS,
+    LIMIT_KINDS,
+    MAX_ROUNDS,
+    RESUMABLE,
+    LoopConfig,
+    LoopState,
+    Phase,
+    STOP_TEXT,
+    Stop,
+    apply_builder,
+    apply_review,
+    audit_request,
+    audit_system_prompt,
+    choose_findings,
+    decide_after_review,
+    evidence_request,
+    fix_message,
+    looks_like_audit,
+    parse_builder_completion,
+    parse_builder_status,
+    project_outline,
+    report,
+    review_request,
+    reviewer_system_prompt,
+    rule_on_dispute,
+)
+from polyglot_ai.ui import theme_colors as tc
+
+if TYPE_CHECKING:
+    from polyglot_ai.ui.panels.chat_panel import ChatPanel
+
+logger = logging.getLogger(__name__)
+
+CONFIG_KEY = "review_loop.config"
+ENABLED_KEY = "review_loop.enabled"
+CONFIRMED_KEY = "review_loop.confirmed_providers"
+#: Characters of diff put in a review request; the rest is read with ``loop_changes``.
+DIFF_CHARS = 60_000
+
+_KEEP_GOING = (
+    "[Polyglot AI · review loop] Your STATUS line says the work isn't finished. Carry on: "
+    "finish what is left and fix what failed, then end with a summary and a STATUS line. If "
+    "you can't go further without the user, say why and end with STATUS: blocked or "
+    "STATUS: needs_input."
+)
+#: What ``/audit`` asks for when it is given nothing to look at.
+AUDIT_TASK = "Review this project and tell me what should be fixed or improved."
+#: How often a builder that reports unfinished work is sent back before the user is asked.
+MAX_KEEP_GOING = 2
+
+_CONTINUE = (
+    "[Polyglot AI · review loop] Carry on with the task where you left off. When you are "
+    "done, finish with a short summary."
+)
+
+
+# ── Configuration ───────────────────────────────────────────────────
+
+
+def load_config(panel: "ChatPanel") -> LoopConfig:
+    return LoopConfig.from_dict(panel._setting(CONFIG_KEY))
+
+
+def save_config(panel: "ChatPanel", config: LoopConfig) -> None:
+    panel._save_setting(
+        CONFIG_KEY,
+        {
+            "builder": config.builder,
+            "policy": config.policy,
+            "reviewer": config.reviewer,
+            "max_rounds": config.max_rounds,
+            "floor": config.floor,
+            "require_checks": config.require_checks,
+            "from_commit": config.from_commit,
+            "depth": config.depth,
+        },
+    )
+
+
+def resolve_models(panel: "ChatPanel", config: LoopConfig):
+    """``(builder, reviewer, problem)``: the models the specs mean now."""
+    options = panel._model_picker.options()
+
+    def one(spec: str, role: str):
+        found = model_resolver.resolve(spec, options, needs_tools=True, policy=config.policy)
+        if found is None:
+            return None, (
+                f"The {role}, {model_resolver.label(spec) or 'not set'}, isn't a model you can "
+                "use with tools right now. Choose another in the loop's setup, or connect the "
+                "provider in Settings → Accounts."
+            )
+        return found, ""
+
+    builder, problem = one(config.builder, "builder")
+    if problem:
+        return None, None, problem
+    reviewer, problem = one(config.reviewer, "reviewer")
+    if problem:
+        return None, None, problem
+    return builder, reviewer, ""
+
+
+def model_name(panel: "ChatPanel", full_id: str) -> str:
+    from polyglot_ai.ui.panels.chat_workflows import model_label
+
+    return model_label(panel, full_id)
+
+
+# ── Starting, resuming ──────────────────────────────────────────────
+
+
+def parse_loop_command(arg: str) -> tuple[str, dict]:
+    """``"fix the login --reviewer gpt-5.5 --rounds 2"`` → task and overrides.
+
+    Options count only as a run at the start or the end of the command,
+    where flags go. Anywhere else, quoted or not, they are part of the
+    task: ``/loop document the --from-commit flag`` asks for docs, and
+    must neither turn the option on nor lose the words from the task.
+    """
+    overrides: dict = {}
+    # A quoted span is one token, so flags inside it are never options.
+    tokens = list(
+        re.finditer(r"""(?<!\S)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\S+)""", arg)
+    )
+    words = [t[0] for t in tokens]
+    valued = {
+        "--builder": "builder",
+        "--reviewer": "reviewer",
+        "--rounds": "max_rounds",
+        "--floor": "floor",
+        "--depth": "depth",
+    }
+
+    flags = {"--from-commit": "from_commit", "--audit": "audit"}
+
+    def take(index: int) -> int:
+        """Read the option at ``index``; how many tokens it used (0: not one)."""
+        word = words[index]
+        if word in flags:
+            overrides[flags[word]] = True
+            return 1
+        if word in valued and index + 1 < len(words):
+            overrides[valued[word]] = words[index + 1].strip("\"'")
+            return 2
+        return 0
+
+    first, last = 0, len(words)
+    while first < last and (used := take(first)):
+        first += used
+    while first < last:
+        if words[last - 1] in flags:
+            overrides[flags[words[last - 1]]] = True
+            last -= 1
+        elif last - 2 >= first and words[last - 2] in valued:
+            overrides[valued[words[last - 2]]] = words[last - 1].strip("\"'")
+            last -= 2
+        else:
+            break
+    task = arg[tokens[first].start() : tokens[last - 1].end()] if first < last else ""
+    task = task.strip()
+    if len(task) >= 2 and task[0] == task[-1] and task[0] in "\"'":
+        task = task[1:-1].strip()
+    return task, overrides
+
+
+def start_loop(panel: "ChatPanel", task: str, overrides: dict | None = None) -> bool:
+    """Start a loop on ``task``. False, with a message, when it can't start."""
+    from polyglot_ai.core.ai.models import Conversation
+
+    task = (task or "").strip()
+    if not task:
+        panel._add_system_message("Give the review loop a task: `/loop add retries to the upload`.")
+        return False
+    if panel._streaming or panel._workflow_running:
+        panel._add_system_message("Wait for the current reply or workflow to finish first.")
+        return False
+    root = panel._get_project_root()
+    named = mentioned_extra_folders(panel, task) if root else {}
+    if named:
+        # Asked before anything is sent: a build aimed at a folder the
+        # builder can't change spends a whole run and changes nothing.
+        choice = ask_about_extra_folders(panel, list(named), Path(root).name)
+        listed = ", ".join(named)
+        if choice == "switch":
+            if not set_as_project(panel, next(iter(named.values()))):
+                panel._add_system_message(
+                    f"Couldn't make {listed} the project. Right-click it in the Explorer and "
+                    "choose **Set as Project**, then send the task again."
+                )
+                return False
+            panel._add_system_message(f"{listed} is now the project.")
+        elif choice != "here":
+            panel._add_system_message(
+                f"The review loop was not started. To work on {listed}, right-click it in "
+                "the Explorer and choose **Set as Project**, then send the task again."
+            )
+            return False
+    if not panel._get_project_root() or panel._tool_registry is None:
+        panel._add_system_message(
+            "Open a project first: the review loop works on a project's files."
+        )
+        return False
+    problem = unwritable_project(panel._get_project_root())
+    if problem:
+        panel._add_system_message("The review loop was not started. " + problem)
+        return False
+    config = load_config(panel)
+    overrides = dict(overrides or {})
+    audit = overrides.pop("audit", None)
+    if overrides:
+        config = LoopConfig.from_dict({**asdict(config), **overrides})
+    if audit is None and looks_like_audit(task):
+        # A request to look over existing code names no change to make.
+        # Asked before anything is sent, like the question about folders.
+        choice = ask_about_audit(panel, config)
+        if not choice:
+            panel._add_system_message("The review loop was not started.")
+            return False
+        audit = choice == "audit"
+    builder, reviewer, problem = resolve_models(panel, config)
+    if problem:
+        panel._add_system_message(problem)
+        return False
+    project_key = panel._context_key(panel._get_project_root())
+    if (
+        not confirm_providers(
+            panel, [builder.full_id, reviewer.full_id], from_commit=config.from_commit
+        )
+        or not panel._get_project_root()
+        or project_key != panel._context_key(panel._get_project_root())
+    ):
+        panel._add_system_message("The review loop was not started.")
+        return False
+    if panel._current_conversation and panel._current_conversation.messages:
+        panel._new_conversation()
+        panel._welcome.hide()
+    if panel._current_conversation is None:
+        panel._current_conversation = Conversation(model=builder.full_id)
+        panel._persisted_message_count = 0
+    state = LoopState(config=config, task=task)
+    state.builder_id, state.reviewer_id = builder.full_id, reviewer.full_id
+    state.project_key = project_key
+    state.project_name = Path(panel._get_project_root()).name
+    state.store = uuid.uuid4().hex
+    if audit:
+        # The reviewer goes first, on the code as it is. Its audit is
+        # round 1, so the rounds you set are still all reviews of changes.
+        state.audit = True
+        state.phase = Phase.REVIEW.value
+        state.config.max_rounds = min(MAX_ROUNDS, state.config.max_rounds + 1)
+    if model_resolver.family_of(builder.full_id) == model_resolver.family_of(reviewer.full_id):
+        panel._add_system_message(
+            "The builder and the reviewer are from the same family. A model reviewing its own "
+            "family's work misses more; a reviewer from another family is better."
+        )
+    _launch(panel, state, resuming=False)
+    return True
+
+
+def ask_about_audit(panel: "ChatPanel", config: LoopConfig) -> str:
+    """``"audit"``, ``"build"`` or ``""`` (don't start), for a task that reads like a review."""
+    from PyQt6.QtWidgets import QMessageBox
+
+    box = QMessageBox(panel)
+    box.setWindowTitle("Start with an audit?")
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(
+        "Your message asks for existing code to be looked over, without naming a change to make."
+    )
+    box.setInformativeText(
+        f"Audit first: {model_resolver.label(config.reviewer)} reads the code and lists "
+        "what it finds, nothing is changed, and you choose which findings "
+        f"{model_resolver.label(config.builder)} fixes. The fixes are then reviewed as usual.\n\n"
+        f"Build as usual: {model_resolver.label(config.builder)} decides what to change "
+        "and changes it; only its changes are reviewed."
+    )
+    audit = box.addButton("Audit first", QMessageBox.ButtonRole.AcceptRole)
+    build = box.addButton("Build as usual", QMessageBox.ButtonRole.ActionRole)
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(audit)
+    box.exec()
+    clicked = box.clickedButton()
+    return "audit" if clicked is audit else "build" if clicked is build else ""
+
+
+def mentioned_extra_folders(panel: "ChatPanel", task: str) -> dict[str, Path]:
+    """Extra Explorer folders the task names (name to folder), which the loop can't change.
+
+    The loop works on the project only; other folders open in the
+    Explorer can be read but not changed. A task such as "in the django
+    project, add a compose file" with DJANGO open as an extra folder ran
+    the whole build against the wrong folder and changed nothing.
+    """
+    file_ops = getattr(panel._tool_registry, "_file_ops", None)
+    extras = file_ops.extra_folders() if file_ops is not None else {}
+    root = panel._get_project_root()
+    project = Path(root).name.casefold() if root else ""
+    named: dict[str, Path] = {}
+    for handle, folder in extras.items():
+        name = Path(folder).name
+        if not name or name.casefold() == project:
+            continue
+        # The name as a word of its own: not part of a longer name
+        # ("djangorestframework", "my-django-app") or a module or file
+        # name ("django.conf"), but still at the end of a sentence.
+        pattern = r"(?<![\w.-])(?:\.\./)?" + re.escape(name) + r"(?![\w-]|\.\w)"
+        if re.search(pattern, task, re.IGNORECASE) or handle in task:
+            named[name] = Path(folder)
+    return named
+
+
+def ask_about_extra_folders(panel: "ChatPanel", names: list[str], project: str) -> str:
+    """``"switch"``, ``"here"`` or ``""`` (don't start)."""
+    from PyQt6.QtWidgets import QMessageBox
+
+    listed = ", ".join(names)
+    box = QMessageBox(panel)
+    box.setWindowTitle("Which folder should the loop work on?")
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(
+        f"Your task mentions {listed}, which is open in the Explorer as an extra folder. "
+        f"The review loop can only change files in the project, which is {project}. "
+        f"There, the builder can read {listed} but not change it."
+    )
+    switch = None
+    if len(names) == 1:
+        box.setInformativeText(
+            f"Set as Project makes {listed} the project; {project} stays open as an extra folder."
+        )
+        switch = box.addButton(
+            f"Set {listed} as Project and start", QMessageBox.ButtonRole.AcceptRole
+        )
+    else:
+        box.setInformativeText(
+            "To work on one of them, right-click it in the Explorer and choose Set as Project, "
+            "then send the task again."
+        )
+    here = box.addButton(f"Start in {project}", QMessageBox.ButtonRole.ActionRole)
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(switch or cancel)
+    box.exec()
+    clicked = box.clickedButton()
+    if switch is not None and clicked is switch:
+        return "switch"
+    return "here" if clicked is here else ""
+
+
+def set_as_project(panel: "ChatPanel", folder: Path) -> bool:
+    """Make ``folder`` the project, as the Explorer's Set as Project does."""
+    explorer = getattr(panel.window(), "file_explorer", None)
+    signal = getattr(explorer, "set_as_project_requested", None)
+    if signal is None:
+        return False
+    signal.emit(folder)
+    root = panel._get_project_root()
+    return bool(root) and Path(root).resolve() == Path(folder).resolve()
+
+
+def unwritable_project(root) -> str:
+    """Explain missing directory access without assuming an ownership problem.
+
+    Checked before anything is sent. A project folder that belongs to
+    another user (made with ``sudo``, or by a container) let the builder
+    plan the whole task, then fail every write, and only then say so.
+    """
+    import os
+
+    folder = Path(root)
+    if os.access(folder, os.W_OK | os.X_OK):
+        return ""
+    return (
+        f"You can't create or change files in the project folder, **{folder.name}**. "
+        "Check the folder permissions and whether the volume is read-only. "
+        "For a shared or container-managed project, ask the owner for write access "
+        "or open a writable copy. Then send your message again."
+    )
+
+
+def matches_project(panel, state):
+    root = panel._get_project_root()
+    return bool(root and panel._tool_registry and state.project_key == panel._context_key(root))
+
+
+def resume_loop(
+    panel: "ChatPanel",
+    state: LoopState,
+    *,
+    ruling: bool | None = None,
+    more: bool = False,
+    answer: str = "",
+    refresh: bool = False,
+) -> bool:
+    if (
+        panel._streaming
+        or panel._workflow_running
+        or state is not panel._saved_loop
+        or state.stop not in RESUMABLE
+    ):
+        return False
+    if not matches_project(panel, state):
+        panel._add_system_message(
+            "Reopen the original project to resume this loop. Older loops without a project ID must be restarted."
+        )
+        return False
+    if state.waiting_for_user != bool(answer) or refresh != (state.stop == Stop.CHANGED):
+        return False
+    problem = unwritable_project(panel._get_project_root())
+    if problem:
+        # Still not writable: your reply would only buy another failed build.
+        panel._add_system_message("The loop is still paused. " + problem)
+        return False
+    if state.stop == Stop.DISAGREEMENT and ruling is None:
+        return False
+    if state.stop == Stop.ROUND_CAP and (not more or state.config.max_rounds >= MAX_ROUNDS):
+        return False
+    if not confirm_providers(
+        panel, [state.builder_id, state.reviewer_id], from_commit=state.config.from_commit
+    ) or not matches_project(panel, state):
+        return False
+    # The dialog runs its own event loop: a conversation that finished
+    # loading meanwhile, or a loop started meanwhile, must not have this
+    # (now stale) loop attached to it.
+    if state is not panel._saved_loop or panel._streaming or panel._workflow_running:
+        return False
+    if state.stop == Stop.DISAGREEMENT:
+        rule_on_dispute(state, builder_is_right=ruling)
+        _, why = decide_after_review(state)
+        if why == Stop.DISAGREEMENT:
+            state.finish(Stop.DISAGREEMENT)
+        elif state.blocking() or (state.config.require_checks and not state.checks_ok()):
+            state.phase = Phase.FIX.value
+            state.fix_reason = "findings" if state.blocking() else "checks"
+        else:
+            state.phase = Phase.REVIEW.value
+    elif state.stop == Stop.ROUND_CAP:
+        state.config.max_rounds += 1
+        state.phase = state.stopped_in or Phase.FIX.value
+    else:
+        state.phase = state.stopped_in or Phase.REVIEW.value
+    if state.phase != Phase.DONE.value:
+        state.stop, state.stop_detail = None, ""
+    if refresh:
+        state.pending_tree = ""
+    if answer:
+        state.answers.append(answer)
+        state.waiting_for_user = False
+    _launch(panel, state, resuming=state.phase_started)
+    return True
+
+
+def _launch(panel: "ChatPanel", state: LoopState, *, resuming: bool) -> None:
+    from polyglot_ai.core.async_utils import safe_task
+
+    loop = ReviewLoop(panel, state)
+    panel._saved_loop = state
+    panel._review_loop = loop
+    panel._workflow_running = True
+    panel._loop_running = True
+    # Switching mode mid-loop changed the builder's permissions (and Agent
+    # mode turns Plan mode off); the loop sets the mode and puts it back.
+    _lock_modes(panel, True)
+    panel._set_streaming_ui(True)
+    panel._set_agent_status("Review loop · starting...")
+    task = safe_task(loop.run(resuming=resuming), name="review_loop")
+    panel._workflow_task = task
+
+    def cancelled_before_start(done):
+        if done.cancelled() and panel._review_loop is loop:
+            state.finish(Stop.STOPPED)
+            loop._end()
+            safe_task(loop._save(), name="save_cancelled_loop")
+
+    task.add_done_callback(cancelled_before_start)
+
+
+def confirm_providers(
+    panel: "ChatPanel", full_ids: list[str], *, from_commit: bool = False
+) -> bool:
+    """First time per provider: the project's changes are about to be sent there."""
+    from polyglot_ai.core.ai import model_catalog
+
+    key = CONFIRMED_KEY + "." + panel._context_key(panel._get_project_root()).split(".")[-1]
+    # Earlier consent covered only changes made during the loop.
+    if from_commit:
+        key += ".from_commit"
+    confirmed = set(panel._setting(key) or [])
+    providers = {model_catalog.provider_of(i) for i in full_ids} - confirmed
+    if not providers:
+        return True
+    names = ", ".join(
+        sorted(model_name(panel, i) for i in full_ids if model_catalog.provider_of(i) in providers)
+    )
+    if not ask_to_send(panel, names, from_commit=from_commit):
+        return False
+    panel._save_setting(key, sorted(confirmed | providers))
+    return True
+
+
+def ask_to_send(panel: "ChatPanel", names: str, *, from_commit: bool = False) -> bool:
+    from PyQt6.QtWidgets import QMessageBox
+
+    box = QMessageBox(panel)
+    box.setWindowTitle("Send this project's changes for review?")
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    scope = (
+        "changes since the last commit, including pre-existing uncommitted work and new files"
+        if from_commit
+        else "changes since the loop began"
+    )
+    box.setText(
+        f"Project {panel._get_project_root()}\nThe builder starts a fresh chat in Agent mode with your enabled tools and context. "
+        f"The reviewer receives your task, answers, check output, project reads and {scope}. "
+        "Concurrent edits may be included. API usage may incur charges."
+    )
+    box.setInformativeText(names)
+    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+    return box.exec() == QMessageBox.StandardButton.Yes
+
+
+async def restore(panel: "ChatPanel", conv_id: int) -> None:
+    """A reopened conversation shows its loop's report, with Resume if it can go on."""
+    conversation = panel._current_conversation
+    panel._saved_loop = None
+    if not panel._db:
+        return
+    try:
+        raw = await panel._db.get_review_loop(conv_id)
+    except Exception:
+        logger.exception("review loop: could not load the saved loop")
+        return
+    if (
+        not raw
+        or panel._current_conversation is not conversation
+        or panel._loop_running
+        or (conversation and conversation.id and conversation.id != conv_id)
+    ):
+        return
+    try:
+        state = LoopState.from_json(raw)
+    except (ValueError, TypeError, KeyError):
+        logger.warning("review loop: ignoring an unreadable saved loop")
+        return
+    panel._saved_loop = state
+    if state.stop is None and state.phase != Phase.DONE.value:
+        # The app closed mid-loop.
+        state.finish(Stop.STOPPED, "The app was closed while the loop ran.")
+    _show_end(panel, state)
+
+
+# ── The loop ────────────────────────────────────────────────────────
+
+
+class ReviewLoop:
+    def __init__(self, panel: "ChatPanel", state: LoopState) -> None:
+        self.panel = panel
+        self.state = state
+        self.tracker = None
+        self._start_model = panel._model_picker.current_id()
+        self._agent_before = panel._agent_mode
+        self._plan_before = panel._plan_mode
+        self._conversation = panel._current_conversation
+        self._registry = panel._tool_registry
+        self.check_trees = {}
+        self.rejected = False
+
+    def active(self):
+        return (
+            self._conversation is self.panel._current_conversation
+            and self._registry is self.panel._tool_registry
+            and matches_project(self.panel, self.state)
+        )
+
+    def ensure_active(self) -> None:
+        if not self.active():
+            raise asyncio.CancelledError
+
+    async def execute(self, call, arguments):
+        self.ensure_active()
+        command = check_command(call)
+        self.check_trees.pop(call.id, None)
+        before = await self.tracker.snapshot() if command else None
+        self.ensure_active()
+        output = await self._registry.execute(call.function_name, arguments)
+        self.ensure_active()
+        if before and before == await self.tracker.snapshot():
+            self.check_trees[call.id] = before
+        return output
+
+    def _invalidate_audit(self) -> tuple[Stop, str]:
+        """Drop stale findings before offering a fresh, read-only audit."""
+        state = self.state
+        state.round = state.preexisting = 0
+        state.ledger.clear()
+        state.rounds.clear()
+        state.phase = Phase.REVIEW.value
+        state.phase_started = False
+        state.pause_tree = ""
+        state.base_tree = state.last_tree = state.pending_tree = state.audit_tree = ""
+        state.files = ""
+        return (
+            Stop.CHANGED,
+            "Project files changed since the audit began. Refresh the audit before selecting fixes.",
+        )
+
+    async def run(self, *, resuming: bool) -> None:
+        from polyglot_ai.constants import DATA_DIR
+        from polyglot_ai.core.review.loop_changes import ChangeTracker, TrackingError
+
+        state = self.state
+        panel = self.panel
+        try:
+            from polyglot_ai.core.review.loop_changes import prune_stores
+
+            self.ensure_active()
+            if not re.fullmatch("[0-9a-f]{32}", state.store):
+                raise TrackingError("Invalid snapshot folder.")
+            await self._save()
+            if state.phase == Phase.DONE.value:
+                return
+            directory = DATA_DIR / "review-loops"
+            await asyncio.to_thread(prune_stores, directory)
+            store = directory / state.store
+            if state.base_tree and (
+                not re.fullmatch("[a-f0-9]{64}", state.base_tree)
+                or not (store / state.base_tree).is_file()
+            ):
+                state.finish(Stop.EXPIRED, "Start a new loop to record a fresh baseline.")
+                return
+            self.ensure_active()
+            self.tracker = await ChangeTracker.open(panel._get_project_root(), store)
+            if not state.base_tree:
+                state.base_tree = state.last_tree = await self._baseline()
+            if not resuming and state.phase == Phase.BUILD.value:
+                panel._add_system_message(
+                    f"**Review loop** · {model_name(panel, state.builder_id)} builds, "
+                    f"{model_name(panel, state.reviewer_id)} reviews · up to "
+                    f"{state.config.max_rounds} review rounds"
+                )
+            await self._save()
+            if state.audit and state.round == 0:
+                # Nothing has been changed yet: the reviewer reads the
+                # code as it is, and the loop then waits for your choice.
+                state.phase = Phase.REVIEW.value
+                state.pending_tree = await self.tracker.snapshot()
+                await self._save()
+                self.ensure_active()
+                state.finish(*await self._audit())
+                return
+            while True:
+                self.ensure_active()
+                if state.round >= min(MAX_ROUNDS, state.config.max_rounds):
+                    state.finish(Stop.ROUND_CAP)
+                    return
+                if state.phase in (Phase.BUILD.value, Phase.FIX.value):
+                    if (
+                        state.audit
+                        and state.round == 1
+                        and (not state.phase_started or state.pause_tree == state.audit_tree)
+                    ):
+                        # A choice can be made much later, including after a restart.
+                        # Older saved audits used last_tree for the audited snapshot.
+                        state.audit_tree = state.audit_tree or state.last_tree
+                        if await self.tracker.snapshot() != state.audit_tree:
+                            state.finish(*self._invalidate_audit())
+                            return
+                        self.ensure_active()
+                    # A new builder pass can invalidate the previous report.
+                    state.files = None
+                    state.pause_tree = ""
+                    stop = await self._build(resuming)
+                    resuming = False
+                    if stop:
+                        await self._note_files()
+                        state.finish(*stop)
+                        return
+                    state.phase_started = False
+                    state.phase = Phase.REVIEW.value
+                    await self._save()
+                if state.phase != Phase.REVIEW.value:
+                    raise TrackingError("Unknown loop phase.")
+                tree = await self.tracker.snapshot()
+                if state.pending_tree and state.pending_tree != tree:
+                    state.finish(
+                        Stop.CHANGED,
+                        "Files changed while paused. Review the updated files before approval.",
+                    )
+                    return
+                state.pending_tree = tree
+                changes = await self.tracker.changes(state.last_tree, tree)
+                cumulative = (
+                    changes
+                    if state.base_tree == state.last_tree
+                    else await self.tracker.changes(state.base_tree, tree)
+                )
+                state.files = "" if cumulative.empty else cumulative.summary()
+                first_pass = state.round == 0 or (state.audit and state.round == 1)
+                # The Git baseline can include work from before the audit.
+                # Only changes relative to the audited tree count as fixes.
+                unchanged = (
+                    tree == state.audit_tree
+                    if state.audit and state.audit_tree
+                    else cumulative.empty
+                )
+                if unchanged and first_pass:
+                    # The builder did nothing: it was blocked, thinks the
+                    # work is done, or needs something from you (its last
+                    # message says which). Ending with "nothing to review"
+                    # left no way on; the loop waits for your reply and
+                    # the builder carries on with the same task.
+                    state.pending_tree = ""
+                    state.pause_tree = tree
+                    state.phase = Phase.FIX.value if state.round else Phase.BUILD.value
+                    state.phase_started = True
+                    state.waiting_for_user = True
+                    state.finish(
+                        Stop.NEEDS_YOU,
+                        "The builder changed no files, so there is nothing to review yet. "
+                        "Its last message says why. Reply to continue this loop.",
+                    )
+                    return
+                if unchanged:
+                    state.finish(Stop.NOTHING)
+                    return
+                await self._save()
+                self.ensure_active()
+                outcome = await self._review(changes, cumulative)
+                if outcome[0] == "done":
+                    if outcome[1] == Stop.ROUND_CAP:
+                        state.phase = Phase.FIX.value
+                        state.fix_reason = "findings" if state.blocking() else "checks"
+                    state.finish(
+                        Stop(outcome[1]), state.stop_detail if outcome[1] != Stop.APPROVED else ""
+                    )
+                    return
+                state.phase, state.fix_reason = Phase.FIX.value, outcome[1]
+                await self._save()
+        except asyncio.CancelledError:
+            state.finish(Stop.STOPPED)
+        except Exception as error:
+            logger.exception("review loop failed")
+            state.finish(Stop.FAILED, f"{type(error).__name__}: {error}")
+        finally:
+            try:
+                await self._save()
+            finally:
+                self._end()
+
+    # ── Phases ──
+
+    async def _build(self, resuming: bool):
+        """One builder phase. Returns ``(Stop, detail)`` to end the loop, or None."""
+        from polyglot_ai.core.ai.models import Message
+        from polyglot_ai.ui.panels.chat_panel import StreamOutcome
+
+        panel, state = self.panel, self.state
+        if (
+            not panel._model_picker.select(state.builder_id)
+            or panel._model_picker.current_id() != state.builder_id
+        ):
+            return (
+                Stop.FAILED,
+                f"The builder, {model_name(panel, state.builder_id)}, is no longer available.",
+            )
+        panel.set_agent_mode(True, save=False)
+        conversation = panel._current_conversation
+        start = len(conversation.messages)
+        if state.phase == Phase.BUILD.value and not resuming:
+            panel._add_system_message(f"**Build** · {model_name(panel, state.builder_id)}")
+            conversation.messages.append(
+                Message(role="user", content=state.task, task_id=state.store)
+            )
+            panel._add_message_widget("user", state.task)
+        elif resuming:
+            panel._add_system_message(
+                f"**Resuming the loop** · {model_name(panel, state.builder_id)}"
+            )
+            answers = (
+                sum(m.role == "user" and m.task_id == state.store for m in conversation.messages)
+                - 1
+            )
+            if state.answers and answers < len(state.answers):
+                conversation.messages.append(
+                    Message(role="user", content=state.answers[-1], task_id=state.store)
+                )
+                panel._add_message_widget("user", state.answers[-1])
+            else:
+                conversation.messages.append(Message(role="user", content=_CONTINUE, origin="app"))
+        else:
+            reviewer = model_name(panel, state.reviewer_id)
+            text = fix_message(state, reviewer, state.fix_reason)
+            count = len(state.blocking())
+            what = (
+                "the checks"
+                if state.fix_reason == "checks"
+                else f"{count} finding{'s' if count != 1 else ''}"
+            )
+            panel._add_system_message(
+                f"**Fix** · round {state.round} · {what} to {model_name(panel, state.builder_id)}"
+            )
+            conversation.messages.append(Message(role="user", content=text, origin="app"))
+        await panel._persist_conversation()
+        if not resuming:
+            self.check_trees.clear()
+        state.phase_started = True
+        await self._save()
+        self.ensure_active()
+        if panel._model_picker.current_id() != state.builder_id:
+            return Stop.FAILED, "The pinned builder is no longer selected."
+        panel._last_error_kind = None
+        kept_going = 0
+        since = start
+        while True:
+            outcome = await panel._stream_response()
+            # The builder's stream turns the streaming UI off when it ends; the
+            # loop goes on (snapshots, the review), so Stop stays in reach.
+            panel._set_streaming_ui(True)
+            # Only what it said since it was last sent back to work: an
+            # earlier "partial" must not outlive the work that finished it.
+            status, note = self._completion(conversation.messages[since:])
+            if (
+                outcome != StreamOutcome.COMPLETED
+                or self.rejected
+                or status not in ("partial", "verification_failed")
+                or kept_going >= MAX_KEEP_GOING
+            ):
+                break
+            # It says itself that it isn't done: back to work, not to review
+            # and not to the user, a bounded number of times.
+            kept_going += 1
+            self.ensure_active()
+            panel._add_system_message(
+                "**Continue** · the builder reported "
+                + ("failing checks" if status == "verification_failed" else "unfinished work")
+            )
+            conversation.messages.append(Message(role="user", content=_KEEP_GOING, origin="app"))
+            since = len(conversation.messages)
+            await panel._persist_conversation()
+        panel._set_agent_status("Review loop · recording the changes...")
+        new = conversation.messages[start:]
+        self._record_usage("build" if state.round == 0 else "fix", state.builder_id, new)
+        found = checks_run(new, self.check_trees)
+        # Resuming the same phase (after Stop or a question): the checks
+        # it ran before still count, judged against their own snapshots.
+        state.checks = combine_checks([*state.checks, *found]) if resuming else found
+        self.ensure_active()
+        statuses = {}
+        for msg in new:
+            if msg.role == "assistant" and msg.content:
+                statuses.update(parse_builder_status(msg.content))
+        blocked = apply_builder(state, statuses) if state.round else []
+        if self.rejected:
+            state.waiting_for_user = True
+            return Stop.NEEDS_YOU, "Tool rejected. Send instructions to continue this loop."
+
+        if outcome == StreamOutcome.CANCELLED:
+            return Stop.STOPPED, ""
+        if outcome == StreamOutcome.FAILED:
+            kind = panel._last_error_kind or ""
+            if kind in LIMIT_KINDS:
+                return (
+                    Stop.LIMIT,
+                    f"{model_name(panel, state.builder_id)}: {kind.replace('_', ' ')}.",
+                )
+            return Stop.FAILED, f"The builder's reply failed ({kind or 'unknown error'})."
+        if outcome == StreamOutcome.PAUSED:
+            return Stop.NEEDS_YOU, "The builder paused; see its note above."
+        last = next((m for m in reversed(new) if m.role == "assistant" and m.content), None)
+        text = (last.content or "") if last else ""
+        if blocked:
+            state.waiting_for_user = True
+            return Stop.NEEDS_YOU, "The builder couldn't fix " + ", ".join(
+                blocked
+            ) + ". Send instructions to continue."
+        if status == "completed":
+            return None  # whatever its last sentence ends with
+        if status in ("needs_input", "blocked", "partial", "verification_failed"):
+            state.waiting_for_user = True
+            what = {
+                "needs_input": "The builder needs a decision from you",
+                "blocked": "The builder is blocked",
+                "partial": "The builder says the work is not finished",
+                "verification_failed": "The builder's checks are still failing",
+            }[status]
+            return (
+                Stop.NEEDS_YOU,
+                f"{what}{': ' + note if note else '.'} Reply to continue this loop.",
+            )
+        # No STATUS line (an older conversation, or a model that left it
+        # out): the closing question mark is the only sign there is.
+        if text.rstrip().endswith("?"):
+            state.waiting_for_user = True
+            return Stop.NEEDS_YOU, "Send your answer to continue this loop."
+        return None
+
+    @staticmethod
+    def _completion(messages) -> tuple[str, str]:
+        """The builder's last STATUS line in this phase.
+
+        Looked for in every reply of the phase, not only the last: the
+        summary carries it, and the answer to the app's own "are you
+        done?" check comes after the summary.
+        """
+        said = "\n".join(m.content for m in messages if m.role == "assistant" and m.content)
+        return parse_builder_completion(said)
+
+    async def _baseline(self) -> str:
+        """Where the loop's changes are counted from.
+
+        Normally the project as it is now, so the reviewer judges only
+        what the loop changes; the number of files that already had
+        uncommitted changes is noted for the report. With **Review from
+        the last commit**, the last commit, so round 1 covers that work too.
+        """
+        from polyglot_ai.core.review.loop_changes import TrackingError
+
+        state, tracker = self.state, self.tracker
+        current = await tracker.snapshot()
+        if tracker.skipped:
+            names = ", ".join(sorted(tracker.skipped))
+            self.panel._add_system_message(
+                f"Changes inside {names} aren't part of this loop: Git keeps "
+                f"{'it as a submodule' if len(tracker.skipped) == 1 else 'them as submodules'}, "
+                "a separate repository whose files it doesn't list here."
+            )
+        try:
+            committed = await tracker.committed_snapshot(current)
+        except TrackingError as error:
+            if state.config.from_commit:
+                self.panel._add_system_message(
+                    f"{error} The loop reviews only what it changes from now on."
+                )
+                state.config.from_commit = False
+            return current
+        if state.config.from_commit:
+            return committed
+        earlier = await tracker.changes(committed, current)
+        state.preexisting = len(earlier.files)
+        return current
+
+    async def _note_files(self) -> None:
+        """Collect a best-effort file list without overriding the builder's stop reason."""
+        from polyglot_ai.core.review.loop_changes import TrackingError
+
+        state = self.state
+        if self.tracker is None or not state.base_tree:
+            return
+        try:
+            state.pause_tree = await self.tracker.snapshot()
+            changes = await self.tracker.changes(state.base_tree, state.pause_tree)
+        except (TrackingError, OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            logger.warning("review loop: could not collect file changes for report", exc_info=True)
+            return
+        state.files = "" if changes.empty else changes.summary()
+
+    async def _review(self, changes, cumulative):
+        """One review round. Returns ``("done", Stop)`` or ``("fix", why)``."""
+        from polyglot_ai.core.ai.tools.definitions import TOOL_DEFINITIONS
+        from polyglot_ai.core.review.loop_reviewer import (
+            ReviewerFailed,
+            run_review,
+            tool_definitions,
+        )
+
+        from copy import deepcopy
+
+        panel, state = self.panel, deepcopy(self.state)
+        state.round += 1
+        reviewer = model_name(panel, state.reviewer_id)
+        found = (
+            panel._provider_manager.get_provider_for_model(state.reviewer_id)
+            if panel._provider_manager
+            else None
+        )
+        if not found or f"{found[0].name}:{found[1]}" != state.reviewer_id:
+            self.state.stop_detail = f"The reviewer, {reviewer}, is no longer available."
+            return "done", Stop.FAILED
+        provider, model_id = found
+        panel._add_system_message(
+            f"**Review** · round {state.round} of {state.config.max_rounds} · {reviewer}"
+        )
+        panel._set_streaming_ui(True)
+        panel._set_agent_status(f"Reviewing · {reviewer}...")
+
+        root = self.tracker.root
+        depth = state.config.depth
+        execute, related, indexer = self._reading_tools(depth)
+
+        def loop_changes(path, scope="round"):
+            selected = cumulative if scope == "cumulative" else changes
+            if not path:
+                return selected.summary()
+            return selected.for_path(path) or f"{path} did not change."
+
+        from polyglot_ai.core.ai.context_budget import estimate
+
+        # Where the changed code is used. Worked out here, not left to the
+        # reviewer to go looking for: the callers a diff doesn't show are
+        # where a change breaks things.
+        impact = ""
+        # Unlike an explicit tool read, this map sends excerpts automatically.
+        if (
+            related
+            and panel._setting("ai.auto_context") is not False
+            and panel._setting("ai.context_mode") in ("smart", "deep")
+        ):
+            from polyglot_ai.core.review.loop_impact import impact_map
+
+            try:
+                excluded = frozenset(
+                    path for path, mode in panel._rules_for(root).items() if mode == "Exclude"
+                )
+                impact = await asyncio.to_thread(
+                    impact_map, root, changes, indexer, deep=depth == "deep", excluded=excluded
+                )
+            except Exception:  # a convenience for the reviewer, never a reason to fail a review
+                logger.warning("review loop: could not work out the impact map", exc_info=True)
+            self.ensure_active()
+
+        budget = DIFF_CHARS if model_id.lower().startswith(("claude", "gpt-5", "gemini")) else 36000
+        budget = max(1000, budget - len(impact) - 3 * estimate(review_request(state, "", "")))
+        limit = budget // 2 if state.round > 1 else budget
+        request = review_request(state, changes.render(limit), changes.summary()[:3000], impact)
+        if state.round > 1:
+            request += (
+                "\nCheck the full result against the original request before approval. Use loop_changes with scope cumulative for omitted patches.\n<changes>\n"
+                + cumulative.render(limit)
+                + "\n</changes>"
+            )
+        from polyglot_ai.core.review.loop_reviewer import ReviewRound
+
+        result = ReviewRound(reply=None, text="")
+        recorded = False
+
+        def record_usage() -> None:
+            nonlocal recorded
+            if not recorded:
+                recorded = True
+                self.state.usage.append(
+                    {
+                        "phase": f"review {state.round}",
+                        "model": state.reviewer_id,
+                        "in": result.tokens_in,
+                        "out": result.tokens_out,
+                    }
+                )
+
+        try:
+            await run_review(
+                provider,
+                model_id,
+                reviewer_system_prompt(state.floor, depth, related_files=related),
+                request,
+                tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
+                execute=execute,
+                loop_changes=loop_changes,
+                max_tool_rounds=DEPTH_TOOL_ROUNDS[depth],
+                ensure_active=self.ensure_active,
+                on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
+                result=result,
+                follow_up=lambda reply: evidence_request(reply, state.floor),
+            )
+        except ReviewerFailed as error:
+            if error.kind in LIMIT_KINDS:
+                self.state.stop_detail = f"{reviewer}: {error.kind.replace('_', ' ')}."
+                return "done", Stop.LIMIT
+            self.state.stop_detail = f"The reviewer's request failed: {str(error)[:300]}"
+            return "done", Stop.FAILED
+        finally:
+            # Tokens a failed or stopped review used are still in the report.
+            record_usage()
+            panel._set_agent_status("Review loop · recording the review...")
+        if result.reply is None:
+            add_review_card(panel, result.text or "(no reply)", reviewer)
+            self.state.stop_detail = "The reviewer's reply had no verdict the app could read."
+            return "done", Stop.FAILED
+        if await self.tracker.snapshot() != state.pending_tree:
+            self.state.stop_detail = (
+                "Files changed during review. Review the updated files before approval."
+            )
+            return "done", Stop.CHANGED
+        self.ensure_active()
+        apply_review(state, result.reply, changes.paths)
+        outcome = decide_after_review(state)
+        if outcome == ("done", Stop.FAILED):
+            self.state.stop_detail = state.stop_detail
+            return outcome
+        state.last_tree, state.pending_tree = state.pending_tree, ""
+        # Publish only the validated review fields. UI actions retain the original state object.
+        for field in (
+            "last_tree",
+            "pending_tree",
+            "round",
+            "rounds",
+            "ledger",
+            "fixed_prints",
+            "stalled",
+            "reopened",
+            "disputed_id",
+            "stop_detail",
+            "requirements",
+        ):
+            setattr(self.state, field, getattr(state, field))
+        add_review_card(panel, review_card(state, result), reviewer)
+        details = [
+            f"{f.id} · {f.title}\n"
+            + "\n".join(
+                f"  {label}: {value}"
+                for label, value in (
+                    ("What", f.body),
+                    ("When", f.reproduce),
+                    ("Impact", f.impact),
+                    ("Evidence", f.evidence),
+                    ("Fix", f.suggestion),
+                    ("Test", f.test),
+                    ("Reviewer", f.reviewer_note),
+                )
+                if value
+            )
+            for f in state.ledger.values()
+        ]
+        details.extend(f"{name} {arguments[:180]}" for name, arguments, _ in result.tool_log)
+        if details:
+            from polyglot_ai.core.security import redact_secrets_in_content
+
+            button = QPushButton("Review details")
+            label = QLabel(redact_secrets_in_content("\n".join(details)))
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.hide()
+            button.setCheckable(True)
+            button.toggled.connect(label.setVisible)
+            panel._message_layout.addWidget(button)
+            panel._message_layout.addWidget(label)
+        return outcome
+
+    def _reading_tools(self, depth: str):
+        """``(execute, related, indexer)``: how the reviewer reads the project.
+
+        Its own read-only registry rooted in the project, so nothing the
+        builder was allowed (extra folders, approvals) carries over.
+        ``related`` says whether the project's index can answer
+        ``related_files`` (not in a quick review, and only an index of
+        this project).
+        """
+        from polyglot_ai.core.ai.tools import ToolRegistry
+        from polyglot_ai.core.bridge import EventBus
+        from polyglot_ai.core.file_ops import FileOperations
+        from polyglot_ai.core.file_safety import resolve_project_path
+        from polyglot_ai.core.sandbox import Sandbox
+
+        panel = self.panel
+        root = self.tracker.root
+        ops = FileOperations(EventBus())
+        ops.set_project_root(root)
+        registry = ToolRegistry(Sandbox(root), ops)
+        indexer = getattr(getattr(panel, "_context_builder", None), "_indexer", None)
+        related = (
+            depth != "quick"
+            and indexer is not None
+            and bool(getattr(indexer, "is_ready", False))
+            and Path(getattr(indexer, "_project_root", None) or "").resolve()
+            == Path(root).resolve()
+        )
+
+        async def execute(name, arguments):
+            self.ensure_active()
+            if name == "related_files":
+                return await asyncio.to_thread(
+                    related_files, indexer, ops, arguments, depth == "deep"
+                )
+            args = json.loads(arguments)
+            if name == "git_show_file":
+                if not self.tracker.git or args.get("ref", "").startswith("-"):
+                    return "Error: git history unavailable."
+                from polyglot_ai.core.file_safety import check_blocked_file
+
+                path, relative = resolve_project_path(root, args.get("path", ""))
+                if not relative or any(
+                    check_blocked_file(part) for part in path.relative_to(root).parts
+                ):
+                    return "Error: blocked history path."
+                args["path"] = relative
+                arguments = json.dumps(args)
+            return await registry.execute(name, arguments)
+
+        return execute, related, indexer
+
+    async def _audit(self):
+        """The reviewer reads the existing code. Returns ``(Stop, detail)``.
+
+        Round 1 of a loop that starts with an audit. Nothing has changed
+        yet, so there is no diff: the reviewer is given the request and
+        an outline of the project, and its findings wait for the user's
+        choice (``fix_chosen``) instead of going straight to the builder.
+        """
+        from copy import deepcopy
+
+        from polyglot_ai.core.ai.models import Message
+        from polyglot_ai.core.file_safety import resolve_project_path
+        from polyglot_ai.core.ai.tools.definitions import TOOL_DEFINITIONS
+        from polyglot_ai.core.review.loop_impact import _is_test
+        from polyglot_ai.core.review.loop_reviewer import (
+            ReviewerFailed,
+            ReviewRound,
+            run_review,
+            tool_definitions,
+        )
+
+        panel, state = self.panel, deepcopy(self.state)
+        state.round = 1
+        reviewer = model_name(panel, state.reviewer_id)
+        found = (
+            panel._provider_manager.get_provider_for_model(state.reviewer_id)
+            if panel._provider_manager
+            else None
+        )
+        if not found or f"{found[0].name}:{found[1]}" != state.reviewer_id:
+            return Stop.FAILED, f"The reviewer, {reviewer}, is no longer available."
+        provider, model_id = found
+        conversation = panel._current_conversation
+        if not any(m.role == "user" and m.task_id == state.store for m in conversation.messages):
+            panel._add_system_message(
+                f"**Review loop** · audit first · {reviewer} reads the code as it is and "
+                "lists what it finds. Nothing is changed until you choose what "
+                f"{model_name(panel, state.builder_id)} fixes."
+            )
+            conversation.messages.append(
+                Message(role="user", content=state.task, task_id=state.store)
+            )
+            panel._add_message_widget("user", state.task)
+            await panel._persist_conversation()
+        panel._add_system_message(f"**Audit** · {reviewer} · depth {state.config.depth}")
+        panel._set_streaming_ui(True)
+        panel._set_agent_status(f"Auditing · {reviewer}...")
+
+        depth = state.config.depth
+        read_tool, related, _indexer = self._reading_tools(depth)
+        inspected: set[str] = set()
+
+        async def execute(name, arguments):
+            result = await read_tool(name, arguments)
+            # Count actual current file contents, never a directory listing,
+            # an error, a historical blob or the model's own coverage claim.
+            if name == "file_read" and result.strip() and not result.lstrip().startswith("Error:"):
+                _, relative = resolve_project_path(self.tracker.root, json.loads(arguments)["path"])
+                inspected.add(relative)
+            return result
+
+        outline = ""
+        if (
+            panel._setting("ai.auto_context") is not False
+            and panel._setting("ai.context_mode") != "off"
+        ):
+            try:
+                excluded = frozenset(
+                    path
+                    for path, mode in panel._rules_for(self.tracker.root).items()
+                    if mode == "Exclude"
+                )
+                paths = await asyncio.to_thread(self.tracker.files, state.pending_tree, excluded)
+                outline = project_outline(paths)
+            except Exception:
+                logger.warning(
+                    "review loop: could not list the project for the audit", exc_info=True
+                )
+        result = ReviewRound(reply=None, text="")
+        try:
+            await run_review(
+                provider,
+                model_id,
+                audit_system_prompt(state.floor, depth, related_files=related),
+                audit_request(state, outline),
+                tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
+                execute=execute,
+                # Nothing has changed yet: there is no diff to ask for.
+                loop_changes=lambda path, scope="round": "Nothing has been changed yet.",
+                # An audit reads far more than a review of one change.
+                max_tool_rounds=DEPTH_TOOL_ROUNDS[depth] * 2,
+                ensure_active=self.ensure_active,
+                on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
+                result=result,
+                follow_up=lambda reply: evidence_request(reply, state.floor),
+            )
+        except ReviewerFailed as error:
+            if error.kind in LIMIT_KINDS:
+                return Stop.LIMIT, f"{reviewer}: {error.kind.replace('_', ' ')}."
+            return Stop.FAILED, f"The reviewer's request failed: {str(error)[:300]}"
+        finally:
+            # Tokens a failed or stopped audit used are still in the report.
+            self.state.usage.append(
+                {
+                    "phase": "audit",
+                    "model": state.reviewer_id,
+                    "in": result.tokens_in,
+                    "out": result.tokens_out,
+                }
+            )
+            panel._set_agent_status("Review loop · recording the audit...")
+        if await self.tracker.snapshot() != state.pending_tree:
+            return self._invalidate_audit()
+        self.ensure_active()
+        if result.reply is None:
+            add_review_card(panel, result.text or "(no reply)", reviewer)
+            return Stop.FAILED, "The reviewer's reply had no findings list the app could read."
+        if not inspected:
+            return Stop.FAILED, (
+                "Insufficient audit coverage. The reviewer read no nonempty project files. "
+                "Start the audit again to inspect the code."
+            )
+        if not result.reply.findings and result.reply.verdict != "approve":
+            return (
+                Stop.FAILED,
+                "The reviewer requested changes without listing any findings. Retry the audit.",
+            )
+        apply_review(state, result.reply, set())
+        tests = sum(_is_test(path) for path in inspected)
+        state.rounds[0].coverage = (
+            f"Audit coverage · {len(inspected)} distinct file{'s' if len(inspected) != 1 else ''} read, "
+            f"including {tests} test file{'s' if tests != 1 else ''}. "
+            "This is a limited review."
+        )
+        state.audit_tree = state.pending_tree
+        if not state.config.from_commit:
+            state.base_tree = state.audit_tree
+        # What the builder changes is counted from here: the code as audited.
+        state.last_tree, state.pending_tree = state.pending_tree, ""
+        for name in (
+            "base_tree",
+            "last_tree",
+            "pending_tree",
+            "audit_tree",
+            "round",
+            "rounds",
+            "ledger",
+        ):
+            setattr(self.state, name, getattr(state, name))
+        add_review_card(panel, audit_card(state, result), reviewer)
+        suggested = len(state.blocking())
+        if not state.ledger:
+            return Stop.AUDIT, "The audit found nothing to fix. Nothing was changed."
+        return (
+            Stop.AUDIT,
+            f"{len(state.ledger)} finding{'s' if len(state.ledger) != 1 else ''}, "
+            f"{suggested} suggested for fixing. Nothing has been changed: tick the ones you "
+            "want fixed and click Fix selected.",
+        )
+
+    # ── Bookkeeping ──
+
+    def _record_usage(self, phase: str, model: str, messages) -> None:
+        tokens_in = sum(m.tokens_in or 0 for m in messages if m.role == "assistant")
+        tokens_out = sum(m.tokens_out or 0 for m in messages if m.role == "assistant")
+        self.state.usage.append(
+            {"phase": phase, "model": model, "in": tokens_in, "out": tokens_out}
+        )
+
+    async def _save(self) -> None:
+        panel = self.panel
+        conversation = self._conversation
+        if not panel._db or conversation is None:
+            return
+        try:
+            if not conversation.id and conversation is panel._current_conversation:
+                await panel._persist_conversation()
+            if not conversation.id:
+                return
+            await panel._db.set_review_loop(conversation.id, self.state.to_json())
+        except Exception:
+            logger.exception("review loop: could not save the loop")
+
+    def _end(self) -> None:
+        panel = self.panel
+        panel._workflow_running = False
+        panel._loop_running = False
+        panel._workflow_task = None
+        panel._review_loop = None
+        # The loop reports its own end (see ``_finished``), not as an ordinary reply.
+        panel._turn_started = None
+        if panel._streaming:
+            panel._set_streaming_ui(False)
+        _lock_modes(panel, False)
+        panel.set_agent_mode(self._agent_before, save=False)
+        if self._plan_before and not panel._plan_mode:
+            panel._toggle_plan_mode()
+        if (
+            self._conversation is panel._current_conversation
+            and self._start_model
+            and panel._model_picker.current_id() != self._start_model
+        ):
+            if panel._model_picker.select(self._start_model):
+                panel._remember_conversation_model(self._start_model)
+        # An audit with findings goes on when the user has chosen: its
+        # snapshots are what the fixes will be measured against.
+        goes_on = self.state.stop in RESUMABLE or (
+            self.state.stop == Stop.AUDIT and bool(self.state.ledger)
+        )
+        if self.tracker is not None and (
+            not goes_on or (self.state.stop == Stop.ROUND_CAP and self.state.round >= MAX_ROUNDS)
+        ):
+            self.tracker.close()
+        if self._conversation is panel._current_conversation:
+            panel._saved_loop = self.state
+            _finished(panel, self.state)
+
+
+def related_files(indexer, ops, arguments: str, deep: bool) -> str:
+    """Answer the reviewer's ``related_files``: paths from the project's index.
+
+    Only paths the reviewer's own read tools would open are listed, so
+    the lookup can't name a file that ``file_read`` then refuses, or one
+    the project's ignore and secret rules keep out.
+    """
+    try:
+        query = str(json.loads(arguments or "{}").get("query") or "").strip()
+    except (ValueError, AttributeError):
+        query = ""
+    if not query:
+        return "Error: give a query."
+    try:
+        hits = indexer.query(query[:500], top_k=12, deep=deep)
+    except Exception as error:  # the index is a convenience, never a reason to fail a review
+        logger.warning("review loop: related_files failed: %s", error)
+        return "Error: the project index is not available. Use file_search instead."
+    listed = []
+    for hit in hits:
+        path = hit[0] if isinstance(hit, (tuple, list)) else str(hit)
+        if ops._read_block(Path(path), directory=False):
+            continue
+        listed.append(path)
+    return "\n".join(listed) or "No related files found. Try file_search with a name from the code."
+
+
+def builder_instruction(panel: "ChatPanel") -> str:
+    """What the builder is told about the loop it works in."""
+    loop = panel._review_loop
+    state = loop.state if loop is not None else None
+    if state is None:
+        return ""
+    reviewer = model_name(panel, state.reviewer_id)
+    project = state.project_name or "the project"
+    scope = (
+        "everything changed since the project's last commit, including work done before this loop"
+        if state.config.from_commit
+        else "the changes you make in this loop"
+    )
+    return (
+        "\n\n[REVIEW LOOP] You are the builder in a review loop. When you finish, "
+        f"{reviewer} reviews {scope} automatically, and its findings come back to you as a "
+        "message from the app: fix the ones you agree with, and give your reason for any you "
+        "don't. So don't ask the user how to get a review or whether to review before or "
+        "after committing, and don't suggest the Review panel. Don't commit, push or open a "
+        "pull request during the loop, even if the user asked: the review comes first, and "
+        "the user commits after the loop. If the user asked for a commit, say in your "
+        "summary that it is left for after the review.\n"
+        "Before you change anything: read the whole request and note each thing it asks "
+        "for; read the files involved, what depends on them and the tests that cover them; "
+        "see how the project already does this kind of thing. Leave alone changes in the "
+        "project that aren't yours.\n"
+        "While you work: follow the project's conventions; change what the request needs "
+        "and don't refactor around it; fix causes, not symptoms; add a regression test for "
+        "a defect you fixed; work through errors you can recover from.\n"
+        "Say where you are at natural milestones, in a sentence or two: what you found, "
+        "what you changed, what you are checking next. Not for each file you read or tool "
+        "you call.\n"
+        "Before you hand over: read your own final diff; check nothing is half done and "
+        "every part of the request is covered; run the project's tests, linters and type "
+        "checks. If a direct command such as pytest isn't available, look for the "
+        "project's own way (a Makefile target, package scripts, a Docker or compose setup, "
+        "the README) before giving up. Say what you could not verify.\n"
+        "Ask the user only for a decision you can't make yourself. Finish with a short "
+        "summary of what you changed and what you ran, and then, as the last line, exactly "
+        "one of:\n"
+        "STATUS: completed\n"
+        "STATUS: needs_input — the decision you need\n"
+        "STATUS: blocked — what stops you\n"
+        "STATUS: verification_failed — what still fails\n"
+        "STATUS: partial — what is left\n"
+        "The app reads that line to decide what happens next: completed starts the review, "
+        "needs_input and blocked wait for the user, the last two send you back to work.\n"
+        f"You can change files only in {project}; other folders open in the Explorer are "
+        "read-only. If the task needs changes elsewhere, say so in one or two lines and stop, "
+        "rather than looking for a way round it."
+    )
+
+
+def _lock_modes(panel: "ChatPanel", locked: bool) -> None:
+    """Grey out Chat, Plan and Agent for the loop; afterwards, as the model allows."""
+    chat = getattr(panel, "_chat_btn", None)
+    if chat is not None:
+        chat.setEnabled(not locked)
+    current = panel._model_picker.current_id() if hasattr(panel, "_model_picker") else None
+    if not locked and current and hasattr(panel, "_apply_model_limits"):
+        panel._apply_model_limits(current)  # reads _loop_running, already False
+        return
+    for name in ("_plan_btn", "_agent_btn"):
+        button = getattr(panel, name, None)
+        if button is not None:
+            button.setEnabled(not locked)
+
+
+def add_review_card(panel: "ChatPanel", text: str, reviewer: str) -> None:
+    """A review, shown as the reviewer's message with nothing to act on.
+
+    As an ordinary assistant message it had Regenerate (which replaced the
+    builder's last reply with one from the chat's own model) and Apply on
+    the reviewer's code suggestions. A review is something to read.
+    """
+    widget = panel._make_message("assistant", text, reviewer)
+    widget.setObjectName("reviewLoopCard")
+    for button in widget.findChildren(QPushButton):
+        if button.toolTip() == "Regenerate":
+            button.hide()
+    panel._message_layout.addWidget(widget)
+    panel._scroll_to_bottom()
+
+
+def combine_checks(checks: list[dict]) -> list[dict]:
+    """The latest run of each check, with runners that never started dropped.
+
+    A command that couldn't start (no ``python``, no pytest) is replaced
+    by a later passing check of its kind. A real failure stays until that
+    same command passes.
+    """
+    latest: dict[str, dict] = {}
+    for check in checks:
+        key = check.get("identity") or check["command"]
+        latest.pop(key, None)
+        latest[key] = check
+    passed_kinds: set[tuple] = set()
+    kept = []
+    for check in reversed(list(latest.values())):
+        scope = (check.get("directory_id"), check.get("kind"))
+        if check.get("runner_missing") and scope in passed_kinds:
+            continue
+        if check.get("passed"):
+            passed_kinds.add(scope)
+        kept.append(check)
+    return kept[::-1]
+
+
+#: Options of ``docker compose``, ``exec`` and ``run`` that take a value.
+_CONTAINER_VALUE_OPTIONS = frozenset(
+    {
+        "-f",
+        "--file",
+        "-p",
+        "--project-name",
+        "--project-directory",
+        "--env-file",
+        "--profile",
+        "-e",
+        "--env",
+        "-u",
+        "--user",
+        "-w",
+        "--workdir",
+        "--index",
+        "--name",
+    }
+)
+#: The ones that don't. Anything else (``-d``, ``--entrypoint``) and the
+#: command is not read as a check.
+_CONTAINER_FLAGS = frozenset(
+    {"-T", "--no-TTY", "--no-tty", "--rm", "-i", "-t", "-it", "--interactive", "--tty", "--no-deps"}
+)
+_CONTAINER_TOOLS = frozenset({"docker", "podman", "docker-compose", "podman-compose"})
+
+
+def _past_options(words: list[str], at: int) -> int | None:
+    """The index after the options at ``at``; None if one isn't known."""
+    while at < len(words) and words[at].startswith("-"):
+        option = words[at]
+        if option.startswith("--") and "=" in option:
+            option, at = option.split("=", 1)[0], at + 1
+            if option not in _CONTAINER_VALUE_OPTIONS:
+                return None
+        elif option in _CONTAINER_VALUE_OPTIONS:
+            at += 2
+        elif option in _CONTAINER_FLAGS:
+            at += 1
+        else:
+            return None
+    return at
+
+
+def _container_command(argv: list[str]) -> tuple[str, list[str]]:
+    """``(subcommand, what it runs)`` for a docker or compose command.
+
+    ``("exec", ["python", "manage.py", "test"])`` for ``docker compose
+    exec -T backend python manage.py test``; ``("config", [])`` for
+    ``docker compose config``; ``("", [])`` when it can't be read.
+    """
+    from pathlib import PurePosixPath
+
+    if not argv or PurePosixPath(argv[0]).name not in _CONTAINER_TOOLS:
+        return "", []
+    compose = PurePosixPath(argv[0]).name.endswith("-compose")
+    words = argv[1:]
+    at = _past_options(words, 0)
+    if at is not None and not compose and at < len(words) and words[at] == "compose":
+        compose, at = True, _past_options(words, at + 1)
+    if at is None or at >= len(words):
+        return "", []
+    sub = words[at]
+    if sub == "build" or (compose and sub == "config"):
+        return sub, words[at + 1 :]
+    if sub not in ("exec", "run"):
+        return "", []
+    at = _past_options(words, at + 1)
+    # The service (or container, or image), then the command it runs.
+    if at is None or at + 1 >= len(words):
+        return "", []
+    return sub, words[at + 1 :]
+
+
+def is_check(command: str) -> bool:
+    """Whether ``command`` tests, lints, type-checks or builds the project.
+
+    Wider than what Agent mode runs without asking: this decides only
+    what counts as a check once it has run. It also reads a check run
+    inside a container (``docker compose exec backend pytest``), Django's
+    own runner (``python manage.py test``), ``npx`` in front of a known
+    tool, and a compose file being validated or built. A project whose
+    tools live in its containers could otherwise never show a check, and
+    a loop that requires checks could never be approved.
+    """
+    import shlex
+    from pathlib import PurePosixPath
+
+    from polyglot_ai.core.ai.tools.agent_policy import is_verification_command
+
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    if not argv:
+        return False
+    if any(
+        word.split("=", 1)[0] in {"--help", "--version", "--dry-run", "--collect-only", "-h", "-V"}
+        for word in argv
+    ):
+        return False
+    sub, inner = _container_command(argv)
+    if sub == "config":
+        # Only validation and normal rendering count, not service or image listings.
+        return inner in (
+            [],
+            ["-q"],
+            ["--quiet"],
+            ["--format", "json"],
+            ["--format", "yaml"],
+            ["--format=json"],
+            ["--format=yaml"],
+        )
+    if sub == "build":
+        return not any(
+            word.split("=", 1)[0] in {"--print", "--call", "--list-targets", "--outline", "--check"}
+            for word in inner
+        )
+    if inner:
+        return is_check(shlex.join(inner))
+    if is_verification_command(command):
+        return not any(word in {"format", "fmt"} for word in argv) and not any(
+            PurePosixPath(word).name in {"black", "isort", "gofmt", "rustfmt", "prettier"}
+            for word in argv[:3]
+        )
+    base, rest = PurePosixPath(argv[0]).name, argv[1:]
+    if re.fullmatch(r"python[\d.]*", base):
+        return (
+            len(rest) >= 2
+            and PurePosixPath(rest[0]).name == "manage.py"
+            and rest[1] in ("test", "check")
+        )
+    if base == "npx":
+        while rest and rest[0] in ("--no-install", "--yes", "-y", "--no"):
+            rest = rest[1:]
+        return bool(rest) and (rest[:2] == ["next", "build"] or is_check(shlex.join(rest)))
+    return False
+
+
+def check_command(call):
+    if not call or call.function_name != "shell_exec":
+        return ""
+    try:
+        command = str(json.loads(call.arguments or "{}").get("command") or "")
+    except (ValueError, AttributeError):
+        return ""
+    return command if is_check(command) else ""
+
+
+def checks_run(messages, trees=None) -> list[dict]:
+    from polyglot_ai.core.security import redact_secrets_in_content
+
+    calls = {
+        call.id: call
+        for message in messages
+        if message.role == "assistant" and message.tool_calls
+        for call in message.tool_calls
+    }
+    checks = []
+    for message in messages:
+        if message.role != "tool":
+            continue
+        call = calls.get(message.tool_call_id)
+        command = check_command(call)
+        if not command:
+            if (
+                call
+                and call.function_name
+                in (
+                    "file_write",
+                    "file_patch",
+                    "file_delete",
+                    "dir_delete",
+                    "dir_create",
+                    "shell_exec",
+                )
+                and trees is None
+            ):
+                for entry in checks:
+                    entry["passed"] = False
+            continue
+        output = message.content or ""
+        code = re.search(r"\[exit code: (-?\d+)\]\s*$", output)
+        failed = (
+            not output
+            or bool(code and int(code[1]))
+            or output.startswith(("Error", "Command blocked", "Blocked", "User rejected"))
+        )
+        # Store only redacted labels and fingerprints in the check report.
+        # Deduplicate by their full values, never by the shortened display label.
+        directory = str(json.loads(call.arguments).get("workdir") or ".")
+        identity = hashlib.sha256(json.dumps([directory, command]).encode()).hexdigest()
+        label = redact_secrets_in_content(command)
+        if len(label) > 200:
+            label = label[:119] + "…" + label[-80:]
+        if directory != ".":
+            label = f"[{redact_secrets_in_content(directory)[:100]}] {label}"
+        checks.append(
+            {
+                "identity": identity,
+                "directory_id": hashlib.sha256(directory.encode()).hexdigest(),
+                "command": label,
+                "output": redact_secrets_in_content(output)[-300:].replace("\n", " "),
+                "tree": (trees or {}).get(call.id),
+                "kind": "test"
+                if "test" in command
+                else "build"
+                if "build" in command
+                else "lint/type",
+                "exit": int(code[1]) if code else "unknown" if failed else 0,
+                "passed": not failed and (trees is None or call.id in trees),
+                "runner_missing": failed and _runner_missing(command, output),
+            }
+        )
+    # Only a runner that never started can be replaced by a different
+    # command. Real failures stay visible until that same command passes.
+    return combine_checks(checks)
+
+
+def _runner_missing(command: str, output: str) -> bool:
+    """Recognize launcher errors only, never errors inside a running suite."""
+    import shlex
+
+    args = shlex.split(command)
+    diagnostic = re.sub(r"\n\[exit code: -?\d+\]\s*$", "", output).strip()
+    if re.fullmatch(
+        r"Error executing command: (?:\[Errno 2\] )?No such file(?: or directory)?"
+        r"""(?:: ['"]""" + re.escape(args[0]) + r"""['"])?""",
+        diagnostic,
+    ):
+        return True
+    if len(args) >= 3 and args[1] == "-m":
+        return bool(
+            re.fullmatch(
+                r"(?:[^\n]*python[\d.]*: )?No module named " + re.escape(args[2]),
+                diagnostic,
+            )
+        )
+    return False
+
+
+def audit_card(state: LoopState, result) -> str:
+    """The audit as the reviewer's message: what it found, most serious first."""
+    reply = result.reply
+    count = len(state.ledger)
+    lines = [f"**Audit — {count} finding{'s' if count != 1 else ''}**"]
+    if state.rounds:
+        lines.extend(state.rounds[0].audit_details())
+    if reply.summary:
+        lines.append(reply.summary)
+    rows = [
+        f"| {f.id} | {f.severity} | `{f.file}{':' + str(f.line) if f.line else ''}` | "
+        f"{f.title.replace('|', '/')} | "
+        + ("suggested" if f.status == "open" else f"listed ({f.parked_because})")
+        + " |"
+        for f in state.ledger.values()
+    ]
+    if rows:
+        lines.append(
+            "| | Severity | Where | Finding | |\n|---|---|---|---|---|\n" + "\n".join(rows)
+        )
+    # The user chooses from these, so each is given in full: a title
+    # alone doesn't say whether a finding is worth a change.
+    for f in state.ledger.values():
+        where = f"{f.file}:{f.line}" if f.line else f.file
+        detail = [
+            f"**{f.id} · {f.severity}" + (f" · `{where}`" if where else "") + f"** — {f.title}"
+        ]
+        if f.body:
+            detail.append(f.body)
+        if f.reproduce:
+            detail.append(f"When: {f.reproduce}")
+        if f.impact:
+            detail.append(f"Impact: {f.impact}")
+        if f.evidence:
+            # Quoted code must not close the block it is shown in.
+            detail.append("Evidence:\n\n```\n" + f.evidence.replace("```", "'" * 3) + "\n```")
+        if f.suggestion:
+            detail.append(f"Suggested fix: {f.suggestion}")
+        if f.test:
+            detail.append(f"Test: {f.test}")
+        lines.append("\n\n".join(detail))
+    if reply.checked:
+        lines.append(f"Looked at: {reply.checked}")
+    if result.tool_log:
+        lines.append(
+            f"{len(result.tool_log)} read-only tool call{'s' if len(result.tool_log) != 1 else ''}."
+        )
+    return "\n\n".join(lines)
+
+
+def fix_chosen(panel: "ChatPanel", state: LoopState, chosen: list[str]) -> bool:
+    """After an audit: hand the findings the user ticked to the builder."""
+    if (
+        panel._streaming
+        or panel._workflow_running
+        or state is not panel._saved_loop
+        or state.stop != Stop.AUDIT
+    ):
+        return False
+    if not chosen:
+        panel._add_system_message("Tick at least one finding to fix.")
+        return False
+    if not matches_project(panel, state):
+        panel._add_system_message("Reopen the original project to carry on with this audit.")
+        return False
+    problem = unwritable_project(panel._get_project_root())
+    if problem:
+        panel._add_system_message("Nothing was sent to the builder. " + problem)
+        return False
+    if not confirm_providers(
+        panel, [state.builder_id, state.reviewer_id], from_commit=state.config.from_commit
+    ) or not matches_project(panel, state):
+        return False
+    # The dialog runs its own event loop: see ``resume_loop``.
+    if state is not panel._saved_loop or panel._streaming or panel._workflow_running:
+        return False
+    to_fix = choose_findings(state, chosen)
+    if not to_fix:
+        return False
+    state.phase, state.fix_reason = Phase.FIX.value, "findings"
+    state.phase_started = False
+    state.stop, state.stop_detail = None, ""
+    names = ", ".join(f.id for f in to_fix)
+    panel._add_system_message(f"**Chosen to fix:** {names}")
+    _launch(panel, state, resuming=False)
+    return True
+
+
+def _add_audit_choice(panel: "ChatPanel", state: LoopState) -> None:
+    """The audit's findings as a list to tick, and the button that sends them."""
+    from PyQt6.QtWidgets import QApplication, QCheckBox
+
+    findings = [f for f in state.ledger.values() if f.status in ("open", "parked")]
+    box = QWidget()
+    box.setObjectName("reviewLoopAuditChoice")
+    box.setStyleSheet("background: transparent;")
+    layout = QVBoxLayout(box)
+    layout.setContentsMargins(42, 2, 8, 2)
+    layout.setSpacing(4)
+    ticks: list[tuple[str, QCheckBox]] = []
+    for finding in findings:
+        where = f"{finding.file}:{finding.line}" if finding.line else finding.file
+        tick = QCheckBox(
+            f"{finding.id} [{finding.severity}] {finding.title}" + (f" — {where}" if where else "")
+        )
+        tick.setObjectName("reviewLoopAuditFinding")
+        tick.setChecked(finding.status == "open")
+        tick.setToolTip(
+            "\n".join(
+                part
+                for part in (
+                    finding.body,
+                    f"Impact: {finding.impact}" if finding.impact else "",
+                    f"Evidence: {finding.evidence}" if finding.evidence else "",
+                    f"Suggested fix: {finding.suggestion}" if finding.suggestion else "",
+                    f"Not suggested: {finding.parked_because}" if finding.parked_because else "",
+                )
+                if part
+            )
+        )
+        tick.setStyleSheet(f"color: {tc.get('text_primary')}; font-size: {tc.FONT_MD}px;")
+        layout.addWidget(tick)
+        ticks.append((finding.id, tick))
+    panel._message_layout.addWidget(box)
+
+    names = {i: model_name(panel, i) for i in (state.builder_id, state.reviewer_id) if i}
+    summary = report(state, names)
+
+    def fix() -> bool:
+        started = fix_chosen(panel, state, [i for i, tick in ticks if tick.isChecked()])
+        if started:
+            for _id, tick in ticks:
+                tick.setEnabled(False)
+        return started
+
+    actions = [("Fix selected", fix)] if findings else []
+    actions.append(("Copy report", lambda: QApplication.clipboard().setText(summary)))
+    _add_actions(panel, actions)
+
+
+def review_card(state: LoopState, result) -> str:
+    reply = result.reply
+    verdict = "Reviewer approved" if reply.verdict == "approve" else "Changes requested"
+    if state.scoped_approval:
+        verdict = "Approved for selected scope"
+    if reply.verdict == "approve" and state.blocking():
+        verdict = "Blocking findings remain"
+    elif (
+        (reply.verdict == "approve" or state.scoped_approval)
+        and state.config.require_checks
+        and not state.checks_ok()
+    ):
+        verdict = "Checks required"
+    lines = [f"**Review round {state.round} of {state.config.max_rounds} — {verdict}**"]
+    if reply.summary:
+        lines.append(reply.summary)
+    if state.scoped_approval:
+        lines.append(
+            f"Reviewer requested changes only for declined findings {state.rounds[-1].declined_only}."
+        )
+    rows = [
+        f"| {f.id} | {f.severity} | `{f.file}{':' + str(f.line) if f.line else ''}` | {f.title} | {f.status}"
+        + (f" ({f.parked_because})" if f.parked_because else "")
+        + " |"
+        for f in state.ledger.values()
+        if f.status != "withdrawn" or f.closed == state.round
+    ]
+    if rows:
+        lines.append(
+            "| | Severity | Where | Finding | Status |\n|---|---|---|---|---|\n" + "\n".join(rows)
+        )
+    if state.requirements:
+        lines.append(
+            "| What you asked for | Review |\n|---|---|\n"
+            + "\n".join(
+                f"| {r['text'].replace('|', '/')} | {r['status']}"
+                + (f": {r['note'].replace('|', '/')}" if r.get("note") else "")
+                + " |"
+                for r in state.requirements
+            )
+        )
+    if reply.checked:
+        lines.append(f"Looked at: {reply.checked}")
+    if result.tool_log:
+        lines.append(
+            f"{len(result.tool_log)} read-only tool call{'s' if len(result.tool_log) != 1 else ''}."
+        )
+    return "\n\n".join(lines)
+
+
+# ── The end of a loop ───────────────────────────────────────────────
+
+
+def end_notification(state: LoopState) -> tuple[str, str, bool]:
+    """``(title, body, good news)`` for a loop that ended while the user was away."""
+    try:
+        stop = Stop(state.stop) if state.stop else None
+    except ValueError:
+        stop = None
+    text = STOP_TEXT.get(stop, "Review loop stopped")
+    waiting = state.waiting_for_user or stop in (
+        Stop.NEEDS_YOU,
+        Stop.DISAGREEMENT,
+        Stop.CHANGED,
+        Stop.ROUND_CAP,
+        Stop.AUDIT,
+    )
+    title = (
+        "Review loop approved"
+        if stop == Stop.APPROVED
+        else "Review loop needs you"
+        if waiting
+        else "Review loop stopped"
+    )
+    body = text + (f" (round {state.round} of {state.config.max_rounds})" if state.round else "")
+    if state.stop_detail and stop != Stop.APPROVED:
+        body += ". " + state.stop_detail
+    if stop == Stop.APPROVED and state.scoped_approval:
+        title = "Approved for selected scope"
+        body = f"Reviewer requested changes only for declined findings {state.rounds[-1].declined_only}."
+    return title, body, stop == Stop.APPROVED
+
+
+def _finished(panel: "ChatPanel", state: LoopState) -> None:
+    _show_end(panel, state)
+    title, body, good_news = end_notification(state)
+    panel._notify_needs_you(title, body, good_news=good_news)
+    if getattr(panel, "_task_manager", None) is not None:
+        try:
+            panel._task_manager.add_note(
+                "review_loop",
+                f"Review loop: {state.stop} after {state.round} round(s)",
+                data={
+                    "stop": state.stop,
+                    "rounds": state.round,
+                    "builder": state.builder_id,
+                    "reviewer": state.reviewer_id,
+                },
+                category="workflow",
+            )
+        except Exception:
+            logger.debug("review loop: could not record a task note", exc_info=True)
+
+
+def _show_end(panel: "ChatPanel", state: LoopState) -> None:
+    names = {i: model_name(panel, i) for i in (state.builder_id, state.reviewer_id) if i}
+    panel._add_system_message(report(state, names))
+    actions = []
+    stop = Stop(state.stop) if state.stop else None
+    if stop == Stop.AUDIT:
+        _add_audit_choice(panel, state)
+        return
+    if stop == Stop.DISAGREEMENT:
+        finding = state.ledger.get(state.disputed_id)
+        if finding is not None:
+            panel._add_system_message(
+                f"**{finding.id}: {finding.title}** ({finding.severity}, {finding.file})\n\n"
+                f"Reviewer: {finding.body} {finding.reviewer_note}\n\nBuilder: {finding.dispute}"
+            )
+        actions = [
+            ("Builder is right", lambda: resume_loop(panel, state, ruling=True)),
+            ("Reviewer is right", lambda: resume_loop(panel, state, ruling=False)),
+        ]
+    elif stop == Stop.ROUND_CAP and state.config.max_rounds < MAX_ROUNDS:
+        actions = [("One more round", lambda: resume_loop(panel, state, more=True))]
+    elif stop == Stop.CHANGED:
+        label = "Refresh audit" if state.audit and state.round == 0 else "Review updated files"
+        actions = [(label, lambda: resume_loop(panel, state, refresh=True))]
+    elif stop in RESUMABLE and stop != Stop.ROUND_CAP and not state.waiting_for_user:
+        # Named for what it does next. "Resume loop" didn't say that the
+        # click sends the changes to the reviewer, or to whom.
+        label, what_next = next_step(state)
+        panel._add_system_message(what_next)
+        actions = [(label, lambda: resume_loop(panel, state))]
+    from PyQt6.QtWidgets import QApplication
+
+    summary = report(state, names)
+    actions.append(("Copy report", lambda: QApplication.clipboard().setText(summary)))
+    if state.files:
+        # Only when the loop changed something: otherwise the button
+        # opened an empty Changes tab, which looked like a lost edit.
+        actions.append(("View changes", lambda: _open_changes(panel)))
+    _add_actions(panel, actions)
+
+
+def next_step(state: LoopState) -> tuple[str, str]:
+    """``(button label, sentence)``: what continuing a stopped loop does.
+
+    The label is short and says the step; the sentence above the buttons
+    says which model takes it.
+    """
+    from polyglot_ai.core.ai import model_catalog
+
+    builder = model_catalog.display_name(state.builder_id)
+    reviewer = model_catalog.display_name(state.reviewer_id)
+    phase = state.stopped_in or Phase.REVIEW.value
+    if phase == Phase.REVIEW.value and state.audit and state.round == 0:
+        return (
+            "Start audit",
+            f"**Next:** {reviewer} audits the project as it is. Nothing is sent until you "
+            "click **Start audit**.",
+        )
+    if phase == Phase.REVIEW.value:
+        return (
+            "Start review",
+            f"**Next:** {reviewer} reviews the changes (review {state.round + 1} of "
+            f"{state.config.max_rounds}). Nothing is sent until you click **Start review**.",
+        )
+    if phase == Phase.FIX.value:
+        return (
+            "Continue fix",
+            f"**Next:** {builder} carries on fixing what the review found, then {reviewer} "
+            "reviews again. Click **Continue fix**.",
+        )
+    return (
+        "Continue build",
+        f"**Next:** {builder} carries on with the task, then {reviewer} reviews the "
+        "changes. Click **Continue build**.",
+    )
+
+
+def _open_changes(panel: "ChatPanel") -> None:
+    show = getattr(panel.window(), "show_changes", None)
+    if callable(show):
+        show(None)
+
+
+def _add_actions(panel: "ChatPanel", actions) -> None:
+    row = QWidget()
+    row.setObjectName("reviewLoopActions")
+    row.setStyleSheet("background: transparent;")
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(42, 2, 8, 6)
+    layout.setSpacing(8)
+    buttons = []
+    for index, (label, callback) in enumerate(actions):
+        button = QPushButton(label)
+        button.setObjectName("reviewLoopAction")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        primary = index == 0 and label != "View changes"
+        button.setStyleSheet(f"""
+            QPushButton {{
+                font-size: {tc.FONT_MD}px; padding: 5px 14px;
+                border-radius: {tc.RADIUS_MD}px;
+                background-color: {tc.get("accent_primary") if primary else "transparent"};
+                color: {"white" if primary else tc.get("text_primary")};
+                border: {"none" if primary else "1px solid " + tc.get("border_primary")};
+            }}
+            QPushButton:hover {{
+                background-color: {tc.get("accent_primary_hover") if primary else tc.get("bg_hover")};
+            }}
+            QPushButton:disabled {{ background-color: {tc.get("bg_hover")}; color: {tc.get("text_muted")}; }}
+        """)
+
+        def clicked(_=False, callback=callback, label=label):
+            if callback() is True and label not in ("Copy report", "View changes"):
+                for other in buttons:
+                    if other.text() not in ("Copy report", "View changes"):
+                        other.setEnabled(False)
+
+        button.clicked.connect(clicked)
+        buttons.append(button)
+        layout.addWidget(button)
+    layout.addStretch()
+    panel._message_layout.addWidget(row)
+    panel._scroll_to_bottom()
+
+
+# ── Setup ───────────────────────────────────────────────────────────
+
+_FLOORS = [
+    ("Critical only", "critical"),
+    ("High and up", "high"),
+    ("Medium and up", "medium"),
+    ("Low and up", "low"),
+]
+
+
+class _LoopCheckBox(QCheckBox):
+    """Paint the tick over the styled indicator without a temporary image."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        rect = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.translate(QRectF(rect).center())
+            scale = min(rect.width(), rect.height()) / 14
+            painter.scale(scale, scale)
+            pen = QPen(Qt.GlobalColor.white)
+            pen.setWidthF(2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            tick = QPainterPath()
+            tick.moveTo(-4, 0)
+            tick.lineTo(-1, 3)
+            tick.lineTo(4, -3)
+            painter.drawPath(tick)
+
+
+class LoopSetup(QFrame):
+    """The loop's settings, opened from the chat toolbar's Loop button."""
+
+    def __init__(self, panel: "ChatPanel") -> None:
+        super().__init__(panel, Qt.WindowType.Popup)
+        # A new popup per click of Loop: free each one when it closes.
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.panel = panel
+        self.setObjectName("reviewLoopSetup")
+
+        # The checkboxes get a box of their own: the theme's default
+        # unchecked box is dark on this dark card and couldn't be seen.
+        self.setStyleSheet(
+            f"#reviewLoopSetup {{ background: {tc.get('bg_card')}; border: 1px solid "
+            f"{tc.get('border_primary')}; border-radius: {tc.RADIUS_MD}px; }}"
+            f"QLabel {{ color: {tc.get('text_primary')}; background: transparent; }}"
+            f"QCheckBox {{ color: {tc.get('text_primary')}; background: transparent; spacing: 8px; }}"
+            f"QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px; "
+            f"border: 2px solid {tc.get('text_tertiary')}; background: {tc.get('bg_card')}; }}"
+            f"QCheckBox::indicator:hover {{ border-color: {tc.get('accent_primary')}; }}"
+            f"QCheckBox::indicator:checked {{ background: {tc.get('accent_primary')}; "
+            f"border-color: {tc.get('accent_primary')}; image: none; }}"
+        )
+        config = load_config(panel)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+
+        self.enabled = _LoopCheckBox("Use the review loop for my next messages")
+        self.enabled.setChecked(bool(panel._setting(ENABLED_KEY)))
+        layout.addWidget(self.enabled)
+        intro = QLabel(
+            "One model does the task in Agent mode, another reviews the changes, and the first "
+            "fixes the findings, until the reviewer approves."
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet(f"color: {tc.get('text_secondary')}; font-size: {tc.FONT_SM}px;")
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        form.setSpacing(6)
+        self.policy = QComboBox()
+        for title, value in [
+            ("Subscription preferred", "subscription"),
+            ("Recommended", "recommended"),
+            ("Latest available", "latest"),
+        ]:
+            self.policy.addItem(title, value)
+        self.policy.setCurrentIndex(self.policy.findData(config.policy))
+        form.addRow("Family selection", self.policy)
+        self.policy.currentIndexChanged.connect(self._changed)
+        self.builder = self._model_combo(config.builder)
+        self.builder_note = QLabel()
+        self.reviewer = self._model_combo(config.reviewer)
+        self.reviewer_note = QLabel()
+        for note in (self.builder_note, self.reviewer_note):
+            note.setStyleSheet(f"color: {tc.get('text_muted')}; font-size: {tc.FONT_SM}px;")
+        form.addRow("Builder:", self.builder)
+        form.addRow("", self.builder_note)
+        form.addRow("Reviewer:", self.reviewer)
+        form.addRow("", self.reviewer_note)
+        self.swap = QPushButton("⇄ Swap roles")
+        form.addRow("", self.swap)
+        self.depth = QComboBox()
+        for title, value, tip in [
+            ("Quick", "quick", "The changed code, the request and the tests for it."),
+            ("Standard", "standard", "Also what depends on the changed code, and related tests."),
+            ("Deep", "deep", "Also other components, saved data, failure and concurrency paths."),
+        ]:
+            self.depth.addItem(title, value)
+            self.depth.setItemData(self.depth.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        self.depth.setCurrentIndex(max(0, self.depth.findData(config.depth)))
+        self.depth.setToolTip(
+            "How far the reviewer looks beyond the changed code. Deep reads more of the "
+            "project and uses more of the reviewer's allowance. Choosing one sets the usual "
+            "number of rounds for it, which you can change."
+        )
+        form.addRow("Review depth:", self.depth)
+        self.rounds = QSpinBox()
+        self.rounds.setRange(1, MAX_ROUNDS)
+        self.rounds.setValue(config.max_rounds)
+        form.addRow("Review rounds:", self.rounds)
+        self.floor = QComboBox()
+        for label, value in _FLOORS:
+            self.floor.addItem(label, value)
+        self.floor.setCurrentIndex(max(0, self.floor.findData(config.floor)))
+        form.addRow("Fix findings:", self.floor)
+        self.checks = _LoopCheckBox("Approve only when the project's checks pass")
+        self.checks.setChecked(config.require_checks)
+        form.addRow("", self.checks)
+        self.from_commit = _LoopCheckBox("Review from the last commit")
+        self.from_commit.setChecked(config.from_commit)
+        self.from_commit.setToolTip(
+            "Include changes that were already uncommitted when the loop started. Off, the "
+            "reviewer sees only what the loop itself changes."
+        )
+        form.addRow("", self.from_commit)
+        layout.addLayout(form)
+        self.warning = QLabel()
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet(f"color: {tc.get('accent_warning')}; font-size: {tc.FONT_SM}px;")
+        layout.addWidget(self.warning)
+
+        self.builder.currentIndexChanged.connect(self._changed)
+        self.reviewer.currentIndexChanged.connect(self._changed)
+        self.depth.currentIndexChanged.connect(self._depth_changed)
+        self.rounds.valueChanged.connect(self._changed)
+        self.floor.currentIndexChanged.connect(self._changed)
+        self.checks.toggled.connect(self._changed)
+        self.from_commit.toggled.connect(self._changed)
+        self.enabled.toggled.connect(self._enabled_changed)
+        self.swap.clicked.connect(self._swap)
+        self.setMinimumWidth(380)
+        self._refresh_notes()
+
+    def _model_combo(self, current: str) -> QComboBox:
+        combo = QComboBox()
+        options = self.panel._model_picker.options()
+        for family in model_resolver.families(options):
+            spec = model_resolver.spec_for(family)
+            combo.addItem(model_resolver.label(spec), spec)
+        combo.insertSeparator(combo.count())
+        for option in options:
+            combo.addItem(f"{model_name(self.panel, option.full_id)}", option.full_id)
+        index = combo.findData(current)
+        if index < 0 and current:
+            combo.addItem(f"{model_resolver.label(current)} (not available)", current)
+            index = combo.count() - 1
+        combo.setCurrentIndex(max(0, index))
+        combo.setMinimumWidth(240)
+        return combo
+
+    def config(self) -> LoopConfig:
+        return LoopConfig(
+            policy=self.policy.currentData(),
+            builder=self.builder.currentData() or "",
+            reviewer=self.reviewer.currentData() or "",
+            max_rounds=self.rounds.value(),
+            floor=self.floor.currentData(),
+            require_checks=self.checks.isChecked(),
+            from_commit=self.from_commit.isChecked(),
+            depth=self.depth.currentData() or "standard",
+        )
+
+    def _depth_changed(self, *_):
+        # The usual number of rounds for the depth; the spin box stays yours.
+        self.rounds.setValue(DEPTH_ROUNDS.get(self.depth.currentData(), self.rounds.value()))
+        self._changed()
+
+    def _changed(self, *_):
+        save_config(self.panel, self.config())
+        self._refresh_notes()
+
+    def _enabled_changed(self, on: bool) -> None:
+        self.panel._save_setting(ENABLED_KEY, on)
+        self.panel._show_loop_state(on)
+
+    def _swap(self) -> None:
+        builder, reviewer = self.builder.currentData(), self.reviewer.currentData()
+        self.builder.blockSignals(True)
+        self.builder.setCurrentIndex(max(0, self.builder.findData(reviewer)))
+        self.builder.blockSignals(False)
+        self.reviewer.setCurrentIndex(max(0, self.reviewer.findData(builder)))
+        self._changed()
+
+    def _refresh_notes(self) -> None:
+        builder, reviewer, problem = resolve_models(self.panel, self.config())
+        self.builder_note.setText(f"→ {model_name(self.panel, builder.full_id)}" if builder else "")
+        self.reviewer_note.setText(
+            f"→ {model_name(self.panel, reviewer.full_id)}" if reviewer else ""
+        )
+        if problem:
+            self.warning.setText(problem)
+        elif model_resolver.family_of(builder.full_id) == model_resolver.family_of(
+            reviewer.full_id
+        ):
+            self.warning.setText(
+                "Both are from the same family: a reviewer from another family catches more."
+            )
+        else:
+            self.warning.setText("")

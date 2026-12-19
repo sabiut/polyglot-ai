@@ -192,3 +192,73 @@ def test_threshold_falls_back_on_garbage(harness):
     bus.emit(EVT_AI_STREAM_DONE)
     # Default threshold is 8s; 30s elapsed → still fires.
     assert len(capture.received) == 1
+
+
+# ── Work that is waiting for the user ───────────────────────────────
+
+
+def test_waiting_work_is_said_to_a_user_who_is_away(harness):
+    _bus, _settings, notifier, capture, state = harness
+    state["focused"] = False
+
+    assert notifier.needs_you("Approval needed", "Run command: make test") is True
+
+    (sent,) = capture.received
+    assert (sent.title, sent.body) == ("Approval needed", "Run command: make test")
+    assert sent.level == NotificationLevel.WARN and sent.prefer_os is True
+
+
+def test_waiting_work_is_not_said_to_a_user_who_is_looking(harness):
+    _bus, _settings, notifier, capture, state = harness
+    state["focused"] = True
+    assert notifier.needs_you("Approval needed", "Run command: make test") is False
+    assert capture.received == []
+
+
+def test_good_news_keeps_its_level(harness):
+    _bus, _settings, notifier, capture, _state = harness
+    notifier.needs_you("Review loop approved", "after 2 rounds", NotificationLevel.SUCCESS)
+    assert capture.received[0].level == NotificationLevel.SUCCESS
+
+
+# ── A whole turn, not each request in it ────────────────────────────
+
+
+def test_a_request_inside_a_running_turn_says_nothing(harness):
+    """An agent run is many requests: each one used to say "AI response ready"."""
+    bus, _settings, notifier, capture, _state = harness
+    notifier.set_busy_check(lambda: True)
+    notifier._stream_started_at = time.monotonic() - 30.0
+    bus.emit(EVT_AI_STREAM_DONE)
+    assert capture.received == []
+    # Requests made outside the chat (a review, a commit message) still say so.
+    notifier.set_busy_check(lambda: False)
+    notifier._stream_started_at = time.monotonic() - 30.0
+    bus.emit(EVT_AI_STREAM_DONE)
+    assert len(capture.received) == 1
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "focused", "sent"),
+    [(30.0, False, True), (30.0, True, False), (3.0, False, False)],
+    ids=["long-and-away", "long-but-looking", "quick"],
+)
+def test_the_end_of_a_turn(harness, elapsed, focused, sent):
+    _bus, _settings, notifier, capture, state = harness
+    state["focused"] = focused
+
+    assert notifier.turn_finished(elapsed) is sent
+
+    assert len(capture.received) == int(sent)
+    if sent:
+        note = capture.received[0]
+        assert note.title == "AI response ready" and "30s" in note.body
+        assert note.level == NotificationLevel.SUCCESS and note.prefer_os is True
+
+
+def test_nothing_is_said_with_notifications_off(harness):
+    _bus, settings, notifier, capture, _state = harness
+    settings._values["notifications.enabled"] = False
+    assert notifier.needs_you("Approval needed", "x") is False
+    assert notifier.turn_finished(60.0) is False
+    assert capture.received == []

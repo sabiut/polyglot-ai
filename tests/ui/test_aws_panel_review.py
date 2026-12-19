@@ -440,6 +440,9 @@ class TestServicesArriveOneAtATime:
         panel._on_part("s3", {"rows": [], "error": "", "note": "", "token": ""})
         assert panel._tree.currentItem().text(0) == "web-1  (i-0abc)"
         assert panel._select_timer.isActive()
+        # Not left to fire during a later test, where it fetched the
+        # details on a background thread through whatever ``aws`` was there.
+        panel._select_timer.stop()
 
     def test_a_piece_does_not_change_the_callers_own_data(self, qapp):
         panel = AwsPanel()
@@ -452,6 +455,10 @@ class TestServicesArriveOneAtATime:
     def test_the_tree_stays_where_it_was_scrolled_to(self, qapp):
         panel = AwsPanel()
         panel.resize(320, 260)
+        # Showing the panel for the first time loads the account: here
+        # that was the developer's own, through the real ``aws`` program,
+        # and its answer could arrive mid-test and rebuild the tree.
+        panel._loaded_once = True
         panel.show()
         many = [
             {

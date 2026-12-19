@@ -117,10 +117,33 @@ def wire_project_events(
     tool_registry_holder = [None]  # mutable container for nonlocal
     mcp_listener_registered = [False]  # register the listener exactly once
 
+    def _sync_extra_folders(*_args) -> None:
+        """The Explorer's other folders: readable by the AI, and it is told so."""
+        explorer = getattr(window, "_file_explorer", None)
+        folders = list(getattr(explorer, "extra_folders", None) or [])
+        file_ops.set_extra_roots(folders)
+        context_builder.set_extra_folders(list(file_ops.extra_folders()))
+
+    explorer = getattr(window, "_file_explorer", None)
+    if explorer is not None and hasattr(explorer, "folders_changed"):
+        explorer.folders_changed.connect(_sync_extra_folders)
+
     def _on_project_opened(path: str = "", **kwargs):
         project_path = Path(path)
         file_ops.set_project_root(project_path)
+        # Backup folders made by older versions don't ignore themselves
+        # yet; until they do, a plain `git add -A` commits old backups.
+        import asyncio
+
+        from polyglot_ai.core.ai.code_applier import protect_existing_backups
+
+        safe_task(
+            asyncio.to_thread(protect_existing_backups, project_path),
+            name="protect_existing_backups",
+        )
         context_builder.set_project_root(project_path)
+        # The folder that was the project may now be an extra one.
+        _sync_extra_folders()
         sandbox = Sandbox(project_path)
         tool_registry = ToolRegistry(sandbox, file_ops)
         tool_registry.set_mcp_client(mcp_client)

@@ -121,6 +121,20 @@ def _describe(tool_name: str, args: dict) -> tuple[str, str, str]:
     return "TOOL", f"Run {tool_name}", detail
 
 
+def approval_summary(tool_name: str, arguments: str) -> str:
+    """Only a built-in action label may appear on the lock screen.
+
+    Even a title can contain free text such as a connection URI or cluster
+    context. Keep all arguments and external tool names on the in-app card.
+    """
+    kind, title, _ = _describe(tool_name, {})
+    if kind == "TOOL":
+        return "Run external tool"
+    if kind == "SQL":
+        return "Query database" if tool_name == "db_query" else "Run SQL"
+    return title
+
+
 #: Zero-width and bidirectional-override characters: invisible, but they
 #: can make text read differently from what actually runs.
 _INVISIBLE = frozenset("​‌‍⁠﻿‪‫‬‭‮⁦⁧⁨⁩")

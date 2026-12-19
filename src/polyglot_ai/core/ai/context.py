@@ -28,9 +28,32 @@ class ContextBuilder:
         # plain dict so this module doesn't have a hard dependency on
         # the task module (and tests can pass any dict).
         self._active_task: dict | None = None
+        # The other folders open in the Explorer, as the file tools
+        # name them ("../pathfinder"). Names only, never where they are.
+        self._extra_folders: list[str] = []
 
     def set_project_root(self, root: Path | str) -> None:
         self._project_root = Path(root) if isinstance(root, str) else root
+
+    def set_extra_folders(self, handles) -> None:
+        """Tell the model which other folders it can read, and how to name them."""
+        self._extra_folders = [str(handle) for handle in (handles or [])]
+
+    def _extra_folders_note(self) -> str:
+        """What the system prompt says about the Explorer's other folders."""
+        if not self._extra_folders:
+            return ""
+        names = ", ".join(f"`{handle}`" for handle in self._extra_folders)
+        example = self._extra_folders[0]
+        return (
+            f"Other folders open in the Explorer besides the project: {names}.\n"
+            "- You can read them: file_read, list_directory and file_search take these "
+            f"names as a path prefix (for example `{example}/README.md`, or `{example}` to "
+            "list it). Look there before saying you cannot see one of them.\n"
+            "- You cannot change them. File writes, shell commands and git work in the "
+            "project only. To change files in one, the user makes it the project: "
+            "right-click its heading in the Explorer → Set as Project."
+        )
 
     def set_indexer(self, indexer) -> None:
         self._indexer = indexer
@@ -322,6 +345,9 @@ class ContextBuilder:
             # Use project directory name only — avoid leaking absolute
             # home path (username, directory structure) to AI providers.
             parts.append(f"\nProject: {self._project_root.name}")
+            extra_note = self._extra_folders_note()
+            if extra_note:
+                parts.append(extra_note)
             project_type = self._detect_project_type()
             parts.append(project_type)
             project_tree = self._get_project_tree()

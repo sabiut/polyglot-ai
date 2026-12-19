@@ -160,7 +160,24 @@ class Sandbox:
                 "-execdir",
             }
         )
+        # ``exec`` is also the ordinary subcommand of container tools
+        # ("docker compose exec backend python manage.py test"). Refused
+        # there, after the user had approved that exact command, it
+        # protected nothing: "docker compose run" does the same and was
+        # allowed. Only that one word is let through; what follows it is
+        # still read by the rules below.
+        container_exec = user_approved and base_cmd in {
+            "docker",
+            "docker-compose",
+            "podman",
+            "podman-compose",
+            "nerdctl",
+            "kubectl",
+        }
         for part in parts[1:]:
+            if part == "exec" and container_exec:
+                container_exec = False
+                continue
             if part in _DANGEROUS_FLAGS:
                 return False, f"Dangerous flag '{part}' is not allowed"
             # Block env-var-like injection in arguments
@@ -241,7 +258,12 @@ class Sandbox:
                     i += 1
             if subcmd is None:
                 subcmd = parts[1]
-            if subcmd not in _SAFE_GIT_SUBCMDS:
+            # Approval lifts the read-only rule, as it lifts the allowlist
+            # for every other command. It used to be checked regardless,
+            # so an approved ``git add``/``git commit`` (the git_commit
+            # tool's own, after its card was approved) was always refused.
+            # The global options above stay blocked even when approved.
+            if subcmd not in _SAFE_GIT_SUBCMDS and not user_approved:
                 return False, (
                     f"Git subcommand '{subcmd}' requires approval. "
                     f"Only read-only git commands are auto-allowed."
@@ -252,14 +274,14 @@ class Sandbox:
                 if any(p in ("--global", "--system") for p in parts[2:]):
                     return False, "Modifying global/system git config is not allowed"
                 # Block unset operations
-                if any(
+                if not user_approved and any(
                     p in ("--unset", "--unset-all", "--remove-section", "--rename-section")
                     for p in parts[2:]
                 ):
                     return False, "Modifying git config requires approval"
                 # Block value-setting: `git config <key> <value>` has 2+ non-flag args after "config"
                 non_flag_args = [p for p in parts[2:] if not p.startswith("-")]
-                if len(non_flag_args) >= 2:
+                if len(non_flag_args) >= 2 and not user_approved:
                     return False, "Writing to git config requires approval"
 
         # find restrictions — block dangerous flags not caught above

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -77,8 +78,30 @@ CREATE TABLE IF NOT EXISTS prompt_templates (
 );
 """
 
+# The model's notes on a long task in a conversation (see
+# ``core.ai.task_memory``). One row per conversation, gone with it.
+SCHEMA_V7_SQL = """
+CREATE TABLE IF NOT EXISTS task_notes (
+    conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+    task            TEXT NOT NULL,
+    content         TEXT NOT NULL,
+    covers          INTEGER NOT NULL,
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+# A review loop's state (``core.review.loop.LoopState`` as JSON), so a
+# loop that stopped can be resumed. One per conversation, gone with it.
+SCHEMA_V9_SQL = """
+CREATE TABLE IF NOT EXISTS review_loops (
+    conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+    state           TEXT NOT NULL,
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
 # Latest schema version
-LATEST_VERSION = 6
+LATEST_VERSION = 9
 
 
 class Database:
@@ -109,6 +132,9 @@ class Database:
             4: self._migrate_v4,
             5: self._migrate_v5,
             6: self._migrate_v6,
+            7: self._migrate_v7,
+            8: self._migrate_v8,
+            9: self._migrate_v9,
         }
         assert max(migration_steps) == LATEST_VERSION, (
             f"LATEST_VERSION ({LATEST_VERSION}) != max migration ({max(migration_steps)})"
@@ -222,6 +248,46 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_root)"
         )
 
+    async def _migrate_v7(self) -> None:
+        """Add task_notes: the model's notes on a long task, per conversation."""
+        await self._conn.executescript(SCHEMA_V7_SQL)
+
+    async def _migrate_v9(self) -> None:
+        """Add review_loops: a review loop's state, per conversation."""
+        await self._conn.executescript(SCHEMA_V9_SQL)
+
+    async def _migrate_v8(self) -> None:
+        """Message provenance and stable task identity. Never infer origin from a prefix."""
+        if not await self._column_exists("messages", "origin"):
+            await self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'"
+            )
+        if not await self._column_exists("messages", "task_id"):
+            await self._conn.execute("ALTER TABLE messages ADD COLUMN task_id TEXT")
+        await self._conn.execute(
+            "UPDATE messages SET task_id = lower(hex(randomblob(16))) "
+            "WHERE role = 'user' AND task_id IS NULL"
+        )
+
+        # A v7 note used the hash of the prompt alone. Only reconnect it
+        # when exactly one opening message in this conversation matches.
+        rows = await self.fetchall("SELECT conversation_id, task FROM task_notes")
+        for row in rows:
+            users = await self.fetchall(
+                "SELECT task_id, content FROM messages WHERE conversation_id = ? AND role = 'user'",
+                (row["conversation_id"],),
+            )
+            matches = []
+            for user in users:
+                raw = json.dumps(user["content"], ensure_ascii=False)
+                if hashlib.sha256(raw.encode()).hexdigest()[:24] == row["task"]:
+                    matches.append(user["task_id"])
+            if len(matches) == 1:
+                await self._conn.execute(
+                    "UPDATE task_notes SET task = ? WHERE conversation_id = ?",
+                    (matches[0], row["conversation_id"]),
+                )
+
     # Tables and columns that may be referenced in _column_exists().
     # Only these identifiers are allowed in the PRAGMA query.
     _VALID_TABLES = frozenset(
@@ -244,6 +310,8 @@ class Database:
             "category",
             "reasoning_content",
             "project_root",
+            "origin",
+            "task_id",
         }
     )
 
@@ -369,13 +437,15 @@ class Database:
         tokens_in: int | None = None,
         tokens_out: int | None = None,
         reasoning_content: str | None = None,
+        origin: str = "user",
+        task_id: str | None = None,
     ) -> int:
         tc_json = json.dumps(tool_calls) if tool_calls else None
         cursor = await self.execute(
             """INSERT INTO messages
                (conversation_id, role, content, tool_calls, tool_call_id,
-                model, tokens_in, tokens_out, reasoning_content)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                model, tokens_in, tokens_out, reasoning_content, origin, task_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 conversation_id,
                 role,
@@ -386,6 +456,8 @@ class Database:
                 tokens_in,
                 tokens_out,
                 reasoning_content,
+                origin,
+                task_id,
             ),
         )
         await self.execute(
@@ -413,6 +485,34 @@ class Database:
     async def set_conversation_model(self, conv_id: int, model: str) -> None:
         """Record the model a conversation is now using."""
         await self.execute("UPDATE conversations SET model = ? WHERE id = ?", (model, conv_id))
+
+    async def get_review_loop(self, conv_id: int) -> str | None:
+        """The saved state of the conversation's review loop, as JSON."""
+        row = await self.fetchone(
+            "SELECT state FROM review_loops WHERE conversation_id = ?", (conv_id,)
+        )
+        return row["state"] if row else None
+
+    async def set_review_loop(self, conv_id: int, state: str) -> None:
+        await self.execute(
+            "INSERT OR REPLACE INTO review_loops (conversation_id, state, updated_at)"
+            " VALUES (?, ?, datetime('now'))",
+            (conv_id, state),
+        )
+
+    async def get_task_notes(self, conv_id: int) -> dict | None:
+        """The saved task notes of a conversation: ``task``, ``content`` and ``covers``."""
+        return await self.fetchone(
+            "SELECT task, content, covers FROM task_notes WHERE conversation_id = ?",
+            (conv_id,),
+        )
+
+    async def set_task_notes(self, conv_id: int, task: str, content: str, covers: int) -> None:
+        await self.execute(
+            "INSERT OR REPLACE INTO task_notes (conversation_id, task, content, covers, updated_at)"
+            " VALUES (?, ?, ?, ?, datetime('now'))",
+            (conv_id, task, content, covers),
+        )
 
     async def delete_conversation(self, conv_id: int) -> None:
         # Messages and attachments are deleted via ON DELETE CASCADE
@@ -521,7 +621,7 @@ class Database:
 
         messages = await self.fetchall(
             "SELECT id, role, content, tool_calls, tool_call_id, model, tokens_in, tokens_out, "
-            "reasoning_content "
+            "reasoning_content, origin, task_id "
             "FROM messages WHERE conversation_id = ? AND id <= ? ORDER BY id",
             (conv_id, fork_message_id),
         )
@@ -560,8 +660,8 @@ class Database:
                 cursor2 = await self._conn.execute(
                     """INSERT INTO messages
                        (conversation_id, role, content, tool_calls, tool_call_id,
-                        model, tokens_in, tokens_out, reasoning_content)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        model, tokens_in, tokens_out, reasoning_content, origin, task_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         new_conv_id,
                         msg["role"],
@@ -572,6 +672,8 @@ class Database:
                         msg["tokens_in"],
                         msg["tokens_out"],
                         msg["reasoning_content"],
+                        msg["origin"],
+                        msg["task_id"],
                     ),
                 )
                 new_msg_id = cursor2.lastrowid

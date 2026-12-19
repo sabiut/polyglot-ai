@@ -322,6 +322,19 @@ class ProjectIndexer:
                     scores[rel] = scores.get(rel, 0) + min(weight, 8)
             return sorted(scores.items(), key=lambda x: (-x[1], x[0]))[:top_k]
 
+    def files_with(self, name):
+        """Indexed files that contain every word of the identifier ``name``."""
+        words = set(_tokenize(name))
+        with self._lock:
+            if not words:
+                return []
+            return sorted(rel for rel, tf in self._tf.items() if words <= tf.keys())
+
+    def importers(self, rel):
+        """Indexed files that import the file ``rel`` (which need not be indexed itself)."""
+        with self._lock:
+            return sorted(f for f in self._files if f != rel and self._imports_file(f, rel))
+
     def _imports_file(self, source, target):
         module = str(Path(target).with_suffix("")).replace("/", ".")
         for imp in self._imports[source]:

@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 
 from polyglot_ai.core.review.models import ReviewFinding, ReviewResult
 from polyglot_ai.ui import theme_colors as tc
+from polyglot_ai.ui.widgets.styled_combo import StyledComboBox
 
 if TYPE_CHECKING:
     from polyglot_ai.ui.panels.editor_panel import EditorPanel
@@ -41,6 +42,16 @@ _SEVERITY_LABELS = {
 }
 
 
+class _ReviewerCombo(StyledComboBox):
+    """The "Reviewed by" list. Says when it is about to open, to be refilled."""
+
+    about_to_open = pyqtSignal()
+
+    def showPopup(self) -> None:
+        self.about_to_open.emit()
+        super().showPopup()
+
+
 class ReviewPanel(QWidget):
     """Panel showing code review results with structured findings."""
 
@@ -53,6 +64,10 @@ class ReviewPanel(QWidget):
         self._current_result: ReviewResult | None = None
         # Set later via set_event_bus() once init_task_manager has run.
         self._task_manager = None
+        # The model chosen to review, as a full id. Empty: whichever
+        # model the chat is on. Loaded from the settings when shown.
+        self._reviewer = ""
+        self._reviewer_loaded = False
 
         self.setStyleSheet(f"background-color: {tc.get('bg_base')};")
 
@@ -79,8 +94,6 @@ class ReviewPanel(QWidget):
         header_layout.addStretch()
 
         # Review mode selector — styled dropdown
-        from polyglot_ai.ui.widgets.styled_combo import StyledComboBox
-
         self._mode_combo = StyledComboBox()
         self._mode_combo.addItemWithDesc("Working Changes", "Review unstaged modifications")
         self._mode_combo.addItemWithDesc("Staged Changes", "Review what will be committed")
@@ -149,6 +162,38 @@ class ReviewPanel(QWidget):
         header_layout.addWidget(self._copy_btn)
 
         layout.addWidget(header)
+
+        # ── Who reviews ──
+        # A row of its own: the panel is a narrow side tab and the
+        # header is full. A reviewer other than the chat's model is the
+        # point of a second opinion: the model that wrote a change is
+        # the one least likely to see what is wrong with it.
+        reviewer_bar = QWidget()
+        reviewer_bar.setFixedHeight(38)
+        reviewer_bar.setStyleSheet(
+            f"background-color: {tc.get('bg_surface')}; "
+            f"border-bottom: 1px solid {tc.get('border_secondary')};"
+        )
+        reviewer_layout = QHBoxLayout(reviewer_bar)
+        reviewer_layout.setContentsMargins(12, 0, 12, 0)
+        reviewer_label = QLabel("Reviewed by")
+        reviewer_label.setStyleSheet(
+            f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')}; border: none;"
+        )
+        reviewer_layout.addWidget(reviewer_label)
+        self._reviewer_combo = _ReviewerCombo()
+        self._reviewer_combo.setFixedHeight(28)
+        self._reviewer_combo.setMinimumWidth(220)
+        # Room for a model's name and the line under it, and for a few
+        # providers' models without scrolling.
+        self._reviewer_combo.view().setMinimumWidth(300)
+        self._reviewer_combo.setMaxVisibleItems(16)
+        self._reviewer_combo.about_to_open.connect(self._fill_reviewers)
+        self._reviewer_combo.activated.connect(self._on_reviewer_chosen)
+        reviewer_layout.addWidget(self._reviewer_combo)
+        reviewer_layout.addStretch()
+        layout.addWidget(reviewer_bar)
+        self._fill_reviewers()
 
         # ── Content area (scrollable) ──
         scroll = QScrollArea()
@@ -266,6 +311,143 @@ class ReviewPanel(QWidget):
 
         event_bus.subscribe(EVT_TASK_CHANGED, _on_task_changed)
 
+    # ── Who reviews ──────────────────────────────────────────────
+
+    def _chat_picker(self):
+        """The chat's model picker, or None for a panel on its own."""
+        chat = getattr(self.window(), "chat_panel", None)
+        return getattr(chat, "_model_picker", None)
+
+    def _model_options(self) -> list:
+        """The models that can be chosen: the ones the chat offers."""
+        picker = self._chat_picker()
+        return picker.options() if picker is not None else []
+
+    def _chat_model(self) -> str:
+        """The full id of the model the chat is on, or ``""``."""
+        picker = self._chat_picker()
+        return (picker.current_id() or "") if picker is not None else ""
+
+    def _load_reviewer(self) -> None:
+        """Read the saved choice, once a window with settings is there."""
+        if self._reviewer_loaded:
+            return
+        settings = getattr(self.window(), "_settings", None)
+        if settings is None:
+            return
+        self._reviewer_loaded = True
+        self._reviewer = str(settings.get("review.model") or "")
+
+    def _save_reviewer(self) -> None:
+        settings = getattr(self.window(), "_settings", None)
+        if settings is None:
+            return
+        from polyglot_ai.core.async_utils import safe_task
+
+        self._reviewer_loaded = True
+        safe_task(settings.set("review.model", self._reviewer), name="save_setting:review.model")
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._fill_reviewers()
+
+    def _fill_reviewers(self) -> None:
+        """List the chat's model first, then every model that could review instead."""
+        from polyglot_ai.core.ai import model_catalog
+        from polyglot_ai.ui.widgets.model_picker import build_rows
+
+        self._load_reviewer()
+        combo = self._reviewer_combo
+        options = self._model_options()
+        chat = self._chat_model()
+        chat_name = model_catalog.display_name(chat) if chat else ""
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItemWithDesc(
+                "Chat's model",
+                f"Follows Chat · now {chat_name}"
+                if chat_name
+                else "Whichever model is selected in Chat",
+                "",
+            )
+            chosen = 0
+            offered = {option.full_id for option in options}
+            if self._reviewer and self._reviewer not in offered:
+                # Still shown, so the choice is not silently replaced.
+                combo.addItemWithDesc(
+                    f"{model_catalog.display_name(self._reviewer)} (not available)",
+                    "Its provider is not connected",
+                    self._reviewer,
+                )
+                chosen = combo.count() - 1
+            # This combo has no "Show more" row. Include older models too.
+            for row in build_rows(
+                options, current=self._reviewer or None, expanded={o.provider for o in options}
+            ):
+                if row.kind == "header":
+                    combo.addHeader(row.title)
+                elif row.kind == "model":
+                    combo.addItemWithDesc(row.title, row.tag, row.full_id)
+                    if row.full_id == self._reviewer:
+                        chosen = combo.count() - 1
+            combo.setCurrentIndex(chosen)
+        finally:
+            combo.blockSignals(False)
+        combo.setToolTip(self._reviewer_tip(options))
+
+    def _reviewer_tip(self, options: list) -> str:
+        if not self._reviewer:
+            return (
+                "The model that reviews. Choose one other than the model that\n"
+                "wrote the change for an independent second opinion."
+            )
+        from polyglot_ai.core.ai import model_catalog
+
+        label = next((o.provider_label for o in options if o.full_id == self._reviewer), "")
+        name = model_catalog.display_name(self._reviewer)
+        return (
+            f"Reviews run on {name}" + (f" · {label}" if label else "") + ", whatever Chat is on."
+        )
+
+    def _on_reviewer_chosen(self, index: int) -> None:
+        self._reviewer = str(self._reviewer_combo.itemData(index) or "")
+        self._save_reviewer()
+        self._reviewer_combo.setToolTip(self._reviewer_tip(self._model_options()))
+
+    def _review_model(self) -> tuple[str, str]:
+        """``(the full id to review with, why not)``.
+
+        The id is ``""`` when the chat has no model either, and the
+        engine then uses the first provider that is set up, as before.
+        The second value is set when a reviewer was chosen and can't be
+        reached: the review is not run on some other model instead.
+        """
+        from polyglot_ai.core.ai import model_catalog
+
+        if not self._reviewer:
+            try:
+                return self._chat_model(), ""
+            except Exception:
+                logger.warning(
+                    "Review: failed to read selected model from chat panel; "
+                    "falling back to provider default",
+                    exc_info=True,
+                )
+                return "", ""
+        available = {option.full_id for option in self._model_options()}
+        manager = self._provider_manager
+        reachable = self._reviewer in available or bool(
+            manager is not None and not available and manager.get_provider_for_model(self._reviewer)
+        )
+        if reachable:
+            return self._reviewer, ""
+        name = model_catalog.display_name(self._reviewer)
+        return "", (
+            f"{name}, the model chosen to review, isn't available. Connect its provider "
+            "in Settings → Accounts, or choose another under “Reviewed by”."
+        )
+
     def _on_run_review(self) -> None:
         if not self._project_root:
             self._show_message("Open a project first.", tc.get("accent_error"))
@@ -273,14 +455,20 @@ class ReviewPanel(QWidget):
         if not self._review_engine:
             self._show_message("Review engine not available.", tc.get("accent_error"))
             return
+        self._fill_reviewers()
+        model_id, problem = self._review_model()
+        if problem:
+            self._clear_results()
+            self._show_message(problem, tc.get("accent_error"))
+            return
 
         self._run_btn.setEnabled(False)
         self._run_btn.setText("Reviewing...")
         from polyglot_ai.core.async_utils import safe_task
 
-        safe_task(self._run_review(), name="run_review")
+        safe_task(self._run_review(model_id), name="run_review")
 
-    async def _run_review(self) -> None:
+    async def _run_review(self, model_id: str) -> None:
         from polyglot_ai.core.review.review_engine import collect_iac_files, get_git_diff
 
         idx = self._mode_combo.currentIndex()
@@ -294,20 +482,10 @@ class ReviewPanel(QWidget):
             8: "frontend_design",
         }
 
-        # Get current model from parent chat panel if possible. If this
-        # fails we fall back to the provider manager's default — log so
-        # the user isn't silently switched to a different model.
-        model_id = ""
-        window = self.window()
-        if hasattr(window, "chat_panel"):
-            try:
-                model_id, _ = window.chat_panel._get_selected_model()
-            except Exception:
-                logger.warning(
-                    "Review: failed to read selected model from chat panel; "
-                    "falling back to provider default",
-                    exc_info=True,
-                )
+        # Pin the choice from the click through asynchronous diff collection.
+        from polyglot_ai.core.ai import model_catalog
+
+        with_whom = model_catalog.display_name(model_id) if model_id else "AI"
 
         # Shared across branches so we can publish one snapshot after
         # the result lands, regardless of diff vs IaC path.
@@ -332,7 +510,7 @@ class ReviewPanel(QWidget):
                 return
 
             self._clear_results()
-            self._show_message("Analyzing changes with AI...", tc.get("accent_info"))
+            self._show_message(f"Analyzing changes with {with_whom}...", tc.get("accent_info"))
             result = await self._review_engine.review_diff(diff_text, model_id=model_id)
             review_mode_label = mode
             # Diff modes embed file info in the diff itself — listing
@@ -367,7 +545,8 @@ class ReviewPanel(QWidget):
 
             self._clear_results()
             self._show_message(
-                f"Analyzing {len(files)} {mode_pretty} file(s) with AI...", tc.get("accent_info")
+                f"Analyzing {len(files)} {mode_pretty} file(s) with {with_whom}...",
+                tc.get("accent_info"),
             )
             result = await self._review_engine.review_content(files, iac_mode, model_id=model_id)
             review_mode_label = iac_mode
@@ -402,6 +581,21 @@ class ReviewPanel(QWidget):
                 "Review complete, but AI integration failed. The chat may not see these findings.",
                 tc.get("accent_warning"),
             )
+
+    def _reviewed_by(self, result) -> str:
+        """“GPT-5.5 · OpenAI (Subscription)”: the model, and how it was reached."""
+        from polyglot_ai.core.ai import model_catalog
+
+        name = model_catalog.display_name(result.model)
+        provider = getattr(result, "provider", "") or ""
+        label = ""
+        if provider and self._provider_manager is not None:
+            try:
+                found = self._provider_manager.get_provider(provider)
+                label = str(getattr(found, "display_name", "") or "")
+            except Exception:
+                logger.debug("review_panel: no label for provider %s", provider, exc_info=True)
+        return f"{name} · {label}" if label else name
 
     def _record_review_on_task(self, result) -> None:
         if self._task_manager is None or self._task_manager.active is None:
@@ -496,7 +690,7 @@ class ReviewPanel(QWidget):
 
         stats.addStretch()
         if result.model:
-            model_lbl = QLabel(result.model)
+            model_lbl = QLabel(self._reviewed_by(result))
             model_lbl.setStyleSheet(f"font-size: {tc.FONT_XS}px; color: {tc.get('text_muted')};")
             stats.addWidget(model_lbl)
         sc_layout.addLayout(stats)

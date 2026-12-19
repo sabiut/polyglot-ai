@@ -75,24 +75,60 @@ async def git_log(sandbox, args: dict) -> str:
     return f"Git log (last {count} commits):\n{output.strip()}"
 
 
+#: Never staged by the commit tool: the app's own backups of edited
+#: files, which can hold old versions of files, secrets included. A
+#: backup folder ignores itself in Git once the app writes to it again,
+#: but folders made by older versions don't, so they are left out here.
+_BACKUPS = "**/.polyglot-backups/**"
+_NOT_STAGED = ":(exclude,top,glob)" + _BACKUPS
+
+
 async def git_commit(sandbox, args: dict) -> str:
+    """Stage everything except the app's backups, then commit.
+
+    It runs only after the user approved its card: ``git_commit`` is in
+    ``REQUIRES_APPROVAL`` and nothing approves it automatically, Agent
+    mode included. That approval is passed to the sandbox, whose
+    read-only git rule used to refuse even an approved ``git add``, so
+    every commit failed at staging.
+    """
     message = args.get("message", "")
     if not message:
         return "Error: No commit message provided"
 
-    # Step 1: git add -A
-    add_cmd = "git add -A"
-    allowed, reason = sandbox.validate_command(add_cmd)
-    if not allowed:
-        return f"Command blocked: {reason}"
+    # Excluding a path from add leaves existing index entries untouched.
+    # Refuse before altering the index. Staged deletions are safe and let
+    # users remove previously committed backups.
+    output, returncode = await sandbox.exec_argv(
+        [
+            "git",
+            "diff",
+            "--cached",
+            "--quiet",
+            "--no-renames",
+            "--diff-filter=d",
+            "--",
+            ":(top,glob)" + _BACKUPS,
+        ],
+        user_approved=True,
+    )
+    if returncode == 1:
+        return "Commit blocked: .polyglot-backups files are already staged. Unstage them and retry."
+    if returncode != 0:
+        return f"Commit blocked: could not verify staged backups. {output}"
 
-    output, returncode = await sandbox.exec_command(add_cmd)
+    # Step 1: stage the whole repository, backups left out
+    output, returncode = await sandbox.exec_argv(
+        ["git", "add", "--all", "--", ":/", _NOT_STAGED], user_approved=True
+    )
     if returncode != 0:
         return f"Staging failed: {output}"
 
     # Step 2: git commit -m <message>
     # Use exec_argv to avoid shell-style quoting issues with the message
-    output, returncode = await sandbox.exec_argv(["git", "commit", "-m", message])
+    output, returncode = await sandbox.exec_argv(
+        ["git", "commit", "-m", message], user_approved=True
+    )
     if returncode != 0:
         return f"Commit failed: {output}"
     return f"Commit successful:\n{output.strip()}" if output else "Commit successful."

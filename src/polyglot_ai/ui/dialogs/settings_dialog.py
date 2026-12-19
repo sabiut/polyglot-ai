@@ -808,12 +808,55 @@ class SettingsDialog(QDialog):
             self._max_tool_rounds.setValue(int(self._settings.get("ai.max_tool_rounds")))
         except (TypeError, ValueError):
             self._max_tool_rounds.setValue(50)
+        self._max_tool_rounds.setSuffix(" rounds")
         self._max_tool_rounds.setToolTip(
-            "How many rounds of tool calls the AI may make for one message before it "
-            "pauses with a Continue button. Higher lets it finish longer tasks on its "
-            "own; each round uses tokens."
+            "How often a run's progress is checked. A round is the AI calling tools and "
+            "reading the results. At each check a run that is still doing new work "
+            "carries on by itself; one that mostly repeats earlier work pauses with a "
+            "Continue button."
         )
-        form.addRow("Max Tool Rounds:", self._max_tool_rounds)
+        form.addRow("Check Progress Every:", self._max_tool_rounds)
+
+        self._max_tool_rounds_total = QSpinBox()
+        self._max_tool_rounds_total.setRange(10, 1000)
+        self._max_tool_rounds_total.setSingleStep(10)
+        self._max_tool_rounds_total.setSuffix(" rounds")
+        try:
+            self._max_tool_rounds_total.setValue(
+                int(self._settings.get("ai.max_tool_rounds_total"))
+            )
+        except (TypeError, ValueError):
+            self._max_tool_rounds_total.setValue(200)
+
+        def clamp_checkpoint(ceiling):
+            self._max_tool_rounds.setMaximum(min(500, ceiling))
+
+        self._max_tool_rounds_total.valueChanged.connect(clamp_checkpoint)
+        clamp_checkpoint(self._max_tool_rounds_total.value())
+        self._max_tool_rounds_total.setToolTip(
+            "The most tool rounds the AI may make for one message, however well it is "
+            "going. It then pauses with a Continue button. Each round uses tokens."
+        )
+        form.addRow("Most Tool Rounds:", self._max_tool_rounds_total)
+
+        self._completion_check = QCheckBox("Check the work before finishing (Agent mode)")
+        self._completion_check.setChecked(self._settings.get("ai.completion_check") is not False)
+        self._completion_check.setToolTip(
+            "After an Agent run that used tools, the AI checks its work against your "
+            "request and carries on if something you asked for is not done. Uses one "
+            "more request per run."
+        )
+        form.addRow("", self._completion_check)
+
+        self._task_notes = QCheckBox("Keep task notes on long runs")
+        self._task_notes.setChecked(self._settings.get("ai.task_notes") is not False)
+        self._task_notes.setToolTip(
+            "As a long run nears the model's input limit, the AI writes notes on the "
+            "task (objective, constraints, what is done and what remains). They stand "
+            "in for the earlier steps that have to be left out, and are saved with the "
+            "conversation. Uses an extra request now and then on long runs."
+        )
+        form.addRow("", self._task_notes)
 
         self._system_prompt = QTextEdit()
         self._system_prompt.setPlaceholderText("Additional system prompt instructions...")
@@ -2124,6 +2167,12 @@ class SettingsDialog(QDialog):
         await self._settings.set("ai.temperature", self._temperature.value() / 10.0)
         await self._settings.set("ai.max_tokens", self._max_tokens.value())
         await self._settings.set("ai.max_tool_rounds", self._max_tool_rounds.value())
+        await self._settings.set(
+            "ai.max_tool_rounds_total",
+            self._max_tool_rounds_total.value(),
+        )
+        await self._settings.set("ai.completion_check", self._completion_check.isChecked())
+        await self._settings.set("ai.task_notes", self._task_notes.isChecked())
         await self._settings.set("ai.system_prompt", self._system_prompt.toPlainText())
         mode = self._context_mode.currentData()
         await self._settings.set("ai.context_mode", mode)

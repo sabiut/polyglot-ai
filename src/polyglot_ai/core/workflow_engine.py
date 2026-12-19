@@ -45,6 +45,11 @@ class WorkflowStep:
 
     name: str
     prompt: str  # Template string with {{variable}} placeholders
+    # The model this step runs on: part of a name or an id, as typed
+    # after ``/model``, and it may be a ``{{variable}}``. Empty means
+    # the model that was selected when the workflow started.
+    model: str = ""
+    permissions: str = "standard"
 
 
 @dataclass
@@ -56,6 +61,10 @@ class WorkflowDefinition:
     inputs: list[WorkflowInput] = field(default_factory=list)
     steps: list[WorkflowStep] = field(default_factory=list)
     source_path: Path | None = None
+
+    @property
+    def project_local(self) -> bool:
+        return self.source_path is not None and self.source_path.parent != _BUNDLED_DIR
 
     @property
     def slug(self) -> str:
@@ -75,6 +84,39 @@ def render_step_prompt(step: WorkflowStep, inputs: dict[str, str]) -> str:
     for key, value in inputs.items():
         result = result.replace("{{" + key + "}}", value)
     return result
+
+
+_PLACEHOLDER = re.compile(r"\{\{\s*([^{}\s]+)\s*\}\}")
+
+
+def step_model(step: WorkflowStep, definition: WorkflowDefinition, inputs: dict[str, str]) -> str:
+    """The model ``step`` asks for, with its ``{{variable}}`` filled in.
+
+    ``""`` means the step did not name one: it runs on the model
+    selected when the workflow started. That is also what an optional
+    input that was left out gives, so ``model: "{{implementer}}"`` can
+    be skipped on the command line.
+
+    Raises :class:`ValueError` for a placeholder that is not one of the
+    workflow's inputs. In a prompt such a typo is left for the AI to
+    see; here it would quietly run the step on the starting model, and
+    a review meant for a second model would be done by the first.
+    """
+    declared = {i.name: i for i in definition.inputs}
+
+    def fill(match: re.Match) -> str:
+        name = match.group(1)
+        if name in declared:
+            value = inputs.get(name, "")
+            if declared[name].required and not value.strip():
+                raise ValueError(f"Step “{step.name}” needs a model for --{name}.")
+            return value
+        raise ValueError(
+            f"Step “{step.name}” takes its model from {{{{{name}}}}}, "
+            "which is not one of the workflow's inputs."
+        )
+
+    return _PLACEHOLDER.sub(fill, step.model or "").strip()
 
 
 def parse_workflow_args(arg_string: str) -> tuple[str, dict[str, str]]:
@@ -250,11 +292,16 @@ class WorkflowLoader:
                 WorkflowStep(
                     name=s.get("name", f"Step {idx + 1}"),
                     prompt=s.get("prompt", ""),
+                    model=str(s.get("model") or "").strip(),
+                    permissions=str(s.get("permissions", "standard")),
                 )
                 for idx, s in enumerate(data.get("steps") or [])
                 if isinstance(s, dict) and s.get("prompt")
             ]
 
+            if any(step.permissions not in {"standard", "read_only"} for step in steps):
+                logger.warning("Workflow %s: invalid step permissions", path)
+                return None
             if not steps:
                 logger.warning("Workflow %s: no valid steps found", path)
                 return None

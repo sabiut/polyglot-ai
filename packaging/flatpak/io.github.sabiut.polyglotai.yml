@@ -16,6 +16,8 @@ finish-args:
   - --filesystem=xdg-config/polyglot-ai:create
   - --filesystem=xdg-data/polyglot-ai:create
   - --device=dri
+  # Desktop notifications when the app is in the background.
+  - --talk-name=org.freedesktop.Notifications
 
 modules:
   - name: python3-polyglot-ai

@@ -93,7 +93,7 @@ def handle_workflow_command(panel: "ChatPanel", arg: str) -> None:
 
 def start_workflow(panel: "ChatPanel", definition, inputs: dict[str, str]) -> None:
     """Kick off a workflow — ensures a conversation exists, then runs steps."""
-    if panel._workflow_running:
+    if panel._workflow_running or panel._workflow_task is not None:
         panel._add_system_message("A workflow is already running.")
         return
     if not panel._provider_manager or not panel._provider_manager.has_providers:
@@ -105,6 +105,22 @@ def start_workflow(panel: "ChatPanel", definition, inputs: dict[str, str]) -> No
         panel._add_system_message("Please select a model from the dropdown.")
         return
 
+    # Which model each step runs on, settled before anything is sent: a
+    # workflow that finds its reviewer missing at step two has already
+    # spent step one.
+    models, problem = step_models(panel, definition, inputs, full_id)
+    if problem:
+        panel._add_system_message(problem)
+        return
+    switches = any(model != full_id for model in models)
+
+    if definition.project_local and any(
+        model.partition(":")[0] != full_id.partition(":")[0] for model in models
+    ):
+        if not _confirm_provider_change(panel, definition, models):
+            panel._add_system_message("Workflow cancelled before sending any messages.")
+            return
+
     # Ensure a conversation exists
     if panel._current_conversation is None:
         from polyglot_ai.core.ai.models import Conversation
@@ -114,15 +130,24 @@ def start_workflow(panel: "ChatPanel", definition, inputs: dict[str, str]) -> No
 
     panel._welcome.hide()
     panel._workflow_running = True
+    # Pin the entire schedule, even if every step uses the same model.
+    # User picks change the return target, never a later step's destination.
+    panel._workflow_models = {"preferred": full_id, "conversation": panel._current_conversation}
 
     # Show workflow start banner
     input_summary = ", ".join(f"{k}={v}" for k, v in inputs.items())
-    panel._add_system_message(
+    banner = (
         f"**Starting workflow: {definition.name}**\n"
         f"{definition.description}\n"
         f"Inputs: {input_summary}\n"
         f"Steps: {len(definition.steps)}"
     )
+    if switches:
+        banner += "\nModels: " + "; ".join(
+            f"{step.name} → {model_label(panel, model)}"
+            for step, model in zip(definition.steps, models)
+        )
+    panel._add_system_message(banner)
 
     # Record on active task (best-effort — don't let audit trail fail the run)
     if hasattr(panel, "_task_manager") and panel._task_manager:
@@ -143,18 +168,112 @@ def start_workflow(panel: "ChatPanel", definition, inputs: dict[str, str]) -> No
     from polyglot_ai.core.async_utils import safe_task
 
     try:
-        safe_task(
-            _run_workflow_steps(panel, definition, inputs),
+        task = safe_task(
+            _run_workflow_steps(panel, definition, inputs, models, switches),
             name=f"workflow_{definition.slug}",
-            on_error=lambda e: on_workflow_error(panel, definition, inputs, e),
         )
+        panel._workflow_task = task
+
+        def cancelled_before_start(done: asyncio.Task) -> None:
+            # Cancellation before the first event loop tick skips the coroutine's finally.
+            if done.cancelled() and panel._workflow_task is done:
+                panel._add_system_message("Workflow cancelled.")
+                finish_workflow(panel, definition, inputs, 0)
+
+        task.add_done_callback(cancelled_before_start)
     except Exception:
         panel._workflow_running = False
+        panel._workflow_models = None
         panel._add_system_message("Failed to start workflow.")
 
 
-async def _run_workflow_steps(panel: "ChatPanel", definition, inputs: dict[str, str]) -> None:
-    """Execute each step by injecting its prompt and streaming the response."""
+def _confirm_provider_change(panel, definition, models: list[str]) -> bool:
+    """Project files can override bundled workflows. Confirm destinations first."""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QMessageBox
+
+    box = QMessageBox(panel)
+    box.setWindowTitle("Share this conversation with other providers?")
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(
+        "This project workflow changes providers. Earlier messages, project context "
+        "and tool results may be shared. API-key usage may incur charges."
+    )
+    box.setInformativeText(
+        "\n".join(
+            f"Step {i}: {model_label(panel, model)} [{model}]" for i, model in enumerate(models, 1)
+        )
+    )
+    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+    return box.exec() == QMessageBox.StandardButton.Yes
+
+
+def model_label(panel: "ChatPanel", full_id: str) -> str:
+    """“GPT-5.5 (OpenAI (Subscription))”: the model and how it is reached."""
+    from polyglot_ai.core.ai import model_catalog
+
+    name = model_catalog.display_name(full_id)
+    for option in panel._model_picker.options():
+        if option.full_id == full_id:
+            return f"{name} ({option.provider_label})"
+    return name
+
+
+def step_models(
+    panel: "ChatPanel", definition, inputs: dict[str, str], start: str
+) -> tuple[list[str], str]:
+    """``(the full model id for each step, what is wrong)``.
+
+    A step that names no model gets ``start``, the model selected when
+    the workflow was launched. A name is matched as ``/model`` matches
+    it. The second value is a message for the user when a step names a
+    model that isn't offered, and the list is then not to be used.
+    """
+    from polyglot_ai.core.workflow_engine import step_model
+
+    models: list[str] = []
+    for number, step in enumerate(definition.steps, 1):
+        try:
+            wanted = step_model(step, definition, inputs)
+        except ValueError as error:
+            return [], f"Workflow **{definition.name}** was not started. {error}"
+        if not wanted:
+            models.append(start)
+            continue
+        found = panel._model_picker.find(wanted)
+        if not found:
+            return [], (
+                f"Workflow **{definition.name}** was not started. Step {number} "
+                f"({step.name}) asks for the model “{wanted}”, which isn't one of the "
+                "models you have. Press Ctrl+Alt+M to see them, or connect its "
+                "provider in Settings → Accounts."
+            )
+        models.append(found)
+    return models, ""
+
+
+def _restore_model(panel: "ChatPanel") -> None:
+    state, panel._workflow_models = panel._workflow_models, None
+    if not state or panel._current_conversation is not state["conversation"]:
+        return
+    picker = panel._model_picker
+    target = state["preferred"]
+    changed = picker.current_id() != target
+    if changed and not picker.select(target):
+        picker.clear_selection()
+        panel._add_system_message("The previous model is unavailable. Select a model to continue.")
+        return
+    panel._remember_conversation_model(target)
+    if changed:
+        panel._add_system_message(f"Back on {model_label(panel, target)}.")
+
+
+async def _run_workflow_steps(
+    panel: "ChatPanel", definition, inputs: dict[str, str], models: list[str], switches: bool
+) -> None:
+    """Only a complete response allows the next step to start."""
+    from polyglot_ai.ui.panels.chat_panel import StreamOutcome
     from polyglot_ai.core.ai.models import Message
     from polyglot_ai.core.workflow_engine import render_step_prompt
 
@@ -163,30 +282,47 @@ async def _run_workflow_steps(panel: "ChatPanel", definition, inputs: dict[str, 
         for i, step in enumerate(definition.steps):
             if not panel._workflow_running:
                 break  # cancelled
-            if panel._current_conversation is None:
-                panel._add_system_message("Conversation closed during workflow.")
+            if panel._current_conversation is not panel._workflow_models["conversation"]:
+                panel._add_system_message("Conversation changed during workflow.")
                 break
 
-            # Show step header
-            panel._add_system_message(f"**Step {i + 1}/{len(definition.steps)}: {step.name}**")
+            # Show step header, with the model when steps differ in it
+            header = f"**Step {i + 1}/{len(definition.steps)}: {step.name}**"
+            panel._workflow_read_only = step.permissions == "read_only"
+            if not panel._model_picker.select(models[i]):
+                panel._add_system_message(
+                    f"{header}\n{model_label(panel, models[i])} is no longer available, "
+                    "so the workflow stopped here."
+                )
+                break
+            if switches:
+                header += f" · {model_label(panel, models[i])}"
+            if panel._workflow_read_only:
+                header += " · Read only"
+            panel._add_system_message(header)
 
-            # Render and inject the step prompt as a user message. The
-            # autonomous-mode prefix tells the model not to stop for
-            # confirmation — launching the workflow IS the user's
-            # confirmation for every step. Without this the model
-            # frequently pauses mid-workflow to ask "should I continue?"
-            prompt = render_step_prompt(step, inputs)
-            prompt = (
-                "[AUTONOMOUS WORKFLOW MODE — Do NOT ask for permission or "
-                "confirmation. Execute everything in this step immediately. "
-                "If something fails, fix it and retry. Never say 'Should I "
-                "go ahead?' — just do it.]\n\n" + prompt
+            instruction = (
+                "Read-only review. Inspect the changes and report findings without editing."
+                if panel._workflow_read_only
+                else "Execute this step now. If something fails, fix it and retry."
+            )
+            prompt = f"[AUTONOMOUS WORKFLOW MODE — {instruction}]\n\n" + render_step_prompt(
+                step, inputs
             )
             panel._current_conversation.messages.append(Message(role="user", content=prompt))
             panel._add_message_widget("user", prompt)
 
             # Stream the AI response (reuses the full tool-calling loop)
-            await panel._stream_response()
+            outcome = await panel._stream_response()
+            if panel._workflow_task.cancelling() or outcome == StreamOutcome.CANCELLED:
+                panel._add_system_message("Workflow cancelled.")
+                break
+            if outcome != StreamOutcome.COMPLETED:
+                reason = "paused" if outcome == StreamOutcome.PAUSED else "failed"
+                panel._add_system_message(
+                    f"Workflow {reason} at step {i + 1}. Later steps were skipped."
+                )
+                break
             completed += 1
 
     except asyncio.CancelledError:
@@ -203,11 +339,26 @@ def finish_workflow(
 ) -> None:
     """Clean up after a workflow completes or fails."""
     panel._workflow_running = False
+    panel._workflow_task = None
+    panel._workflow_read_only = False
+    # The workflow reports its own end below, not as an ordinary reply.
+    panel._turn_started = None
+    if panel._streaming:
+        panel._set_streaming_ui(False)
+    try:
+        _restore_model(panel)
+    except Exception:
+        logger.debug("Could not return to the model the workflow started on", exc_info=True)
     total = len(definition.steps)
     status = "completed" if steps_completed == total else "partial"
 
     panel._add_system_message(
         f"**Workflow finished: {definition.name}** — {steps_completed}/{total} steps {status}"
+    )
+    panel._notify_needs_you(
+        "Workflow finished",
+        f"{definition.name}: {steps_completed} of {total} steps {status}.",
+        good_news=steps_completed == total,
     )
 
     # Record on active task (best-effort — the run already finished)
@@ -245,9 +396,3 @@ def finish_workflow(
         )
     except Exception:
         logger.debug("Failed to publish workflow state", exc_info=True)
-
-
-def on_workflow_error(panel: "ChatPanel", definition, inputs: dict, error: Exception) -> None:
-    """Callback for workflow task failures — ensures cleanup happens."""
-    panel._add_system_message(f"Workflow failed: {error}")
-    finish_workflow(panel, definition, inputs, 0)

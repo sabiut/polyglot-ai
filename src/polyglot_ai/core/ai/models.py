@@ -58,6 +58,10 @@ class Message:
     reasoning_content: str | None = None
     created_at: datetime = field(default_factory=datetime.now)
 
+    # Local metadata only. Never included in provider messages.
+    origin: str = "user"
+    task_id: str | None = None
+
     def to_api_dict(self, include_images: bool = False) -> dict:
         """Convert to OpenAI API message format.
 
@@ -120,6 +124,27 @@ class Conversation:
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
 
+    def budget_messages(self, include_images: bool = False) -> list[dict]:
+        """Prepare local turn metadata for context_budget, which strips it before dispatch."""
+        from uuid import uuid4
+
+        from polyglot_ai.core.ai.task_memory import continues_task
+
+        messages = self.get_api_messages(include_images)
+        current = None
+        for message, payload in zip(self.messages, messages):
+            if message.role != "user":
+                continue
+            if message.origin == "app":
+                payload["origin"] = "app"
+                continue
+            if not message.task_id:
+                resume = not message.attachments and continues_task(message.content)
+                message.task_id = current if current and resume else uuid4().hex
+            current = message.task_id
+            payload["task_id"] = current
+        return messages
+
     def get_api_messages(self, include_images: bool = False) -> list[dict]:
         """Get all messages in OpenAI API format."""
         return [m.to_api_dict(include_images=include_images) for m in self.messages]
@@ -162,3 +187,8 @@ class StreamChunk:
     tool_calls: list[dict] | None = None
     finish_reason: str | None = None
     usage: dict | None = None
+    #: On a failed reply (``finish_reason="error"``): what kind of
+    #: failure it was, an ``errors.ErrorKind`` value such as
+    #: ``"usage_limit"``. Lets a caller tell a used-up allowance from a
+    #: dropped connection without reading the message.
+    error_kind: str | None = None

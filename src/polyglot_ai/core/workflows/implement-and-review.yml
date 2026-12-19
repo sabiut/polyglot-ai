@@ -1,0 +1,60 @@
+name: Implement and Review
+description: One model does the task, a second model reviews the changes, and the first deals with what the review found.
+
+inputs:
+  - name: task
+    description: What to build or change
+    required: true
+  - name: reviewer
+    description: The model that reviews, as you would type it after /model (for example gpt-5.5)
+    required: true
+  - name: implementer
+    description: The model that does the work. Left out, it is the model selected in the chat.
+    required: false
+
+steps:
+  - name: Implement
+    model: "{{implementer}}"
+    prompt: |
+      Complete this task in the open project:
+
+      {{task}}
+
+      1. Read the code the task touches before changing it.
+      2. Make the change, keeping to the project's existing style.
+      3. Run the project's tests and linters for what you changed, and fix what they report.
+      4. Finish with a short summary: what you changed, in which files, and what you ran to check it.
+
+      Another model will review your work next, from the diff. Do not commit.
+
+  - name: Review
+    permissions: read_only
+    model: "{{reviewer}}"
+    prompt: |
+      You are the reviewer. A different model has just worked on this task:
+
+      {{task}}
+
+      This step is a review only. Do not edit, create or delete files, and do not run
+      commands that change anything.
+
+      1. Read the actual changes with git_diff and git_status, and open the changed files
+         where the diff alone is not enough. Judge the code, not the summary above: the
+         summary is the author's account and may be wrong or incomplete.
+      2. Look for bugs, missed cases, security problems, broken or missing tests, and places
+         where the change does not do what the task asked.
+      3. Report findings most serious first. For each: severity (critical, high, medium or
+         low), file and line, what is wrong, and what to do instead.
+      4. If you find nothing that needs changing, say so plainly. Do not invent findings.
+
+  - name: Address the review
+    model: "{{implementer}}"
+    prompt: |
+      A second model has reviewed your work above.
+
+      1. For each finding, decide whether it is right. Check it against the code; the
+         reviewer can be mistaken too.
+      2. Fix the findings that are right, starting with the most serious.
+      3. Run the tests and linters again.
+      4. Finish with a list: each finding, and either what you changed for it or why you
+         left it. Do not commit.

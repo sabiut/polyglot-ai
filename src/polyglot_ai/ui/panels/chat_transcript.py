@@ -1,5 +1,7 @@
 """Transcript navigation and compact tool results."""
 
+import time
+
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
@@ -15,6 +17,7 @@ from PyQt6.QtWidgets import (
 
 from polyglot_ai.ui import theme_colors as tc
 from .chat_message import ChatMessage
+from .database_widgets import ElidedLabel
 
 
 class Transcript(QScrollArea):
@@ -58,6 +61,148 @@ class Transcript(QScrollArea):
         self.latest.hide()
         self._follow()
         self.request_scroll()
+
+
+def format_elapsed(seconds: float) -> str:
+    """``7s``, ``1m 05s``: how long the current phase has been going."""
+    whole = max(0, int(seconds))
+    if whole < 60:
+        return f"{whole}s"
+    return f"{whole // 60}m {whole % 60:02d}s"
+
+
+class WorkingIndicator(QWidget):
+    """The line at the end of the transcript that says the AI is at work.
+
+    A run can sit silent for a long time: the model thinking between
+    tool calls, a slow command, a large file being composed. Without
+    this the transcript just stopped after the last tool result and the
+    run looked finished or stuck. The line stays for the whole run,
+    names the current phase and counts how long that phase has taken.
+
+    While the run is waiting on the user (a tool approval) it says so
+    and holds still: moving dots there would say the AI was busy when
+    it is the user's turn.
+    """
+
+    _TICK_MS = 400
+    #: A phase shorter than this shows no time: "Reading file… 0s" is noise.
+    _SHOW_TIME_AFTER = 2
+
+    def __init__(self, clock=time.monotonic):
+        super().__init__()
+        self._clock = clock
+        self._phase = ""
+        self._detail = ""
+        self._waiting = False
+        self._since = 0.0
+        self._frame = 0
+        self.setObjectName("workingIndicator")
+        self.setStyleSheet("background: transparent;")
+        self.setAccessibleName("AI activity")
+        layout = QHBoxLayout(self)
+        # Lined up with the tool-call rows above it.
+        layout.setContentsMargins(22, 8, 8, 4)
+        layout.setSpacing(10)
+        self.dots = QLabel()
+        self.dots.setTextFormat(Qt.TextFormat.RichText)
+        self.dots.setStyleSheet("background: transparent;")
+        layout.addWidget(self.dots)
+        self.text = ElidedLabel()
+        self.text.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.text)
+        self.note = QLabel()
+        self.note.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.note)
+        layout.addStretch()
+        self._timer = QTimer(self)
+        self._timer.setInterval(self._TICK_MS)
+        self._timer.timeout.connect(self._tick)
+        self.apply_theme()
+        self.hide()
+
+    def apply_theme(self):
+        self.text.setStyleSheet(
+            f"color: {tc.get('text_secondary')}; font-size: {tc.FONT_BASE}px; "
+            "background: transparent;"
+        )
+        self.note.setStyleSheet(
+            f"color: {tc.get('text_muted')}; font-size: {tc.FONT_MD}px; background: transparent;"
+        )
+        self._draw()
+
+    @property
+    def phase(self) -> str:
+        return self._phase
+
+    @property
+    def waiting_on_user(self) -> bool:
+        return self._waiting
+
+    @property
+    def active(self) -> bool:
+        """True while a run is being shown, whoever's turn it is."""
+        return bool(self._phase)
+
+    @property
+    def animating(self) -> bool:
+        return self._timer.isActive()
+
+    def show_phase(self, phase: str, detail: str = "", *, waiting_on_user: bool = False) -> None:
+        """Name what the run is doing now. An empty phase ends the run.
+
+        The clock restarts only when the phase changes, so a phase that
+        is reported on every streamed chunk still counts up.
+        """
+        phase = (phase or "").strip()
+        if not phase:
+            self.finish()
+            return
+        if phase != self._phase or waiting_on_user != self._waiting:
+            self._since = self._clock()
+        self._phase = phase
+        self._detail = (detail or "").strip()
+        self._waiting = waiting_on_user
+        if waiting_on_user:
+            self._timer.stop()
+        elif not self._timer.isActive():
+            self._timer.start()
+        self._draw()
+        self.show()
+
+    def finish(self) -> None:
+        self._timer.stop()
+        self._phase = self._detail = ""
+        self._waiting = False
+        self.hide()
+
+    def elapsed(self) -> float:
+        return self._clock() - self._since if self._phase else 0.0
+
+    def _tick(self):
+        self._frame = (self._frame + 1) % 3
+        self._draw()
+
+    def _draw(self):
+        if self._waiting:
+            colors = [tc.get("accent_warning")] * 3
+        else:
+            shades = [tc.get("text_primary"), tc.get("text_tertiary"), tc.get("text_disabled")]
+            colors = [shades[(i - self._frame) % 3] for i in range(3)]
+        self.dots.setText(
+            "&nbsp;".join(f'<span style="color:{c}; font-size:11px;">●</span>' for c in colors)
+        )
+        if self.text.full_text() != self._phase:
+            self.text.set_full_text(self._phase)
+            self.text.updateGeometry()
+            self.layout().activate()
+        notes = [self._detail] if self._detail else []
+        seconds = self.elapsed()
+        if not self._waiting and seconds >= self._SHOW_TIME_AFTER:
+            notes.append(format_elapsed(seconds))
+        self.note.setText(" · ".join(notes))
+        self.note.setVisible(bool(notes))
+        self.setAccessibleDescription(" ".join([self._phase, *notes]))
 
 
 class ToolActivity(QWidget):

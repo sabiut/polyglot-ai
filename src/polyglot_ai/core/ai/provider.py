@@ -353,7 +353,11 @@ class AIProvider(ABC):
             if refused:
                 self._event_bus.emit(EVT_AI_MODELS_CHANGED, provider=self.name)
         self._event_bus.emit(EVT_AI_ERROR, error=error.summary)
-        return StreamChunk(delta_content=error.to_markdown(), finish_reason=FINISH_ERROR)
+        return StreamChunk(
+            delta_content=error.to_markdown(),
+            finish_reason=FINISH_ERROR,
+            error_kind=error.kind.value,
+        )
 
     def _handle_stream_error(self, exc: BaseException | str, *, model: str = "") -> StreamChunk:
         """Log an error, emit EVT_AI_ERROR, and return an error StreamChunk."""

@@ -177,7 +177,11 @@ def panel(qapp, monkeypatch):
     calls, refreshed = [], []
 
     def run(argv, **kw):
-        calls.append((argv, kw.get("profile"), kw.get("region")))
+        # Only this panel's calls. A listing still running on another
+        # test's background thread lands here too, and made "nothing
+        # runs" fail now and then on a busy machine.
+        if kw.get("profile") == "work":
+            calls.append((argv, kw.get("profile"), kw.get("region")))
         return '{"DBSnapshot": {"DBSnapshotIdentifier": "before-upgrade", "Status": "creating"}}', 0
 
     monkeypatch.setattr(aws_cli, "aws_available", lambda: True)

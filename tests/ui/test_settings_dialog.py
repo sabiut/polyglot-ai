@@ -174,3 +174,11 @@ class TestEditorTabHonorsSettings:
         qtbot.addWidget(tab)
         tab.set_ai_services(None, _StubSettings({"editor.show_line_numbers": False}))
         assert tab._editor.marginWidth(0) == 0
+
+
+def test_progress_interval_is_clamped_without_raising_spending_ceiling(dialog, loop, settings):
+    dialog._max_tool_rounds.setValue(50)
+    dialog._max_tool_rounds_total.setValue(10)
+    assert dialog._max_tool_rounds.maximum() == 10
+    loop.run_until_complete(dialog._save())
+    assert settings.get("ai.max_tool_rounds_total") == settings.get("ai.max_tool_rounds") == 10

@@ -34,13 +34,26 @@ DEFAULTS = {
     "ai.default_model": "openai:gpt-5.5",
     "ai.temperature": 0.7,
     "ai.max_tokens": 4096,
-    # Tool rounds per message before the agent pauses with a Continue
-    # button. A round = the model calls tools, then reads the results.
+    # Tool rounds between checks of a run's progress. A round = the model
+    # calls tools, then reads the results. A run that mostly repeats
+    # earlier work at a check pauses with a Continue button ...
     "ai.max_tool_rounds": 50,
+    # ... except that a run still doing new work at that point carries on
+    # by itself, up to this many rounds for one message.
+    "ai.max_tool_rounds_total": 200,
+    # Agent mode: after a run that used tools, the model checks its work
+    # against the request and carries on if authorized work remains.
+    "ai.completion_check": True,
+    # Long runs: the model keeps notes on the task as it nears its input
+    # limit, which stand in for the steps that have to be left out.
+    "ai.task_notes": True,
     # Agent mode: the chat edits project files and runs tests, linters
     # and builds without an approval card for each step.
     "ai.agent_mode": False,
     "ai.system_prompt": "",
+    # Review panel → "Reviewed by": a full model id, or "" for whichever
+    # model the chat is on.
+    "review.model": "",
     "terminal.shell": default_shell(),
     "terminal.font_size": 11,
     # Session restore

@@ -145,6 +145,8 @@ def delete(panel: "ChatPanel", item: QListWidgetItem, conv_id: int) -> None:
     to ``No`` so an accidental Enter doesn't delete, and (c) truncate the
     conversation title to keep the message a sane single line.
     """
+    if panel._busy_with_run("delete a conversation"):
+        return
     # Keep the title readable in the dialog even for long titles
     display_title = item.text()
     if len(display_title) > 50:

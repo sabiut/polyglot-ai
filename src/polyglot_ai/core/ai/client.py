@@ -265,7 +265,9 @@ class OpenAIClient(AIProvider):
                     EVT_AI_ERROR,
                     error="conversation incompatible with thinking-mode model",
                 )
-                yield StreamChunk(delta_content=friendly, finish_reason=FINISH_ERROR)
+                yield StreamChunk(
+                    delta_content=friendly, finish_reason=FINISH_ERROR, error_kind="request"
+                )
                 return
 
             # Everything else (a dropped connection, a rate limit, a

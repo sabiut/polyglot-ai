@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from typing import AsyncGenerator
 
 from polyglot_ai.constants import EVT_AI_ERROR, EVT_AI_MODELS_CHANGED
@@ -224,3 +226,20 @@ async def test_a_providers_own_order_can_be_kept():
         return ["newest", "older", "aaa-oldest"]
 
     assert await cache.get(best_first) == ["newest", "older", "aaa-oldest"]
+
+
+@pytest.mark.parametrize(
+    ("message", "status", "kind"),
+    [
+        ("model_not_found", 404, "model"),
+        ("Overloaded", 529, "overloaded"),
+        ("Too many requests", 429, "rate_limit"),
+    ],
+    ids=["model", "overloaded", "rate-limit"],
+)
+def test_a_failed_reply_says_what_kind_of_failure_it_was(message, status, kind):
+    """The review loop stops on a used-up allowance without reading the message."""
+    chunk = _Provider()._handle_stream_error(_Refused(message, status), model="big")
+
+    assert chunk.finish_reason == "error"
+    assert chunk.error_kind == kind

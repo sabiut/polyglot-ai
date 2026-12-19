@@ -6,7 +6,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "file_read",
-            "description": "Read the contents of a file at the given path relative to project root.",
+            "description": "Read the contents of a file at the given path relative to project root. Another folder open in the Explorer is read as ../<folder name>/<path>.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -120,7 +120,7 @@ TOOL_DEFINITIONS = [
                     },
                     "path": {
                         "type": "string",
-                        "description": "Subdirectory to search in (optional, defaults to project root)",
+                        "description": "Subdirectory to search in (optional, defaults to project root). ../<folder name> searches another folder open in the Explorer.",
                     },
                 },
                 "required": ["pattern"],
@@ -162,7 +162,7 @@ TOOL_DEFINITIONS = [
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Relative directory path (defaults to project root)",
+                        "description": "Relative directory path (defaults to project root). ../<folder name> lists another folder open in the Explorer.",
                     },
                     "depth": {
                         "type": "integer",

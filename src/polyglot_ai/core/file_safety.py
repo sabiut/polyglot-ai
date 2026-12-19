@@ -55,6 +55,53 @@ ALLOWED_HIDDEN_DIRS = {
     ".gitlab",
 }
 
+# Hidden files at the top of a project that are ordinary project
+# configuration. The hidden-directory rule below looks at a path's first
+# part, and for a file at the top of the project that part is the file
+# itself: ".gitignore" was refused as a "hidden directory", while
+# "backend/.gitignore" was written without complaint. Kept to ignore
+# lists, version pins, editor and linter settings in data formats, and
+# example env files: nothing here holds a secret or runs on its own.
+ALLOWED_HIDDEN_FILES = {
+    ".gitignore",
+    ".gitattributes",
+    ".gitkeep",
+    ".keep",
+    ".mailmap",
+    ".dockerignore",
+    ".npmignore",
+    ".helmignore",
+    ".gcloudignore",
+    ".prettierignore",
+    ".eslintignore",
+    ".editorconfig",
+    ".nvmrc",
+    ".node-version",
+    ".python-version",
+    ".ruby-version",
+    ".tool-versions",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.yml",
+    ".prettierrc.yaml",
+    ".eslintrc",
+    ".eslintrc.json",
+    ".eslintrc.yml",
+    ".eslintrc.yaml",
+    ".stylelintrc",
+    ".stylelintrc.json",
+    ".babelrc",
+    ".browserslistrc",
+    ".flake8",
+    ".pylintrc",
+    ".coveragerc",
+    ".yamllint",
+    ".markdownlint.json",
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+}
+
 # Paths within allowed hidden dirs that control CI/hooks/automation.
 # Writes here can alter build pipelines, deploy workflows, or git hooks —
 # these should require elevated approval even though the parent dir is allowed.
@@ -119,7 +166,11 @@ def check_blocked_file(rel_path: str) -> str | None:
 
     # Block hidden directories except known safe ones
     if path.parts and path.parts[0].startswith("."):
+        if len(path.parts) == 1 and path.name in ALLOWED_HIDDEN_FILES:
+            return None
         if path.parts[0] not in ALLOWED_HIDDEN_DIRS:
+            if len(path.parts) == 1:
+                return f"Cannot write to hidden file or directory: {path.name}"
             return f"Cannot write to hidden directory: {path.parts[0]}"
 
     return None

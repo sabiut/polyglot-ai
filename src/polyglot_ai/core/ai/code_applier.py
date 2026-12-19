@@ -11,8 +11,10 @@ Security measures:
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -80,19 +82,87 @@ def parse_code_blocks(text: str) -> list[dict]:
     return blocks
 
 
+#: The folder, next to an edited file, that holds its earlier copies.
+BACKUP_DIR = ".polyglot-backups"
+_IGNORE_ALL = (
+    "# Polyglot AI's backups of files it edited. Kept out of Git: they can\n"
+    "# hold old versions of files, secrets included.\n*\n"
+)
+
+
+def _ignore_in_git(backup: Path) -> bool:
+    """Keep custom rules and ensure the final rule excludes every backup."""
+    folder = backup.parent
+    marker = folder / ".gitignore"
+    if folder.is_symlink() or marker.is_symlink():
+        return False
+    if marker.exists():
+        if not marker.is_file() or marker.stat().st_nlink != 1:
+            return False
+        rules = marker.read_bytes()
+        if rules.splitlines()[-1:] != [b"*"]:
+            with marker.open("ab") as stream:
+                stream.write(b"\n" + _IGNORE_ALL.encode())
+    else:
+        with marker.open("x", encoding="utf-8") as stream:
+            stream.write(_IGNORE_ALL)
+
+    # Outside a repository the marker protects a future git init. In a
+    # working tree ask Git about the exact path, including its index.
+    if not any((p / ".git" / "HEAD").is_file() or (p / ".git").is_file() for p in folder.parents):
+        return True
+    result = subprocess.run(
+        ["git", "check-ignore", "-q", "--", backup.name],
+        cwd=folder,
+        capture_output=True,
+        timeout=10,
+    )
+    return result.returncode == 0
+
+
+def protect_existing_backups(root: Path) -> int:
+    """Make every backup folder already in the project ignore itself in Git.
+
+    A folder is protected when the app next writes a backup into it, so
+    folders made by older versions stayed committable until then: a
+    plain ``git add -A`` picked up every old ``.bak`` file. Run when a
+    project opens. Dependency and build folders are not searched, and
+    nothing inside a backup folder is. Returns how many folders it saw.
+    """
+    from polyglot_ai.constants import SKIP_DIRS
+
+    seen = 0
+    for folder, dirs, _files in os.walk(root):
+        if BACKUP_DIR in dirs:
+            target = Path(folder) / BACKUP_DIR
+            if not target.is_symlink():
+                seen += 1
+                try:
+                    _ignore_in_git(target / ".gitignore")
+                except (OSError, subprocess.SubprocessError):
+                    logger.warning("Could not protect %s", target, exc_info=True)
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and d != BACKUP_DIR]
+    return seen
+
+
 def _create_backup(full_path: Path) -> Path | None:
-    """Create a backup of an existing file before overwriting. Returns backup path."""
+    """Only create a new backup when its exclusion can be established."""
     if not full_path.exists():
         return None
-    backup_dir = full_path.parent / ".polyglot-backups"
-    backup_dir.mkdir(exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_dir = full_path.parent / BACKUP_DIR
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_path = backup_dir / f"{full_path.name}.{timestamp}.bak"
     try:
-        shutil.copy2(full_path, backup_path)
+        backup_dir.mkdir(mode=0o700, exist_ok=True)
+        if not _ignore_in_git(backup_path):
+            logger.warning("Skipping backup without a safe Git exclusion: %s", backup_path)
+            return None
+        with full_path.open("rb") as source, backup_path.open("xb") as dest:
+            shutil.copyfileobj(source, dest)
+        shutil.copystat(full_path, backup_path)
         logger.info("Backup created: %s", backup_path)
         return backup_path
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         logger.exception("Failed to create backup")
         return None
 
