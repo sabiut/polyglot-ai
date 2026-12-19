@@ -23,6 +23,39 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.37" date="2026-12-20">
+      <description>
+        <p>Review loop. One model does the task and a model from
+        another family reviews the changes, read-only; the first fixes
+        what the reviewer found, and they take turns until the
+        reviewer approves or the loop stops and says why. Set it up
+        with the Loop button beside Agent, or type /loop and the task.
+        You choose the builder and the reviewer, the review depth, the
+        number of rounds and the severity that must be fixed. Findings
+        need evidence, your request is checked part by part, approval
+        needs the project's checks to pass, and an interrupted loop
+        can be resumed.</p>
+        <p>Audit a project you already have. Type /audit and the
+        reviewer reads the code as it is and lists what it finds;
+        nothing is changed until you tick the findings you want fixed.
+        The builder fixes those and the reviewer checks the fixes.</p>
+        <p>Notifications when the app needs you. If you have moved to
+        another window, the desktop tells you when a command is
+        waiting for approval, when a long reply or workflow has
+        finished and when a review loop needs you or is approved. No
+        tray icon is needed.</p>
+        <p>Agent mode on long tasks. A run is no longer stopped just
+        for being long, earlier tool output is shortened when the
+        conversation no longer fits the model, a line with moving dots
+        shows the AI is still working, and an approved commit now
+        works.</p>
+        <p>Also new: the AI can read extra folders you added to the
+        Explorer (it changes files only in the project), a workflow
+        step can name the model it runs on, the implement-and-review
+        workflow, and a choice of reviewing model in the Review
+        panel.</p>
+      </description>
+    </release>
     <release version="0.18.36" date="2026-12-18">
       <description>
         <p>Use a different Google account for Gemini. The Google card
