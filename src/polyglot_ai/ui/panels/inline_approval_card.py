@@ -154,28 +154,41 @@ _NOTIFICATION_COMMANDS = frozenset(
 )
 
 
-def allow_from_notification(tool_name: str, arguments: str, extra=()) -> str:
-    """Return an eligible project-root command, or require the in-app card.
+def desktop_candidate(tool_name: str, arguments: str) -> tuple[str, str]:
+    """Return an exact candidate or the reason it must stay in the app."""
+    from polyglot_ai.core.notifications import ALLOWED_COMMAND_CHARS, clean_allowed_commands
+    from polyglot_ai.core.security import scan_content_for_secrets
+    import re
 
-    ``extra`` is the user's own list (Settings → Notifications), matched
-    exactly like the built-in test commands: the same command with an
-    argument more or less, or other spacing, is answered in the app.
-    """
     if tool_name != "shell_exec":
-        return ""
+        return "", "Only shell commands can be approved from a notification."
     try:
         args = json.loads(arguments)
     except (ValueError, TypeError):
-        return ""
-    if not isinstance(args, dict) or args.keys() - {"command", "workdir", "timeout"}:
-        return ""
+        args = None
+    if not isinstance(args, dict) or not isinstance(args.get("command"), str):
+        return "", "The command could not be read."
+    if args.keys() - {"command", "workdir", "timeout"}:
+        return "", "Additional execution options require in-app approval."
     if args.get("workdir") not in (None, ""):
-        return ""
-    command = args.get("command")
-    if not isinstance(command, str):
-        return ""
+        return "", "Desktop approval requires the project root. A working directory was specified."
+    command = args["command"]
+    if len(command) > ALLOWED_COMMAND_CHARS:
+        return "", f"Desktop commands are limited to {ALLOWED_COMMAND_CHARS} characters."
+    if clean_allowed_commands([command]) != (command,):
+        return "", "Desktop approval requires one line with single spaces and no hidden characters."
+    if scan_content_for_secrets(command) or re.search(
+        r"(?i)--?(?:password|token|secret|api-key)(?:=|\s)", command
+    ):
+        return "", "This command may contain credentials. Review it here."
+    return command, ""
+
+
+def allow_from_notification(tool_name: str, arguments: str, extra=()) -> str:
+    """Only explicitly listed, exact project-root invocations can be answered."""
     from polyglot_ai.core.notifications import clean_allowed_commands
 
+    command, _ = desktop_candidate(tool_name, arguments)
     if command in _NOTIFICATION_COMMANDS or command in clean_allowed_commands(extra):
         return command
     return ""
@@ -326,6 +339,8 @@ class InlineApprovalCard(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._apply_frame(tc.get("accent_warning") if self._dangerous else tc.get("accent_primary"))
 
+        self._desktop_note = None
+        self._trust_btn = None
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 8, 10, 8)
         outer.setSpacing(4)
@@ -454,6 +469,52 @@ class InlineApprovalCard(QFrame):
             self._detail.setVisible(bool(detail))
             outer.insertWidget(1, self._detail)
 
+    def desktop_note(self, reason: str, add=None) -> None:
+        """Keep the risk warning and the one-time decision separate from settings."""
+        if self._decided_already:
+            return
+        if self._desktop_note is None:
+            note = self._desktop_note = QLabel()
+            note.setTextFormat(Qt.TextFormat.PlainText)
+            note.setWordWrap(True)
+            note.setMinimumWidth(0)
+            note.setStyleSheet(f"color: {tc.get('text_secondary')}; font-size: {tc.FONT_SM}px;")
+            self.layout().insertWidget(2, note)
+        self._desktop_note.setText(reason)
+        if self._trust_btn:
+            self._trust_btn.hide()
+        if add:
+            button = self._trust_btn = QPushButton("Add to project list…")
+            button.setToolTip(
+                "Offer Allow once for this exact command in future desktop notifications."
+            )
+            button.clicked.connect(add)
+            self.layout().insertWidget(3, button, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def confirm_desktop_command(self, root, command, save):
+        from PyQt6.QtWidgets import QMessageBox
+
+        if self._decided_already:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Add to project list?")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"Offer Allow once for this exact command?\n\n{command}\n\nProject: {root}")
+        box.setInformativeText(
+            "The command may appear on the lock screen. Only add commands you trust. This request will still need your decision."
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.finished.connect(
+            lambda result: (
+                save()
+                if result == QMessageBox.StandardButton.Yes and not self._decided_already
+                else None
+            )
+        )
+        box.open()
+
     def _apply_frame(self, edge_colour: str, *, muted: bool = False) -> None:
         bg = tc.get("bg_surface") if muted else tc.get("bg_card")
         self.setStyleSheet(
@@ -487,6 +548,10 @@ class InlineApprovalCard(QFrame):
         self._reject_btn.hide()
         self._details_btn.hide()
         self._hint.hide()
+        if self._desktop_note:
+            self._desktop_note.hide()
+        if self._trust_btn:
+            self._trust_btn.hide()
         colour = tc.get("accent_success_muted") if approved else tc.get("accent_error")
         mark = "✓" if approved else "✗"
         word = "Approved" if approved else "Rejected"

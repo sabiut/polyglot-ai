@@ -315,7 +315,7 @@ def test_the_tray_has_no_buttons_and_a_click_only_opens_the_app(qtbot):
     )
     tray.messageClicked.emit()
 
-    assert tray.shown == [("Approval needed", "Run command")]
+    assert tray.shown == [("Approval needed", "A shell command requires your approval.")]
     assert opened == [True] and answered == []
 
 
@@ -327,7 +327,7 @@ def test_a_desktop_that_refuses_a_button_falls_back_to_the_tray(qtbot):
     notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
     qtbot.waitUntil(lambda: bool(tray.shown), timeout=3000)
 
-    assert tray.shown == [("Approval needed", "Run command")]
+    assert tray.shown == [("Approval needed", "A shell command requires your approval.")]
     assert notifier._answer is None
 
 
@@ -371,7 +371,7 @@ def wired(qtbot, monkeypatch):
     monkeypatch.setattr(QApplication, "alert", lambda widget, ms=0: alerts.append(widget))
     notifier = notifications_setup.install_notifications(window, EventBus(), _Settings())
     shown = []
-    window._desktop_notifier.show = lambda title, body, action=None: shown.append(
+    window._desktop_notifier.show = lambda title, body, action=None, review=None: shown.append(
         (title, body) if action is None else (title, body, action)
     )
     return window, notifier, shown, alerts
@@ -484,11 +484,13 @@ class _Notifier:
         self.needs, self.turns, self.actions = [], [], []
         self.answer_outside = True
         self.own_commands = ()
+        self.reviews = []
 
     def commands_answered_outside(self, root):
         return self.own_commands
 
-    def needs_you(self, title, body, level=None, *, action=None):
+    def needs_you(self, title, body, level=None, *, action=None, review=None):
+        self.reviews.append(review)
         self.needs.append((title, body, getattr(level, "value", level)))
         self.actions.append(action)
         return True
@@ -597,7 +599,9 @@ async def test_your_own_command_must_match_exactly(chat, command, tmp_path):
     waiting = await _ask(chat, "shell_exec", {"command": command})
 
     assert chat._notifier_for_test.actions == [None]
-    assert chat._notifier_for_test.needs == [("Approval needed", "Run command", None)]
+    assert chat._notifier_for_test.needs == [
+        ("Approval needed", "A shell command requires your approval.", None)
+    ]
     chat.findChild(InlineApprovalCard).force_decision(False)
     assert await asyncio.wait_for(waiting, 5) is False
 
@@ -640,7 +644,7 @@ def test_an_unsafe_entry_in_your_list_is_never_matched():
 @pytest.mark.parametrize(
     ("tool", "arguments", "said"),
     [
-        ("shell_exec", {"command": "rm -rf build"}, "Run command"),
+        ("shell_exec", {"command": "rm -rf build"}, "A shell command requires your approval."),
         ("file_write", {"path": "a.py", "content": "x"}, "Write file"),
         ("db_execute", {"connection": "prod", "sql": "select 1"}, "Run SQL"),
     ],
@@ -664,7 +668,9 @@ async def test_with_the_setting_off_a_notification_never_shows_a_command(chat):
     chat._notifier_for_test.answer_outside = False
     waiting = await _ask(chat, "shell_exec", {"command": "make test"})
 
-    assert chat._notifier_for_test.needs == [("Approval needed", "Run command", None)]
+    assert chat._notifier_for_test.needs == [
+        ("Approval needed", "A shell command requires your approval.", None)
+    ]
     assert chat._notifier_for_test.actions == [None]
     chat.findChild(InlineApprovalCard).force_decision(True)
     assert await asyncio.wait_for(waiting, 5) is True
@@ -952,7 +958,7 @@ def test_queued_approval_keeps_its_command_out_of_tray_on_bus_error(qtbot):
     notifier.show("Earlier", "done")
     notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
     qtbot.waitUntil(lambda: not notifier._pending)
-    assert tray.shown == [("Approval needed", "Run command")]
+    assert tray.shown == [("Approval needed", "A shell command requires your approval.")]
 
 
 @pytest.mark.asyncio
@@ -960,7 +966,9 @@ async def test_custom_workdir_requires_an_in_app_decision_and_is_shown(chat):
     from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
 
     waiting = await _ask(chat, "shell_exec", {"command": "make test", "workdir": "other"})
-    assert chat._notifier_for_test.needs == [("Approval needed", "Run command", None)]
+    assert chat._notifier_for_test.needs == [
+        ("Approval needed", "A shell command requires your approval.", None)
+    ]
     assert chat._notifier_for_test.actions == [None]
     card = chat.findChild(InlineApprovalCard)
     assert card._detail.text() == "Working directory: other\nCommand: make test"
@@ -982,7 +990,7 @@ def test_service_without_buttons_gets_no_command_or_callback(qtbot):
     notifier = DesktopNotifier(bus=bus)
     notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
     qtbot.waitUntil(lambda: not notifier._pending)
-    assert bus.calls[-1][1][4] == "Run command"
+    assert bus.calls[-1][1][4] == "A shell command requires your approval."
     assert bus.calls[-1][1][5] == ["default", "Open Polyglot AI"]
     assert notifier._answer is None
 
@@ -1007,10 +1015,227 @@ def test_tray_hides_command_when_notify_fails_after_successful_capability_check(
     notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
     qtbot.waitUntil(lambda: bool(tray.shown))
     assert bus.calls[-1][1][4] == "Run command: make test"
-    assert tray.shown == [("Approval needed", "Run command")]
+    assert tray.shown == [("Approval needed", "A shell command requires your approval.")]
 
 
 @pytest.mark.parametrize("command", ['tool "a  b"', "npm  run check", "cmd\targ", "cmd\nother"])
 def test_commands_changed_by_desktop_formatting_are_never_offered(command):
     assert one_line(command) != command
     assert not allow_from_notification("shell_exec", json.dumps({"command": command}), [command])
+
+
+@dbus
+@pytest.mark.parametrize("allow", [True, False])
+@pytest.mark.parametrize("key", ["review", "default"])
+def test_review_opens_the_pending_card_without_approving(qtbot, allow, key):
+    from polyglot_ai.core.notifications import ApprovalReview
+
+    bus = _Bus()
+    desktop = DesktopNotifier(bus=bus)
+    events = []
+    desktop.activated.connect(lambda: events.append("window"))
+    review = ApprovalReview(lambda: events.append("card"), lambda: events.append("unsupported"))
+    action = ("Allow once", lambda: events.append("approved")) if allow else None
+    desktop.show("Approval needed", "Review", action, review)
+    qtbot.waitUntil(lambda: desktop._last_id == 41)
+    buttons = bus.calls[-1][1][5]
+    assert buttons == ["default", "Open Polyglot AI"] + (
+        ["answer", "Allow once"] if allow else []
+    ) + ["review", "Review in app"]
+    desktop._on_action(_clicked(41, key))
+    desktop._on_action(_clicked(41, "answer"))
+    assert events == ["window", "card"]
+
+
+@dbus
+@pytest.mark.parametrize("tray_only", [True, False])
+def test_unsupported_desktop_explains_limit_and_keeps_command_private(qtbot, tray_only):
+    from polyglot_ai.core.notifications import ApprovalReview, SHELL_APPROVAL
+
+    bus, tray = _Bus(), _Tray()
+    bus.capabilities = ["body"]
+    desktop = DesktopNotifier(tray=tray, bus=None if tray_only else bus)
+    events = []
+    review = ApprovalReview(lambda: events.append("review"), lambda: events.append("unsupported"))
+    desktop.show(
+        "Approval needed",
+        "Allow the AI to run pytest?",
+        ("Allow once", lambda: events.append("approved")),
+        review,
+    )
+    qtbot.waitUntil(lambda: not desktop._pending)
+    if tray_only:
+        assert tray.shown == [("Approval needed", SHELL_APPROVAL)]
+        tray.messageClicked.emit()
+    else:
+        assert bus.calls[-1][1][4:6] == [SHELL_APPROVAL, ["default", "Open Polyglot AI"]]
+        desktop._on_action(_clicked(41, "default"))
+    assert events == ["unsupported", "review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "reason"),
+    [
+        ({"command": "pytest", "workdir": "tests"}, "working directory"),
+        ({"command": "pytest", "env": {}}, "execution options"),
+        ({"command": "pytest  -q"}, "single spaces"),
+        ({"command": "cli --password private"}, "credentials"),
+        ({"command": "x" * 201}, "200 characters"),
+    ],
+)
+async def test_ineligible_card_explains_without_shortcut(chat, tmp_path, args, reason):
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    chat._get_project_root = lambda: tmp_path
+    waiting = await _ask(chat, "shell_exec", args)
+    card = chat.findChild(InlineApprovalCard)
+    assert reason in card._desktop_note.text()
+    assert card._trust_btn is None
+    assert chat._notifier_for_test.actions == [None]
+    chat._notifier_for_test.reviews[0].open_card()
+    assert not waiting.done()
+    card.force_decision(False)
+    assert not await waiting
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["project", "setting", "withdrawn"])
+async def test_old_desktop_permission_cannot_answer(chat, tmp_path, changed):
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    chat._get_project_root = lambda: tmp_path
+    n = chat._notifier_for_test
+    n.own_commands = (DOCKER_TEST,)
+    waiting = await _ask(chat, "shell_exec", {"command": DOCKER_TEST})
+    if changed == "project":
+        chat._get_project_root = lambda: tmp_path.parent
+    elif changed == "setting":
+        n.answer_outside = False
+    else:
+        n.own_commands = ()
+    n.actions[0][1]()
+    card = chat.findChild(InlineApprovalCard)
+    assert not card._decided_already and not waiting.done()
+    card.force_decision(False)
+    assert not await waiting
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["save", "cancel", "switch", "error"])
+async def test_project_list_confirmation_never_answers_current_request(chat, tmp_path, outcome):
+    from unittest.mock import AsyncMock
+    from PyQt6.QtWidgets import QMessageBox
+    from polyglot_ai.core.bridge import EventBus
+    from polyglot_ai.core.settings import SettingsManager
+    from polyglot_ai.core.notifications import Notifier, command_settings_key
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    db = AsyncMock()
+    settings = SettingsManager(db)
+    await settings.set(command_settings_key(tmp_path), ["npm run check"])
+    if outcome == "error":
+        db.execute.side_effect = OSError("Disk full")
+    n = Notifier(EventBus(), settings)
+    n.set_window_focused_check(lambda: False)
+    notices = []
+    n.set_delivery(notices.append)
+    chat._app_notifier = lambda: n
+    chat._get_project_root = lambda: tmp_path
+    waiting = asyncio.create_task(
+        chat._request_tool_approval("shell_exec", json.dumps({"command": DOCKER_TEST}))
+    )
+    await asyncio.sleep(0)
+    card = chat.findChild(InlineApprovalCard)
+    assert notices[0].review and not notices[0].action
+    card._trust_btn.click()
+    box = card.findChild(QMessageBox)
+    assert DOCKER_TEST in box.text() and str(tmp_path) in box.text()
+    if outcome == "switch":
+        chat._get_project_root = lambda: tmp_path.parent
+    choice = QMessageBox.StandardButton
+    box.button(choice.Cancel if outcome == "cancel" else choice.Yes).click()
+    await asyncio.sleep(0)
+    assert n.commands_answered_outside(tmp_path) == (
+        ("npm run check", DOCKER_TEST) if outcome == "save" else ("npm run check",)
+    )
+    assert not n.commands_answered_outside(tmp_path.parent)
+    assert not waiting.done() and not card._decided_already
+    card.force_decision(False)
+    assert not await waiting
+    assert card._trust_btn.isHidden()
+    if outcome == "save":
+        again = asyncio.create_task(
+            chat._request_tool_approval("shell_exec", json.dumps({"command": DOCKER_TEST}))
+        )
+        await asyncio.sleep(0)
+        notices[-1].action[1]()
+        assert await asyncio.wait_for(again, 1)
+
+
+@dbus
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buttons", [True, False])
+async def test_desktop_click_returns_to_hidden_chat_and_scrolls_to_card(
+    qtbot, monkeypatch, buttons
+):
+    from PyQt6.QtGui import QAction
+    from PyQt6.QtWidgets import QMainWindow, QTabWidget, QWidget
+    from polyglot_ai.core.bridge import EventBus
+    from polyglot_ai.core.settings import SettingsManager
+    from polyglot_ai.startup import notifications_setup
+    from polyglot_ai.ui.panels.chat_panel import ChatPanel
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    bus = _Bus()
+    if not buttons:
+        bus.capabilities = ["body"]
+    monkeypatch.setattr(notifications_setup, "session_bus", lambda: bus)
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    tabs = window._right_tabs = QTabWidget()
+    window.setCentralWidget(tabs)
+    tabs.addTab(QWidget(), "Other")
+    panel = ChatPanel()
+    tabs.addTab(panel, "Chat")
+    toggle = window._action_toggle_chat = QAction(window)
+    toggle.setCheckable(True)
+    toggle.toggled.connect(tabs.setVisible)
+    tabs.hide()
+    scrolled = []
+    monkeypatch.setattr(panel._scroll, "ensureWidgetVisible", scrolled.append)
+    n = notifications_setup.install_notifications(window, EventBus(), SettingsManager(None))
+    n.set_window_focused_check(lambda: False)
+    desktop = window._desktop_notifier
+    waiting = asyncio.create_task(
+        panel._request_tool_approval("shell_exec", '{"command":"pytest"}')
+    )
+    await asyncio.sleep(0)
+    qtbot.waitUntil(lambda: desktop._last_id == 41, timeout=2000)
+    card = panel.findChild(InlineApprovalCard)
+    if buttons:
+        assert bus.calls[-1][1][5][-4:] == ["answer", "Allow once", "review", "Review in app"]
+    else:
+        assert "buttons are unavailable" in card._desktop_note.text()
+    desktop._on_action(_clicked(41, "review" if buttons else "default"))
+    assert tabs.currentWidget() is panel and toggle.isChecked()
+    assert scrolled == [card] and not waiting.done()
+    card.force_decision(False)
+    assert not await waiting
+
+
+@pytest.mark.asyncio
+async def test_cancelled_approval_cannot_be_answered_or_opened(chat, monkeypatch):
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    scrolled = []
+    monkeypatch.setattr(chat._scroll, "ensureWidgetVisible", scrolled.append)
+    waiting = await _ask(chat, "shell_exec", {"command": "pytest"})
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    n = chat._notifier_for_test
+    n.actions[0][1]()
+    n.reviews[0].open_card()
+    assert not scrolled
+    assert "Rejected" in chat.findChild(InlineApprovalCard)._label.text()

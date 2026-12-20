@@ -319,7 +319,10 @@ def test_wheel_scrolls_page_until_field_is_focused(dialog, qtbot, name):
     assert bar.value() == start
 
 
-def test_mcp_grid_reflows_on_resize(dialog, qtbot):
+def test_mcp_grid_reflows_on_resize(dialog, qtbot, monkeypatch):
+    from PyQt6.QtCore import QRect
+
+    monkeypatch.setattr(dialog, "_available_geometry", lambda: QRect(0, 0, 3000, 1080))
     dialog._stack.setCurrentIndex(5)
     dialog.show()
     qtbot.waitExposed(dialog)
@@ -411,10 +414,128 @@ def test_project_commands_require_a_project_and_do_not_load_old_global_list(
     assert settings.get(command_settings_key(tmp_path)) == ["npm run check"]
 
 
-def test_with_room_to_spare_the_smallest_size_stays_as_it_was(dialog, qtbot):
+def test_with_room_to_spare_the_smallest_size_stays_as_it_was(dialog, qtbot, monkeypatch):
+    from PyQt6.QtCore import QRect
+
+    monkeypatch.setattr(dialog, "_available_geometry", lambda: QRect(0, 0, 3000, 1080))
     dialog.show()
     qtbot.waitExposed(dialog)
     # 700 wide, unless a page needs more (Windows' wider widgets: 944).
     needed = dialog.layout().totalMinimumSize().width()
     assert dialog.minimumWidth() == max(SettingsDialog.SMALLEST[0], needed)
     assert dialog.minimumHeight() == SettingsDialog.SMALLEST[1]
+
+
+def test_mcp_viewport_crosses_the_two_column_boundary(dialog, qtbot):
+    """Exercise the real resize filter even when other pages force a wide dialog."""
+    from PyQt6.QtCore import Qt
+
+    page = dialog._stack.widget(5)
+    dialog._stack.removeWidget(page)
+    page.setParent(None)
+    qtbot.addWidget(page)
+    page.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+    page.show()
+    qtbot.waitExposed(page)
+    grid = dialog._mcp_grid
+    cards = [entry["card"] for entry in dialog._mcp_cards.values()]
+    margins = page.widget().layout().contentsMargins()
+    threshold = (
+        2 * max(card.minimumSizeHint().width() for card in cards)
+        + grid.horizontalSpacing()
+        + margins.left()
+        + margins.right()
+    )
+    chrome = page.width() - page.viewport().width()
+    for width, columns in [(threshold - 1, 1), (threshold, 2), (threshold - 1, 1)]:
+        page.resize(width + chrome, 540)
+        qtbot.waitUntil(lambda: page.viewport().width() == width)
+        qtbot.waitUntil(lambda: dialog._mcp_columns == columns)
+        for i, card in enumerate(cards):
+            assert grid.getItemPosition(grid.indexOf(card))[:2] == divmod(i, columns)
+        assert page.horizontalScrollBar().maximum() == 0
+
+
+@pytest.mark.parametrize("screen_width", [640, 800])
+def test_screen_limits_dialog_and_keeps_save_visible(dialog, qtbot, monkeypatch, screen_width):
+    from PyQt6.QtCore import QRect
+
+    area = QRect(0, 0, screen_width, 900)
+    monkeypatch.setattr(dialog, "_available_geometry", lambda: area)
+    dialog._stack.setCurrentIndex(3)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    page = dialog._stack.currentWidget()
+    dialog._allowed_commands.setMinimumWidth(1150)
+    qtbot.waitUntil(lambda: page.horizontalScrollBar().maximum() > 0)
+    assert dialog.frameGeometry().width() <= area.width()
+    assert area.contains(dialog._save_btn.mapToGlobal(dialog._save_btn.rect().topRight()))
+    assert page.viewport().width() < page.widget().width()
+    area.setWidth(2000)
+    dialog._fit_widest_page()
+    qtbot.waitUntil(lambda: page.horizontalScrollBar().maximum() == 0)
+    assert dialog.minimumWidth() > screen_width
+    area.setWidth(screen_width)
+    dialog._fit_widest_page()
+    qtbot.waitUntil(lambda: page.horizontalScrollBar().maximum() > 0)
+    assert dialog.frameGeometry().width() <= screen_width
+    assert area.contains(dialog._save_btn.mapToGlobal(dialog._save_btn.rect().topRight()))
+
+
+def test_large_font_cannot_push_the_dialog_offscreen(dialog, qtbot, monkeypatch):
+    from PyQt6.QtCore import QRect
+
+    area = QRect(0, 0, 800, 900)
+    monkeypatch.setattr(dialog, "_available_geometry", lambda: area)
+    font = dialog.font()
+    font.setPixelSize(32)
+    dialog.setFont(font)
+    dialog._stack.setCurrentIndex(3)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    assert dialog.frameGeometry().width() <= area.width()
+    assert area.contains(dialog._save_btn.mapToGlobal(dialog._save_btn.rect().topRight()))
+
+
+def test_account_and_status_wrap_without_enlarging_dialog(dialog, qtbot, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QRect
+    from polyglot_ai.ui.theme import _generate_qss
+
+    monkeypatch.setattr(dialog, "_available_geometry", lambda: QRect(0, 0, 2400, 1080))
+    dialog.setStyleSheet(_generate_qss())
+    provider = SimpleNamespace(name="demo", display_name="Demo")
+    dialog.set_provider_manager(SimpleNamespace(get_all_providers=lambda: [provider]))
+    dialog.resize(700, 540)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    page = dialog._stack.currentWidget()
+    start = dialog.width(), dialog.minimumWidth()
+    address = "a" * 60 + "@" + "b" * 50 + ".example.org"
+    dialog._gemini_account_name = address
+    dialog._show_gemini_account(True)
+    labels = [
+        dialog._gemini_account,
+        dialog._gemini_oauth_status,
+        dialog._openai_oauth_status,
+        dialog._claude_oauth_status,
+        dialog._test_labels["anthropic"],
+        dialog._status_rows["demo"]["status"],
+    ]
+    for label in labels[1:]:
+        label.setText("X" * 180)
+        label.show()
+    qtbot.waitUntil(lambda: all(label.height() > label.fontMetrics().height() for label in labels))
+    assert dialog._gemini_account.text() == "Account: " + address
+    for label in labels:
+        assert label.horizontalScrollBar().maximum() == 0
+        assert label.verticalScrollBar().maximum() == 0
+    assert page.horizontalScrollBar().maximum() == 0
+    assert (dialog.width(), dialog.minimumWidth()) == start
+    dialog._show_gemini_account(False)
+    for label in labels[1:]:
+        label.setText("OK")
+    qtbot.waitUntil(
+        lambda: all(label.height() <= 2 * label.fontMetrics().height() for label in labels[1:])
+    )
+    assert (dialog.width(), dialog.minimumWidth()) == start

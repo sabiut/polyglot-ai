@@ -65,6 +65,17 @@ class NotificationLevel(str, Enum):
 
 
 @dataclass(frozen=True)
+class ApprovalReview:
+    """Open the pending card, or explain why desktop actions are unavailable."""
+
+    open_card: Callable[[], None]
+    unavailable: Callable[[], None]
+
+
+SHELL_APPROVAL = "A shell command requires your approval."
+
+
+@dataclass(frozen=True)
 class Notification:
     """An immutable notification payload handed to the delivery callback."""
 
@@ -78,6 +89,7 @@ class Notification:
     #: ``(label, callback)``: a button on the notification outside the
     #: window that answers it there (Allow, for an approval).
     action: tuple | None = None
+    review: ApprovalReview | None = None
 
 
 # Type aliases for the injected hooks. Both default to no-ops so the
@@ -181,6 +193,7 @@ class Notifier:
         level: NotificationLevel = NotificationLevel.WARN,
         *,
         action: tuple | None = None,
+        review: ApprovalReview | None = None,
     ) -> bool:
         """Work has stopped to wait for the user. Said only when they are away.
 
@@ -191,7 +204,9 @@ class Notifier:
         if not self._enabled() or self._window_focused():
             return False
         self._deliver(
-            Notification(title=title, body=body, level=level, prefer_os=True, action=action)
+            Notification(
+                title=title, body=body, level=level, prefer_os=True, action=action, review=review
+            )
         )
         return True
 
@@ -199,6 +214,19 @@ class Notifier:
         """The user's own commands that a notification may offer to Allow."""
         key = command_settings_key(project_root)
         return clean_allowed_commands(self._settings.get(key)) if key else ()
+
+    async def add_desktop_command(self, root, command: str) -> None:
+        """Opt in to an exact command for future prompts, without answering this one."""
+        key = command_settings_key(root)
+        if (
+            not key
+            or not self.may_answer_outside()
+            or clean_allowed_commands([command]) != (command,)
+        ):
+            raise ValueError("Command is not eligible for desktop approval.")
+        existing = self.commands_answered_outside(root)
+        if command not in existing:
+            await self._settings.set(key, [*existing, command])
 
     def may_answer_outside(self) -> bool:
         """May an approval be shown, and allowed, in the notification itself?"""

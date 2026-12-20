@@ -1895,42 +1895,126 @@ class ChatPanel(QWidget):
         except Exception:
             logger.debug("notification failed", exc_info=True)
 
-    def _notify_approval(self, tool_name: str, arguments: str, card) -> None:
-        """Tell someone who is away that a card waits, with Allow when it is safe to offer.
+    def _review_approval(self, card):
+        if card._decided_already:
+            return
+        window = self.window()
+        if hasattr(window, "_action_toggle_chat"):
+            window._action_toggle_chat.setChecked(True)
+            window._right_tabs.setCurrentWidget(self)
+        self._scroll.ensureWidgetVisible(card)
 
-        The notification shows the command and an Allow button only for
-        the commands ``allow_from_notification`` accepts, and only when
-        the user has turned that on in Settings. Otherwise it names the
-        kind of action, as before, and a click opens the app.
-        """
+    def _notify_approval(self, tool_name: str, arguments: str, card) -> None:
+        """Offer navigation independently of permission to answer outside the app."""
+        from polyglot_ai.core.notifications import (
+            ApprovalReview,
+            SHELL_APPROVAL,
+            command_settings_key,
+        )
         from polyglot_ai.ui.panels.inline_approval_card import (
             allow_from_notification,
             approval_summary,
+            desktop_candidate,
         )
+        from polyglot_ai.core.async_utils import safe_task
 
         notifier = self._app_notifier()
         if notifier is None:
             return
         try:
-            may = getattr(notifier, "may_answer_outside", None)
             root = self._get_project_root()
-            own = getattr(notifier, "commands_answered_outside", None)
-            command = (
-                allow_from_notification(tool_name, arguments, own(root) if own and root else ())
-                if may and may()
-                else ""
-            )
-            if command:
-                # Laid out like the question it is: which project, the
-                # command whole, and a button that answers this once.
-                title = f"{Path(root).name} · Approval needed" if root else "Approval needed"
-                notifier.needs_you(
-                    title,
-                    f"Allow the AI to run {command}?",
-                    action=("Allow once", lambda: card.force_decision(True)),
+            key = command_settings_key(root)
+
+            def current():
+                return not card._decided_already and key == command_settings_key(
+                    self._get_project_root()
                 )
+
+            def allowed():
+                if not notifier.may_answer_outside():
+                    return ""
+                own = notifier.commands_answered_outside(root) if key else ()
+                return allow_from_notification(tool_name, arguments, own)
+
+            candidate, reason = desktop_candidate(tool_name, arguments)
+            command = allowed()
+            title = "Approval needed"
+            body = (
+                SHELL_APPROVAL
+                if tool_name == "shell_exec"
+                else approval_summary(tool_name, arguments)
+            )
+            action = None
+            if not self._setting("notifications.enabled"):
+                card.desktop_note("Desktop notifications are off in Settings → AI → Notifications.")
+                return
+            if command:
+
+                def approve():
+                    if (
+                        current()
+                        and self._setting("notifications.enabled")
+                        and allowed() == command
+                    ):
+                        card.force_decision(True)
+                    elif not card._decided_already:
+                        card.desktop_note(
+                            "The project or notification settings changed. Review this request here."
+                        )
+
+                title = f"{Path(root).name} · Approval needed" if root else title
+                body = f"Allow the AI to run {command}?"
+                action = ("Allow once", approve)
+            elif reason:
+                card.desktop_note(reason)
+            elif not notifier.may_answer_outside():
+                card.desktop_note(
+                    "Allow commands from the notification is off in Settings → AI → Notifications."
+                )
+            elif not key:
+                card.desktop_note("Open a project to add custom desktop commands.")
             else:
-                notifier.needs_you("Approval needed", approval_summary(tool_name, arguments))
+
+                async def save():
+                    if not current() or not self._setting("notifications.enabled"):
+                        card.desktop_note("The project or settings changed. Nothing was added.")
+                        return
+                    try:
+                        await notifier.add_desktop_command(root, candidate)
+                    except Exception:
+                        logger.exception("Could not save desktop approval command")
+                        card.desktop_note(
+                            "Could not save the command. Check Settings → AI → Notifications."
+                        )
+                    else:
+                        card.desktop_note(
+                            "Added for future notifications. This request still needs your approval."
+                        )
+
+                def add():
+                    if current():
+                        card.confirm_desktop_command(
+                            root, candidate, lambda: safe_task(save(), name="add_desktop_command")
+                        )
+                    else:
+                        card.desktop_note("The project changed. Nothing was added.")
+
+                card.desktop_note(
+                    "This exact command is missing from the project’s desktop approval list.", add
+                )
+
+            def unavailable():
+                if command:
+                    card.desktop_note(
+                        "Desktop notification buttons are unavailable. Review this request here."
+                    )
+
+            notifier.needs_you(
+                title,
+                body,
+                action=action,
+                review=ApprovalReview(lambda: self._review_approval(card), unavailable),
+            )
         except Exception:
             logger.debug("notification failed", exc_info=True)
 
@@ -3176,6 +3260,8 @@ class ChatPanel(QWidget):
         try:
             return await future
         finally:
+            if future.cancelled():
+                row.force_decision(False)
             if self._agent_status[0] == "Waiting for your approval":
                 self._set_agent_status(before[0], before[1], waiting_on_user=before[2])
 

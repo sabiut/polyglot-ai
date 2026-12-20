@@ -479,13 +479,19 @@ The AI can invoke **tools** to take action. Tools come from three places:
 
 ### Approval policy
 
-Destructive or sensitive tools require approval. A modal dialog shows the
-tool name, arguments, and a preview. You can:
+When a tool needs your permission, chat shows an approval card. Choose
+**Details…** to inspect the full request, **Approve** to run it once, or
+**Reject** to decline it.
 
-- **Approve once** — run this invocation, but ask again next time.
-- **Approve always for this session** — skip for the rest of the session.
-- **Reject** — tell the AI the tool call was denied (it will continue
-  reasoning).
+While you are in another window, click **Review in app** or the body of
+the desktop notification to return to the pending card. **Allow once**
+runs an eligible command directly. If that button is unavailable, the
+card explains why.
+
+For a command you trust, **Add to project list…** lets you confirm the
+exact command and project. You still decide the current request separately.
+Future matching requests can show **Allow once**. To remove a command,
+edit [the project list in Settings](Settings-and-Shortcuts.md#ai).
 
 ### How long the AI works on its own
 

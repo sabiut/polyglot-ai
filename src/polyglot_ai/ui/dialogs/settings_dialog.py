@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 
-from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QRect, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -129,15 +131,47 @@ _SECTION_TITLE = f"font-size: {tc.FONT_XL}px; font-weight: bold; color: {tc.get(
 _SECTION_DESC = f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')}; margin-bottom: 12px;"
 
 
-class _PageScroll(QScrollArea):
-    """A settings page: scrolls up and down, never sideways.
+class _StatusText(QTextEdit):
+    """Selectable plain text that wraps long addresses without changing the copied text."""
 
-    A plain scroll area asks for almost no width, so a page whose fields
-    need more than the dialog gives them (wider fonts and widgets on
-    Windows) gained a sideways scroll bar and fields cut off at the
-    right edge. This one asks for the width its page needs, so the
-    dialog can't be made narrower than its widest page.
-    """
+    def __init__(self, text: str = "") -> None:
+        super().__init__()
+        self.setReadOnly(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFrameShape(QTextEdit.Shape.NoFrame)
+        self.viewport().setAutoFillBackground(False)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.document().setDocumentMargin(0)
+        self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
+        self.setText(text)
+
+    def setStyleSheet(self, style: str) -> None:  # noqa: N802
+        # Override the global input-field theme, including after a status colour change.
+        super().setStyleSheet("background: transparent; border: none; padding: 0; " + style)
+
+    def _fit_height(self, size):
+        self.setFixedHeight(math.ceil(size.height()))
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(64, self.fontMetrics().height())
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(120, self.fontMetrics().height())
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self.setPlainText(text)
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def wheelEvent(self, event):  # noqa: N802
+        event.ignore()  # scroll the settings page
+
+
+class _PageScroll(QScrollArea):
+    """Reserve the page's natural width when there is room on screen."""
 
     def setWidget(self, widget: QWidget) -> None:  # noqa: N802 - Qt name
         super().setWidget(widget)
@@ -192,23 +226,50 @@ class SettingsDialog(QDialog):
     SMALLEST = (700, 540)
 
     def event(self, event):  # noqa: N802 - Qt name
-        if event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Show):
+        if event.type() == QEvent.Type.LayoutRequest:
             self._fit_widest_page()
         return super().event(event)
 
-    def _fit_widest_page(self) -> None:
-        """No narrower than the widest page needs, so no page scrolls sideways.
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None and handle is not self._tracked_window:
+            self._tracked_window = handle
+            handle.screenChanged.connect(self._track_screen)
+        self._track_screen(self.screen())
 
-        A fixed minimum size overrides what the layout asks for: with
-        Windows' wider fonts and widgets the pages needed more than 700
-        pixels and were cut off at the right edge instead.
-        """
+    def _track_screen(self, screen):
+        if screen is not self._tracked_screen:
+            if self._tracked_screen is not None:
+                self._tracked_screen.availableGeometryChanged.disconnect(self._fit_widest_page)
+            self._tracked_screen = screen
+            if screen is not None:
+                screen.availableGeometryChanged.connect(self._fit_widest_page)
+        self._fit_widest_page()
+
+    def _available_geometry(self) -> QRect:
+        return (self._tracked_screen or self.screen()).availableGeometry()
+
+    def _fit_widest_page(self) -> None:
+        """Fit the widest page up to the screen edge, then let the page scroll."""
         layout = self.layout()
         if layout is None:
             return
-        width = max(self.SMALLEST[0], layout.totalMinimumSize().width())
-        if width != self.minimumWidth():
-            self.setMinimumWidth(width)
+        area = self._available_geometry()
+        frame = max(0, self.frameGeometry().width() - self.width())
+        limit = max(1, area.width() - frame)
+        needed = max(self.SMALLEST[0], layout.totalMinimumSize().width())
+        minimum = min(needed, limit)
+        if self.minimumWidth() != minimum:
+            self.setMinimumWidth(minimum)
+        if self.maximumWidth() != limit:
+            self.setMaximumWidth(limit)
+        # A late layout change can grow a centred window past the right edge.
+        if self.isVisible():
+            rect = self.frameGeometry()
+            left = max(area.left(), min(rect.left(), area.right() + 1 - rect.width()))
+            if left != rect.left():
+                self.move(left, rect.top())
 
     oauth_status_changed = pyqtSignal(str, str)
     claude_oauth_status_changed = pyqtSignal(str, str)
@@ -246,6 +307,8 @@ class SettingsDialog(QDialog):
         self._provider_manager = None  # Set externally if available
         self._status_rows: dict[str, dict] = {}
         self._mcp_viewport = None
+        self._tracked_window = None
+        self._tracked_screen = None
 
         self.setWindowTitle("Settings")
         self.setMinimumSize(*self.SMALLEST)
@@ -450,13 +513,11 @@ class SettingsDialog(QDialog):
         self._openai_oauth_btn.clicked.connect(self._login_openai_oauth)
         row.addWidget(self._openai_oauth_btn)
 
-        self._openai_oauth_status = QLabel("")
-        self._openai_oauth_status.setWordWrap(True)
+        self._openai_oauth_status = _StatusText()
         self._openai_oauth_status.setStyleSheet(
             f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
         )
-        row.addWidget(self._openai_oauth_status)
-        row.addStretch()
+        row.addWidget(self._openai_oauth_status, stretch=1)
 
         logout_btn = QPushButton("Sign Out")
         logout_btn.setStyleSheet(_BTN_OUTLINE)
@@ -497,13 +558,11 @@ class SettingsDialog(QDialog):
         self._claude_oauth_btn.clicked.connect(self._login_claude_oauth)
         claude_row.addWidget(self._claude_oauth_btn)
 
-        self._claude_oauth_status = QLabel("")
-        self._claude_oauth_status.setWordWrap(True)
+        self._claude_oauth_status = _StatusText()
         self._claude_oauth_status.setStyleSheet(
             f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
         )
-        claude_row.addWidget(self._claude_oauth_status)
-        claude_row.addStretch()
+        claude_row.addWidget(self._claude_oauth_status, stretch=1)
 
         claude_logout_btn = QPushButton("Disconnect")
         claude_logout_btn.setStyleSheet(_BTN_OUTLINE)
@@ -545,8 +604,7 @@ class SettingsDialog(QDialog):
         self._gemini_oauth_btn.clicked.connect(self._login_gemini_oauth)
         gemini_row.addWidget(self._gemini_oauth_btn)
 
-        self._gemini_oauth_status = QLabel("")
-        self._gemini_oauth_status.setWordWrap(True)
+        self._gemini_oauth_status = _StatusText()
         self._gemini_oauth_status.setStyleSheet(
             f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
         )
@@ -566,8 +624,7 @@ class SettingsDialog(QDialog):
         # Which account it is, and the way to another one. Disconnect
         # alone can't do that: Antigravity stays signed in, and signing
         # in again finds the same account without opening the browser.
-        self._gemini_account = QLabel("")
-        self._gemini_account.setWordWrap(True)
+        self._gemini_account = _StatusText()
         self._gemini_account.setStyleSheet(
             f"font-size: {tc.FONT_SM}px; color: {tc.get('text_secondary')};"
         )
@@ -622,7 +679,7 @@ class SettingsDialog(QDialog):
         api_layout.setSpacing(10)
 
         self._api_inputs: dict[str, QLineEdit] = {}
-        self._test_labels: dict[str, QLabel] = {}
+        self._test_labels: dict[str, _StatusText] = {}
 
         for provider in PROVIDERS:
             row = QHBoxLayout()
@@ -705,8 +762,7 @@ class SettingsDialog(QDialog):
             row.addWidget(test_btn)
 
             # Test result
-            test_label = QLabel("")
-            test_label.setWordWrap(True)
+            test_label = _StatusText()
             test_label.hide()
             test_label.setStyleSheet(
                 f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};"
@@ -2167,10 +2223,7 @@ class SettingsDialog(QDialog):
             who.addWidget(info)
             row.addLayout(who)
 
-            status = QLabel("Not checked")
-            # Wraps rather than widening the page: the longest results
-            # ("Signed in, but chat fails: …") don't fit the default width.
-            status.setWordWrap(True)
+            status = _StatusText("Not checked")
             status.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};")
             row.addWidget(status, stretch=1)
 

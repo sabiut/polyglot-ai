@@ -96,9 +96,12 @@ and Source Control are always shown.
   threshold (in seconds) below which a finished AI response doesn't
   trigger one. From 0.18.37 they tell you when the app needs you while
   you are in another window:
-  - **Approval needed** shows the operation type by default, such as
-    **Run command**. Open the approval card in chat to see the details.
-    If the command uses a custom working directory, the card shows it.
+  - **Approval needed** offers **Review in app** on desktops with
+    notification buttons. Clicking it or the notification body opens
+    the pending card in chat and leaves the decision to you.
+    For commands that require an in-app decision, the notification says
+    *A shell command requires your approval.* The card explains why
+    and shows any custom working directory.
   - **Allow commands from the notification** lets you approve these
     exact test commands from a desktop notification on Linux, in the
     project root only. Starting with 0.18.39, the default changes from
@@ -118,9 +121,11 @@ and Source Control are always shown.
     ordinary space between words. Saving skips lines over 200 characters
     and lines with tabs, repeated internal spaces (even inside quotes)
     or hidden characters. Only add commands you understand and trust.
-  - From 0.18.39 the notification reads like a question:
-    **django · Approval needed**, *Allow the AI to run make test?*, and an
-    **Allow once** button.
+  - You can also choose **Add to project list…** on an eligible approval
+    card. Check the command and project before confirming. Future matches
+    show a question such as *Allow the AI to run make test?* with
+    **Allow once** and **Review in app**. Commands flagged as containing
+    possible credentials stay in the app.
   - **Allow once** approves one request. Tests can execute project code, so
     only approve them in projects you trust. The command may be visible
     on a shared screen or lock screen. To inspect or reject a request,

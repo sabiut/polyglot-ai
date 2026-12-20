@@ -116,11 +116,11 @@ class SettingsManager:
         return DEFAULTS.get(key)
 
     async def set(self, key: str, value: Any) -> None:
-        self._cache[key] = value
         await self._db.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
             (key, json.dumps(value)),
         )
+        self._cache[key] = value
 
     async def delete(self, key: str) -> None:
         self._cache.pop(key, None)

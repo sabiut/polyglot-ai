@@ -479,10 +479,16 @@ test by starting an Agent task and switching to another application.
 
 ### The approval notification has no Allow button
 
-**Allow** is offered on Linux only for [specific test
-commands](Settings-and-Shortcuts.md#ai) run at the project root, such as
-`make test` or `pytest`. Other commands, extra arguments, custom working
-directories and non-shell actions require an in-app decision.
+Select **Review in app** or click the notification body. The approval
+card explains why **Allow once** is unavailable. On Linux, the button
+requires an exact match with a [built-in or project
+command](Settings-and-Shortcuts.md#ai) run at the project root. Custom
+working directories, extra execution options and possible credentials
+require an in-app decision.
+
+If the only issue is a missing list entry, select **Add to project
+list…** on the card and confirm the exact command and project. This
+changes future prompts. Approve or reject the pending request separately.
 
 To get the button for another command, such as your project's test
 command, add it exactly as the AI runs it under **Settings → AI →
