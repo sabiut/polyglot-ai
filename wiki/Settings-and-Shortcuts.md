@@ -96,9 +96,21 @@ and Source Control are always shown.
   threshold (in seconds) below which a finished AI response doesn't
   trigger one. From 0.18.37 they tell you when the app needs you while
   you are in another window:
-  - **Approval needed** shows the operation type, such as **Run command**.
-    Open the approval card in chat to see the command, SQL, file path or
-    other arguments. These details stay off the lock screen.
+  - **Approval needed** shows the operation type by default, such as
+    **Run command**. Open the approval card in chat to see the details.
+    If the command uses a custom working directory, the card shows it.
+  - **Allow commands from the notification** is off by default. From
+    0.18.38, enabling it on Linux lets you approve these exact test
+    commands from a desktop notification in the project root only.
+    The supported commands are `make test`, `npm test`, `cargo test`,
+    `go test ./...`, `pytest`, `pytest -q`, `python -m pytest` and
+    `python -m pytest -q`. Extra arguments and custom working directories
+    require approval in the app.
+  - **Allow** approves one request. Tests can execute project code, so
+    only approve them in projects you trust. The command may be visible
+    on a shared screen or lock screen. To inspect or reject a request,
+    open the app. Tray messages and desktop services that don't advertise
+    support for buttons show only the operation type.
   - **AI response ready** appears once when a successful reply or Agent run
     takes longer than the threshold. Cancelled turns stay silent.
   - **AI needs your attention** means a paused turn needs input. **AI error**

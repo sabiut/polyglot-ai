@@ -35,6 +35,33 @@ locally (no round-trip to the model) and clear the input when
 executed. Typing something that starts with `/` but isn't a known
 command (e.g. `/wat`) falls through as a regular chat message.
 
+### Choosing a command from the list
+
+From 0.18.38, typing `/` in an empty input opens a list of the commands
+just above it, each with a line saying what it does. Keep typing to
+narrow it (`/co` leaves `/commit`), or choose from it:
+
+| Key | What it does |
+|-----|--------------|
+| **↑** / **↓** | Move through the list |
+| **Enter** or a click | Choose the highlighted command |
+| **Tab** | Fill the command in without sending it |
+| **Esc** | Close the list and keep what you typed |
+
+Choosing `/help`, `/status` or `/new` runs it immediately. If you type
+`/cl` and press **Enter**, the input fills in `/clear`. Press **Enter**
+again to clear the conversation. Typing the full command, clicking its
+row or deliberately selecting it with the arrow keys and pressing
+**Enter** runs it directly. Backspacing out of a prefix resets the
+automatic highlight.
+
+For commands that take arguments, choosing a suggestion adds a space
+so you can enter a branch, task or message. Press **Enter** to send it.
+Typing `/review` in full and pressing **Enter** still starts a review.
+
+The list closes once you type a space, and it does not open for a `/`
+later in a message or for a path such as `/home/me/notes.txt`.
+
 ### Quick reference
 
 | Command | Description |
@@ -1013,7 +1040,7 @@ Family choices resolve when a loop starts. **Subscription preferred** favors sub
 
 ### What happens
 
-1. **Build.** The builder starts a fresh chat if the current chat has messages. It uses Agent mode, your enabled tools and context, and the usual approval cards. The app asks before first use of a provider connection in each project. The builder is told it's in a review loop: the review follows automatically, so it doesn't ask you how to get one, and it doesn't commit or push during the loop. If you asked for a commit, it says that's left for after the review. If a direct test command isn't available, it looks for the project's own way to run the tests (a Makefile, package scripts, Docker) before giving up.
+1. **Build.** The builder starts a fresh chat if the current chat has messages. It uses Agent mode, your enabled tools and context, and the usual approval cards. The app asks before first use of a provider connection in each project. The builder is told it's in a review loop: the review follows automatically, so it doesn't ask you how to get one, and it doesn't commit or push during the loop. If you asked for a commit, it says that's left for after the review. If a direct test command isn't available, it looks for the project's own way to run the tests (a Makefile, package scripts, Docker) before giving up. When the work needs a command that requires your approval, such as installing packages or rebuilding containers, the builder is told to request it, so you get the usual approval card, instead of stopping to ask you in words first *(from 0.18.38)*.
    - The builder is asked to work the way a careful engineer would: read the request and the code around it first, change only what the task needs, add a regression test for a defect it fixed, read its own final diff, run the checks and say what it couldn't verify. It reports at milestones, not for every file it opens.
    - The builder ends its turn with a `STATUS:` line. If it corrects itself, the last valid status line wins. `completed` starts the review, even when the summary closes with an offer such as "Want me to walk you through it?". `needs_input` and `blocked` pause the loop for your reply, with the reason in the report. `partial` and `verification_failed` send the builder back to finish, up to twice (shown as **Continue** in the chat); after that the loop pauses for you. A reply with no `STATUS:` line is read as before: one that ends with a question pauses the loop.
 2. **Review.** The read-only reviewer gets the task, clarifications, checks, findings and changes since the baseline. It can read the project independently. The builder's conversation and extra explorer folders are outside its tools. **Review details** expands evidence and tool activity.
@@ -1095,7 +1122,7 @@ usual requirements checklist. An audit with no findings ends without edits.
 | **Review invalidated by edits** | Inspect concurrent changes, then choose **Review updated files** to include them. |
 | **Nothing to review** | After a fix round, no difference remains from the baseline: the builder undid its own changes. |
 
-The report leads with the outcome: why the loop stopped, what was done, your request part by part, the findings in a table, the checks and what the review could not verify. The changed files, models, rounds, depth and token use come after. **Copy report** copies all of it. API costs are estimates when pricing and usage are available. Subscription limits still apply. Retries and tool calls may incur additional charges.
+The report leads with the outcome: why the loop stopped, what was done, your request part by part, the findings in a table, the checks and what the review could not verify. A finding counts as **Fixed** only once the reviewer has agreed; until then it is listed as open, and from 0.18.38 the report says which findings the builder reports fixed and the reviewer hasn't checked yet. The changed files, models, rounds, depth and token use come after. **Copy report** copies all of it. API costs are estimates when pricing and usage are available. Subscription limits still apply. Retries and tool calls may incur additional charges.
 
 If you have moved to another window, a desktop notification tells you when the loop needs you, is approved or stops, and when a command is waiting for your approval; see [Settings → Notifications](Settings-and-Shortcuts).
 

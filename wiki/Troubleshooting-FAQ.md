@@ -431,6 +431,27 @@ It isn't sent to the builder and it doesn't hold up approval. The last
 review's summary says which findings the reviewer still raises. To have it
 fixed after all, start a new `/audit` or ask for that change in a new loop.
 
+### The report says "Fixed 0" though the builder changed files
+
+A finding counts as fixed only when the reviewer has checked the fix. Until
+that review runs, the builder's work shows as open. From 0.18.38 the report
+adds a line naming the findings the builder reports fixed. When the reviewer
+marks a requirement missing or partial again, that claim disappears. An
+omitted or unverified checklist item leaves the claim pending.
+
+### The AI asks me whether it may install packages instead of showing an approval card
+
+Before 0.18.38 a model could read "installing needs your approval" as "ask
+first" and stop with a question, or report a review finding as not fixed.
+It is now told to request the command, which brings up the approval card.
+If it still asks, answer "go ahead" and approve the card that follows.
+
+### The approval card's buttons were cut off at the right edge
+
+Before 0.18.38 one long line with nowhere to wrap (a finding's title in the
+audit's tick list, a long command) made the whole chat wider than its
+view, and the chat has no sideways scrolling. Update the app.
+
 ### Why did my review loop pause?
 
 - For a question, rejected tool or unresolved fix, type instructions in the same chat. This continues the original loop.
@@ -455,6 +476,30 @@ test by starting an Agent task and switching to another application.
   notification service falls back to the tray icon's message.
 - In the Flatpak build, notifications need the permission added in
   0.18.37; update the app.
+
+### The approval notification has no Allow button
+
+From 0.18.38, **Settings → AI → Notifications → Allow commands from the
+notification** is off by default. When enabled, **Allow** is available
+on Linux for [specific test commands](Settings-and-Shortcuts.md#ai)
+run at the project root. Other commands, extra arguments, custom working
+directories and non-shell actions require an in-app decision.
+
+The notification service must support buttons. You may need to expand
+the notification to see them. Tray messages, including those used on
+macOS and Windows, only open the app. If the service cannot confirm
+button support, the notification leaves out the command.
+
+Open the approval card in chat to inspect the request or reject it.
+
+### Typing `/` doesn't show the list of commands
+
+The list (from 0.18.38) opens when `/` is the first character in the
+chat input and what follows is the start of a command. It stays closed
+after **Esc** until the input is cleared, once you have typed a space,
+and when nothing matches (`/x`). Text pasted with the middle mouse
+button or put there by the app doesn't open it; type a letter or
+backspace once.
 
 ### Chat reply cuts off
 
