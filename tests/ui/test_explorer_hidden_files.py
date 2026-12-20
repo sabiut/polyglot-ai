@@ -61,16 +61,20 @@ def test_default_setting_shows_hidden():
     assert DEFAULTS["explorer.show_hidden"] is True
 
 
-def test_dotfiles_visible_but_noise_dirs_hidden(qapp, project):
+def test_dotfiles_visible_but_noise_dirs_hidden(qtbot, project):
     explorer = FileExplorer()
+    # Deleted when the test ends. Left to Python, an explorer is freed at
+    # some later moment, which can be in the middle of one of its own events.
+    qtbot.addWidget(explorer)
     explorer.set_root(project)
     names = _visible_names(explorer, project)
     assert {".env", ".gitignore", ".github", "app.py"} <= names
     assert not {".git", ".venv", "__pycache__"} & names
 
 
-def test_toggle_hides_and_restores_dotfiles(qapp, project):
+def test_toggle_hides_and_restores_dotfiles(qtbot, project):
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.set_root(project)
     assert ".env" in _visible_names(explorer, project)
 
@@ -86,13 +90,14 @@ def test_toggle_hides_and_restores_dotfiles(qapp, project):
     assert ".env" in _visible_names(explorer, project)
 
 
-def test_toggle_announces_on_event_bus(qapp, project):
+def test_toggle_announces_on_event_bus(qtbot, project):
     from polyglot_ai.core.bridge import EventBus
 
     bus = EventBus()
     seen = []
     bus.subscribe("explorer:show_hidden", lambda show=None, **_: seen.append(show))
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.set_event_bus(bus)
     explorer.set_show_hidden(False)
     explorer.set_show_hidden(True)

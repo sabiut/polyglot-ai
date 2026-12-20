@@ -51,9 +51,12 @@ def test_default_setting():
     assert DEFAULTS["session.extra_folders"] == []
 
 
-def test_add_folder_shows_second_section_rooted_at_it(qapp, roots):
+def test_add_folder_shows_second_section_rooted_at_it(qtbot, roots):
     a, b = roots
     explorer = FileExplorer()
+    # Deleted when the test ends. Left to Python, an explorer is freed at
+    # some later moment, which can be in the middle of one of its own events.
+    qtbot.addWidget(explorer)
     explorer.set_root(a)
     assert explorer.add_folder(b) is True
     assert explorer.folders == [a, b]
@@ -69,9 +72,10 @@ def test_add_folder_shows_second_section_rooted_at_it(qapp, roots):
     assert "b.py" in _names_under(explorer, b)
 
 
-def test_duplicates_and_missing_dirs_are_rejected(qapp, roots, tmp_path):
+def test_duplicates_and_missing_dirs_are_rejected(qtbot, roots, tmp_path):
     a, b = roots
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.set_root(a)
     assert explorer.add_folder(a) is False
     assert explorer.add_folder(tmp_path / "nope") is False
@@ -80,9 +84,10 @@ def test_duplicates_and_missing_dirs_are_rejected(qapp, roots, tmp_path):
     assert explorer.folders == [a, b]
 
 
-def test_remove_folder_and_folders_changed(qapp, roots):
+def test_remove_folder_and_folders_changed(qtbot, roots):
     a, b = roots
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     seen = []
     explorer.folders_changed.connect(lambda folders: seen.append(list(folders)))
     explorer.set_root(a)
@@ -94,11 +99,12 @@ def test_remove_folder_and_folders_changed(qapp, roots):
     assert seen == [[str(a)], [str(a), str(b)], [str(a)]]
 
 
-def test_open_project_keeps_extras_and_drops_old_project(qapp, roots, tmp_path):
+def test_open_project_keeps_extras_and_drops_old_project(qtbot, roots, tmp_path):
     a, b = roots
     c = tmp_path / "gamma"
     c.mkdir()
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.set_root(a)
     explorer.add_folder(b)
     explorer.set_root(c)
@@ -106,9 +112,10 @@ def test_open_project_keeps_extras_and_drops_old_project(qapp, roots, tmp_path):
     assert explorer.folders == [c, b]
 
 
-def test_promoting_an_extra_folder_swaps_roles(qapp, roots):
+def test_promoting_an_extra_folder_swaps_roles(qtbot, roots):
     a, b = roots
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.set_root(a)
     explorer.add_folder(b)
     explorer.set_root(b, keep_previous=True)
@@ -117,9 +124,10 @@ def test_promoting_an_extra_folder_swaps_roles(qapp, roots):
     assert explorer._sections[0].primary and not explorer._sections[1].primary
 
 
-def test_add_folder_without_project_proposes_it_as_project(qapp, roots):
+def test_add_folder_without_project_proposes_it_as_project(qtbot, roots):
     a, _b = roots
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     proposed = []
     explorer.set_as_project_requested.connect(proposed.append)
     assert explorer.add_folder(a) is False
@@ -127,9 +135,10 @@ def test_add_folder_without_project_proposes_it_as_project(qapp, roots):
     assert explorer.folders == []
 
 
-def test_clear_removes_everything(qapp, roots):
+def test_clear_removes_everything(qtbot, roots):
     a, b = roots
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.set_root(a)
     explorer.add_folder(b)
     explorer.clear()
@@ -139,9 +148,10 @@ def test_clear_removes_everything(qapp, roots):
     assert explorer._placeholder.isVisibleTo(explorer)
 
 
-def test_relative_path_uses_containing_folder(qapp, roots):
+def test_relative_path_uses_containing_folder(qtbot, roots):
     a, b = roots
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.set_root(a)
     explorer.add_folder(b)
     assert explorer._root_for(b / "b.py") == b
@@ -149,9 +159,10 @@ def test_relative_path_uses_containing_folder(qapp, roots):
     assert explorer._root_for(Path("/definitely/elsewhere")) is None
 
 
-def test_collapsed_section_shrinks_to_its_header(qapp, roots):
+def test_collapsed_section_shrinks_to_its_header(qtbot, roots):
     a, b = roots
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.resize(300, 800)
     explorer.show()
     explorer.set_root(a)
@@ -173,9 +184,10 @@ def test_collapsed_section_shrinks_to_its_header(qapp, roots):
     explorer.hide()
 
 
-def test_all_collapsed_stays_pinned_to_the_top(qapp, roots):
+def test_all_collapsed_stays_pinned_to_the_top(qtbot, roots):
     a, b = roots
     explorer = FileExplorer()
+    qtbot.addWidget(explorer)
     explorer.resize(300, 800)
     explorer.show()
     explorer.set_root(a)

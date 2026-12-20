@@ -660,8 +660,11 @@ class FileExplorer(QWidget):
         # explorer would drift to the middle of the sidebar.
         layout.addStretch(0)
 
-        # File system model
-        self._fs_model = QFileSystemModel()
+        # File system model. Both models belong to the explorer, so they
+        # go when it goes: a model with no owner outlives its trees until
+        # Python gets round to it, and the sort it had queued is then
+        # delivered to what is left of them.
+        self._fs_model = QFileSystemModel(self)
         # ``Hidden`` is what makes dotfiles (.env, .gitignore, .github…)
         # reach the proxy at all; without it Qt drops them before our
         # own filter runs. Noise like .git and .venv is still removed
@@ -673,7 +676,7 @@ class FileExplorer(QWidget):
             | QDir.Filter.Hidden
         )
 
-        self._proxy_model = FilterProxyModel()
+        self._proxy_model = FilterProxyModel(self)
         self._proxy_model.setSourceModel(self._fs_model)
 
         self._project_root: Path | None = None
