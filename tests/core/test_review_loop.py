@@ -1501,3 +1501,81 @@ def test_declined_only_verdict_still_requires_checks():
     assert state.rounds[-1].declined_only == "F2"
     assert _review(state, findings=[_finding(title="New issue")])[1] != Stop.APPROVED
     assert not state.scoped_approval
+
+
+# ── What the builder says it fixed ──────────────────────────────────
+
+
+def test_the_report_says_what_the_builder_reports_fixed_before_the_reviewer_has_checked():
+    names = {"claude_oauth:claude-opus-4-8": "Claude", "openai_oauth:gpt-5.6-sol": "GPT"}
+    state = _state()
+    _review(
+        state,
+        findings=[
+            _finding(title="Retries never stop"),
+            _finding("high", "src/db.py", "Passwords are logged"),
+            _finding("high", "src/cli.py", "No lockfile"),
+        ],
+        changed=("src/upload.py", "src/db.py", "src/cli.py"),
+    )
+    assert "The builder reports" not in report(state, names)
+
+    blocked = apply_builder(
+        state,
+        {
+            "F1": ("fixed", "capped"),
+            "F2": ("fixed", "removed"),
+            "F3": ("not fixed", "needs an install"),
+        },
+    )
+
+    assert blocked == ["F3: needs an install"]
+    text = report(state, names)
+    assert "Findings: 3 open" in text  # nothing is fixed until the reviewer agrees
+    assert (
+        "The builder reports F1, F2 fixed. They stay open until the reviewer has checked." in text
+    )
+    restored = LoopState.from_json(state.to_json())
+    assert [f.builder_fixed for f in restored.ledger.values()] == [True, True, False]
+
+    # The reviewer agrees about one and not the other: neither is "reported" any more.
+    _review(
+        state,
+        previous=[{"id": "F1", "status": "fixed"}, {"id": "F2", "status": "open"}],
+        changed=("src/upload.py", "src/db.py"),
+    )
+    text = report(state, names)
+    assert "The builder reports" not in text
+    assert state.ledger["F1"].status == "fixed" and state.ledger["F2"].status == "open"
+
+    # A later "not fixed" or dispute takes the claim back.
+    apply_builder(state, {"F2": ("fixed", "again")})
+    assert "The builder reports F2 fixed. It stays open" in report(state, names)
+    apply_builder(state, {"F2": ("disputed", "it is deliberate")})
+    assert "The builder reports" not in report(state, names)
+
+
+@pytest.mark.parametrize("status", ["missing", "partial"])
+def test_rechecking_a_requirement_clears_only_its_builder_claim(status):
+    state = _state()
+    other = dict(REQUIREMENTS[1], text="Test the change")
+    _apply(state, requirements=[REQUIREMENTS[1], other])
+    apply_builder(state, {"F1": ("fixed", "done"), "F2": ("fixed", "done")})
+    _apply(
+        state, requirements=[dict(other, status="unverified"), dict(REQUIREMENTS[1], status=status)]
+    )
+    restored = LoopState.from_json(state.to_json())
+    assert not restored.ledger["F1"].builder_fixed
+    assert restored.ledger["F2"].builder_fixed
+    assert "The builder reports F2 fixed" in report(restored, {})
+    _apply(restored, requirements=[])
+    assert restored.ledger["F2"].builder_fixed
+
+
+def test_repeating_an_open_finding_rejects_the_builder_claim():
+    state = _state()
+    _apply(state, findings=[_finding()])
+    apply_builder(state, {"F1": ("fixed", "done")})
+    _apply(state, findings=[_finding()])
+    assert not state.ledger["F1"].builder_fixed
+    assert "The builder reports" not in report(state, {})

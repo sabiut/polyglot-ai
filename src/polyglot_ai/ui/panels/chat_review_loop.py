@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QStyle,
     QStyleOptionButton,
@@ -920,9 +921,9 @@ class ReviewLoop:
         text = (last.content or "") if last else ""
         if blocked:
             state.waiting_for_user = True
-            return Stop.NEEDS_YOU, "The builder couldn't fix " + ", ".join(
-                blocked
-            ) + ". Send instructions to continue."
+            return Stop.NEEDS_YOU, _sentence(
+                "The builder couldn't fix " + ", ".join(b.rstrip(" .") for b in blocked)
+            ) + " Send instructions to continue."
         if status == "completed":
             return None  # whatever its last sentence ends with
         if status in ("needs_input", "blocked", "partial", "verification_failed"):
@@ -935,7 +936,7 @@ class ReviewLoop:
             }[status]
             return (
                 Stop.NEEDS_YOU,
-                f"{what}{': ' + note if note else '.'} Reply to continue this loop.",
+                _sentence(f"{what}{': ' + note if note else ''}") + " Reply to continue this loop.",
             )
         # No STATUS line (an older conversation, or a model that left it
         # out): the closing question mark is the only sign there is.
@@ -1176,8 +1177,13 @@ class ReviewLoop:
 
             button = QPushButton("Review details")
             label = QLabel(redact_secrets_in_content("\n".join(details)))
+            label.setObjectName("reviewLoopDetails")
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
+            # A tool call's arguments can be one long run with nowhere to
+            # wrap: it must not make the chat wider than its view.
+            label.setMinimumWidth(0)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             label.hide()
             button.setCheckable(True)
             button.toggled.connect(label.setVisible)
@@ -1455,6 +1461,12 @@ class ReviewLoop:
             _finished(panel, self.state)
 
 
+def _sentence(text: str) -> str:
+    """``text`` ending as a sentence, whatever the model's own words ended with."""
+    text = text.rstrip().rstrip(".").rstrip()
+    return text if text.endswith(("?", "!")) else text + "."
+
+
 def related_files(indexer, ops, arguments: str, deep: bool) -> str:
     """Answer the reviewer's ``related_files``: paths from the project's index.
 
@@ -1519,7 +1531,11 @@ def builder_instruction(panel: "ChatPanel") -> str:
         "checks. If a direct command such as pytest isn't available, look for the "
         "project's own way (a Makefile target, package scripts, a Docker or compose setup, "
         "the README) before giving up. Say what you could not verify.\n"
-        "Ask the user only for a decision you can't make yourself. Finish with a short "
+        "Ask the user only for a decision you can't make yourself. Whether to run a "
+        "command that needs approval (installing packages, rebuilding containers) is "
+        "not one: when a fix needs it, call the command, and the app asks the user with "
+        "an approval card. Don't report a finding as not fixed, or stop with needs_input, "
+        "only because a step needs approval. Finish with a short "
         "summary of what you changed and what you ran, and then, as the last line, exactly "
         "one of:\n"
         "STATUS: completed\n"
@@ -1920,6 +1936,19 @@ def fix_chosen(panel: "ChatPanel", state: LoopState, chosen: list[str]) -> bool:
     return True
 
 
+class _TickLabel(QLabel):
+    """A finding's title beside its tick box: wraps, and a click ticks the box."""
+
+    def __init__(self, text: str, tick) -> None:
+        super().__init__(text)
+        self._tick = tick
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._tick.isEnabled():
+            self._tick.toggle()
+        super().mouseReleaseEvent(event)
+
+
 def _add_audit_choice(panel: "ChatPanel", state: LoopState) -> None:
     """The audit's findings as a list to tick, and the button that sends them."""
     from PyQt6.QtWidgets import QApplication, QCheckBox
@@ -1934,11 +1963,22 @@ def _add_audit_choice(panel: "ChatPanel", state: LoopState) -> None:
     ticks: list[tuple[str, QCheckBox]] = []
     for finding in findings:
         where = f"{finding.file}:{finding.line}" if finding.line else finding.file
-        tick = QCheckBox(
-            f"{finding.id} [{finding.severity}] {finding.title}" + (f" — {where}" if where else "")
-        )
+        # A tick box cannot wrap its text, and the chat has no sideways
+        # scrolling: one long title made the whole chat wider than its
+        # view and pushed every button after it (Approve included) out of
+        # sight. The box carries the short id; the title wraps beside it.
+        tick = QCheckBox(f"{finding.id} [{finding.severity}]")
         tick.setObjectName("reviewLoopAuditFinding")
         tick.setChecked(finding.status == "open")
+        title = _TickLabel(finding.title + (f" — {where}" if where else ""), tick)
+        title.setObjectName("reviewLoopAuditFindingTitle")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setWordWrap(True)
+        title.setMinimumWidth(0)
+        title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        title.setStyleSheet(
+            f"color: {tc.get('text_primary')}; font-size: {tc.FONT_MD}px; background: transparent;"
+        )
         tick.setToolTip(
             "\n".join(
                 part
@@ -1953,7 +1993,13 @@ def _add_audit_choice(panel: "ChatPanel", state: LoopState) -> None:
             )
         )
         tick.setStyleSheet(f"color: {tc.get('text_primary')}; font-size: {tc.FONT_MD}px;")
-        layout.addWidget(tick)
+        title.setToolTip(tick.toolTip())
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(tick, 0, Qt.AlignmentFlag.AlignTop)
+        row.addWidget(title, 1)
+        layout.addLayout(row)
         ticks.append((finding.id, tick))
     panel._message_layout.addWidget(box)
 

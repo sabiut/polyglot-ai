@@ -74,6 +74,8 @@ DEFAULTS = {
     # the user doesn't need a notification".
     "notifications.enabled": True,
     "notifications.ai_long_response_seconds": 8,
+    # Showing a command outside the app requires explicit opt-in.
+    "notifications.approve_from_notification": False,
     # Activity-bar panels hidden by default. The bar had grown to a
     # dozen icons; the niche ones start hidden and stay reachable via
     # the View menu / command palette. Settings → Panels toggles them.

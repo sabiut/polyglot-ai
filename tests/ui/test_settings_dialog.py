@@ -129,6 +129,8 @@ class TestDialogSavesValues:
         dialog._ai_completions.setChecked(False)
         dialog._notifications_enabled.setChecked(False)
         dialog._notify_long_response_secs.setValue(30)
+        assert not dialog._approve_from_notification.isChecked()
+        dialog._approve_from_notification.setChecked(True)
 
         loop.run_until_complete(dialog._save())
 
@@ -137,6 +139,7 @@ class TestDialogSavesValues:
         assert settings.get("editor.ai_completions") is False
         assert settings.get("notifications.enabled") is False
         assert settings.get("notifications.ai_long_response_seconds") == 30
+        assert settings.get("notifications.approve_from_notification") is True
 
     def test_save_persists_to_disk(self, dialog, settings, loop):
         dialog._word_wrap.setChecked(True)

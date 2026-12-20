@@ -2021,16 +2021,26 @@ async def test_finished_work_goes_to_review_whatever_its_last_sentence(qtbot, pr
     [
         (
             "STATUS: blocked — Docker isn't running",
-            "The builder is blocked: Docker isn't running Reply to continue this loop.",
+            "The builder is blocked: Docker isn't running. Reply to continue this loop.",
         ),
         (
             "STATUS: needs_input — three retries or five",
-            "The builder needs a decision from you: three retries or five "
+            "The builder needs a decision from you: three retries or five. "
             "Reply to continue this loop.",
         ),
         ("STATUS: blocked", "The builder is blocked. Reply to continue this loop."),
+        (
+            # The model's own full stop, or question mark, is not doubled.
+            "STATUS: blocked — the lockfile is missing.",
+            "The builder is blocked: the lockfile is missing. Reply to continue this loop.",
+        ),
+        (
+            "STATUS: needs_input — three retries or five?",
+            "The builder needs a decision from you: three retries or five? "
+            "Reply to continue this loop.",
+        ),
     ],
-    ids=["blocked", "needs-input", "no-note"],
+    ids=["blocked", "needs-input", "no-note", "own-full-stop", "question"],
 )
 async def test_a_builder_that_says_it_needs_you_pauses_without_a_question_mark(
     qtbot, project, line, detail
@@ -2089,7 +2099,7 @@ async def test_a_builder_that_stays_unfinished_is_handed_to_you_after_two_tries(
 
     assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user
     assert state.stop_detail == (
-        "The builder says the work is not finished: the tests are left Reply to continue this loop."
+        "The builder says the work is not finished: the tests are left. Reply to continue this loop."
     )
     assert len(builder.requests) == 4  # the edit, then three replies: two nudges
     assert chat_review_loop.MAX_KEEP_GOING == 2
@@ -2634,6 +2644,90 @@ async def test_a_loop_reports_its_end_once_and_not_as_an_ordinary_reply(qtbot, p
     assert turns == []  # each builder turn is part of the loop, not a reply of its own
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "said"),
+    [
+        ("needs an npm install; npm ci follows.", "needs an npm install; npm ci follows."),
+        ("no network", "no network."),
+    ],
+    ids=["own-full-stop", "none"],
+)
+async def test_a_finding_the_builder_cannot_fix_pauses_with_what_it_did_fix(
+    qtbot, project, reason, said
+):
+    second = {**FINDING, "title": "No lockfile", "file": "package.json"}
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = forever\n"),
+            _say("Done.\nSTATUS: completed"),
+            _write(2, "src/upload.py", "retries = 5\n"),
+            _say(f"F1: fixed — capped at 5\nF2: not fixed — {reason}\nSTATUS: blocked"),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [_verdict(findings=[FINDING, second])])
+    panel = _panel(qtbot, project, builder, reviewer)
+
+    state = await _run(panel)
+
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user
+    assert state.stop_detail == (
+        f"The builder couldn't fix F2: {said} Send instructions to continue."
+    )
+    shown = "\n".join(_texts(panel))
+    # Open until reviewed, but the report says what the builder has done.
+    assert "Findings: 2 open" in shown
+    assert "The builder reports F1 fixed. It stays open until the reviewer has checked." in shown
+    assert ".." not in state.stop_detail
+
+
+@pytest.mark.asyncio
+async def test_several_findings_the_builder_cannot_fix_read_as_one_sentence(qtbot, project):
+    second = {**FINDING, "title": "No lockfile", "file": "package.json"}
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = forever\n"),
+            _say("Done.\nSTATUS: completed"),
+            _say("F1: not fixed — no network.\nF2: not fixed — needs an install.\nSTATUS: blocked"),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [_verdict(findings=[FINDING, second])])
+    panel = _panel(qtbot, project, builder, reviewer)
+
+    state = await _run(panel)
+
+    assert state.stop_detail == (
+        "The builder couldn't fix F1: no network, F2: needs an install. "
+        "Send instructions to continue."
+    )
+    assert "The builder reports" not in "\n".join(_texts(panel))
+
+
+def test_the_builder_is_told_to_request_a_command_that_needs_approval_not_to_ask_first(
+    qtbot, project
+):
+    from polyglot_ai.core.review.loop import LoopConfig
+    from polyglot_ai.ui.panels import chat_panel
+
+    agent = chat_panel._AGENT_MODE_INSTRUCTION
+    assert "call it: the app then shows the user an approval card" in agent
+    assert "Don't ask for permission in your reply first" in agent
+    assert "Don't call these when the task doesn't need them" in agent
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    state = LoopState(task="t", config=LoopConfig())
+    state.builder_id, state.reviewer_id = BUILDER, REVIEWER
+    panel._review_loop = chat_review_loop.ReviewLoop(panel, state)
+    try:
+        told = chat_review_loop.builder_instruction(panel)
+    finally:
+        panel._review_loop = None
+    assert "call the command, and the app asks the user with an approval card" in told
+    assert "only because a step needs approval" in told
+
+
 # ── A loop that starts with an audit ────────────────────────────────
 
 AUDIT = "Review this project and improve it"
@@ -2777,6 +2871,68 @@ def test_quoted_code_in_a_finding_cannot_break_out_of_its_block():
     # One block, opened and closed by the app: the quoted fences are defused.
     assert card.count(fence) == 2
     assert "# Heading the model wrote" in card
+
+
+@pytest.mark.asyncio
+async def test_review_details_with_nowhere_to_wrap_dont_widen_the_chat(qtbot, project):
+    from PyQt6.QtWidgets import QLabel
+
+    path = "src/" + "deeply_nested_folder_name_" * 5 + "upload.py"  # shown up to 180 characters
+    read = {
+        "index": 0,
+        "id": "r1",
+        "function": {"name": "file_read", "arguments": json.dumps({"path": path})},
+    }
+    builder = _edited(_say("Done.\nSTATUS: completed"))
+    reviewer = _Model(
+        "openai_oauth",
+        [[StreamChunk(tool_calls=[read], finish_reason="tool_calls")], _verdict("approve")],
+    )
+    panel = _panel(qtbot, project, builder, reviewer)
+
+    await _run(panel)
+
+    details = panel.findChild(QLabel, "reviewLoopDetails")
+    assert path in details.text()
+    details.show()  # what clicking Review details does
+    one_line = details.fontMetrics().horizontalAdvance(path)
+    assert panel._message_widget.minimumSizeHint().width() < one_line / 2
+
+
+@pytest.mark.asyncio
+async def test_a_long_finding_title_wraps_instead_of_widening_the_chat(qtbot, project):
+    """The chat has no sideways scrolling. A tick box can't wrap its text, so
+    one long title made the whole chat wider than its view and pushed the
+    buttons of everything after it (an approval card's Approve) out of sight."""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QLabel, QWidget
+
+    long = {
+        **FINDING,
+        "title": "The retry loop in the upload worker never stops when the server keeps "
+        "answering 503, so the queue grows until the disk is full and uploads are lost",
+    }
+    reviewer = _Model("openai_oauth", [_audit_read(), _verdict(findings=[long, LOW])])
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), reviewer)
+
+    state = await _audit(panel)
+    assert state.stop == Stop.AUDIT
+
+    title = panel.findChild(QLabel, "reviewLoopAuditFindingTitle")
+    assert title.text() == long["title"] + " — src/upload.py:1" and title.wordWrap()
+    one_line = title.fontMetrics().horizontalAdvance(title.text())
+    choice = panel.findChild(QWidget, "reviewLoopAuditChoice")
+    assert choice.minimumSizeHint().width() < one_line / 2
+    assert panel._message_widget.minimumSizeHint().width() < one_line / 2
+
+    # The box carries the id; a click on the title ticks it like a label would.
+    tick = _ticks(panel)["F1"]
+    assert tick.text() == "F1 [high]" and tick.isChecked()
+    qtbot.mouseClick(title, Qt.MouseButton.LeftButton)
+    assert not tick.isChecked()
+    qtbot.mouseClick(title, Qt.MouseButton.LeftButton)
+    assert tick.isChecked()
+    assert "No limit." in title.toolTip()
 
 
 @pytest.mark.asyncio

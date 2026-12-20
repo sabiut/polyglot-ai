@@ -86,7 +86,7 @@ def install_notifications(
         # (the user is away, an error, and so on).
         toast_manager.show(notification)
         if notification.prefer_os:
-            desktop.show(notification.title, notification.body)
+            desktop.show(notification.title, notification.body, notification.action)
             # The taskbar entry asks for attention too, until the
             # window is looked at.
             QApplication.alert(window, 0)

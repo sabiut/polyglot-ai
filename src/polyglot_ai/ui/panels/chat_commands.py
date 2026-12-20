@@ -7,12 +7,14 @@ The handler takes the panel as its first argument so it can reach
 whatever state the command needs (model combo, conversation, MCP
 client, etc.) without hard-wiring any particular couplings into a
 subclass hierarchy. Adding a new slash command is a matter of adding
-a branch below — no panel-side boilerplate required.
+a branch below and an entry in ``SLASH_COMMANDS``, which is what
+``/help`` and the list shown when ``/`` is typed are made from.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -21,25 +23,53 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-#: Text shown by ``/help``. Kept here (not inlined) so the catalogue
-#: stays next to the dispatch that uses it.
-HELP_TEXT = (
-    "**Available commands:**\n"
-    "• `/clear` — Clear conversation\n"
-    "• `/new` — Start new conversation\n"
-    "• `/model [name]` — Show or switch model\n"
-    "• `/agent [on|off]` — Show or switch Agent mode\n"
-    "• `/review [branch]` — Review code changes\n"
-    "• `/fix [issue]` — Fix an error or failing test\n"
-    "• `/test [command]` — Run tests and fix failures\n"
-    "• `/explain [target]` — Explain code or project\n"
-    "• `/commit [message]` — Stage and commit changes\n"
-    "• `/git [command]` — Run a git command\n"
-    "• `/loop <task> [--builder M] [--reviewer M] [--rounds N]` — One model builds, another reviews, until approved\n"
-    "• `/audit [what to look at]` — One model audits the code as it is; you choose what the other fixes\n"
-    "• `/workflow [name] [--key value]` — Run a multi-step workflow\n"
-    "• `/status` — Show session info\n"
-    "• `/help` — Show this help"
+@dataclass(frozen=True)
+class SlashCommand:
+    """One ``/command``: what the list under the input and ``/help`` say about it."""
+
+    name: str
+    #: What may follow the command, as shown to the user; empty when nothing does.
+    arguments: str
+    summary: str
+
+    @property
+    def usage(self) -> str:
+        return f"/{self.name} {self.arguments}".rstrip()
+
+
+#: Every command, in the order they are offered: the ones that start
+#: work first, the ones about the session after. Typing ``/`` and
+#: pressing Enter must never clear a conversation, so ``/clear`` is not
+#: the first match for anything shorter than ``/cl``.
+SLASH_COMMANDS: tuple[SlashCommand, ...] = (
+    SlashCommand("review", "[branch]", "Review code changes"),
+    SlashCommand("fix", "[issue]", "Fix an error or failing test"),
+    SlashCommand("test", "[command]", "Run tests and fix failures"),
+    SlashCommand("explain", "[target]", "Explain code or project"),
+    SlashCommand("commit", "[message]", "Stage and commit changes"),
+    SlashCommand("git", "[command]", "Run a git command"),
+    SlashCommand(
+        "loop",
+        "<task> [--builder M] [--reviewer M] [--rounds N]",
+        "One model builds, another reviews, until approved",
+    ),
+    SlashCommand(
+        "audit",
+        "[what to look at]",
+        "One model audits the code as it is; you choose what the other fixes",
+    ),
+    SlashCommand("workflow", "[name] [--key value]", "Run a multi-step workflow"),
+    SlashCommand("model", "[name]", "Show or switch model"),
+    SlashCommand("agent", "[on|off]", "Show or switch Agent mode"),
+    SlashCommand("status", "", "Show session info"),
+    SlashCommand("new", "", "Start new conversation"),
+    SlashCommand("clear", "", "Clear conversation"),
+    SlashCommand("help", "", "Show this help"),
+)
+
+#: Text shown by ``/help``: the same catalogue the list under the input shows.
+HELP_TEXT = "**Available commands:**\n" + "\n".join(
+    f"• `{command.usage}` — {command.summary}" for command in SLASH_COMMANDS
 )
 
 

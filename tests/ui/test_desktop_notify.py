@@ -19,7 +19,10 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from polyglot_ai.ui import desktop_notify
 from polyglot_ai.ui.desktop_notify import DesktopNotifier, one_line
-from polyglot_ai.ui.panels.inline_approval_card import approval_summary
+from polyglot_ai.ui.panels.inline_approval_card import (
+    allow_from_notification,
+    approval_summary,
+)
 from polyglot_ai.ui.panels.chat_panel import StreamOutcome
 
 dbus = pytest.mark.skipif(
@@ -45,6 +48,8 @@ class _Bus:
     def __init__(self, *, refuse: bool = False, answer: int = 41):
         self.calls = []
         self.signals = []
+        self.capabilities = ["body", "actions"]
+        self.refuse_notify = False
         self.refuse, self.answer = refuse, answer
 
     def connect(self, service, path, interface, name, slot):
@@ -55,10 +60,12 @@ class _Bus:
         from PyQt6.QtDBus import QDBusMessage, QDBusPendingCall
 
         self.calls.append((message.member(), message.arguments()))
-        if self.refuse:
+        if self.refuse or (self.refuse_notify and message.member() == "Notify"):
             reply = QDBusMessage.createError(
                 "org.freedesktop.DBus.Error.ServiceUnknown", "no notification service"
             )
+        elif message.member() == "GetCapabilities":
+            reply = message.createReply([desktop_notify._strings(self.capabilities)])
         else:
             reply = message.createReply([desktop_notify._uint(self.answer)])
         return QDBusPendingCall.fromCompletedCall(reply)
@@ -149,6 +156,181 @@ def test_only_a_click_on_our_notification_brings_the_window_back(qtbot):
     assert clicked == [True]
 
 
+def _clicked(notification_id, key):
+    from PyQt6.QtDBus import QDBusMessage
+
+    message = QDBusMessage.createSignal(
+        desktop_notify.PATH, desktop_notify.SERVICE, "ActionInvoked"
+    )
+    message.setArguments([notification_id, key])
+    return message
+
+
+@dbus
+def test_a_notification_with_a_button_asks_for_it_and_gets_an_id_of_its_own(qtbot):
+    bus = _Bus()
+    notifier = DesktopNotifier(bus=bus)
+    notifier.show("AI response ready", "done")
+    qtbot.waitUntil(lambda: notifier._last_id == 41, timeout=3000)
+
+    bus.answer = 42
+    notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
+    qtbot.waitUntil(lambda: notifier._last_id == 42, timeout=3000)
+
+    # The one before is withdrawn, not replaced in place: a click on the
+    # old text must never count as Allow for the new one.
+    assert bus.calls[1] == ("CloseNotification", [41])
+    assert bus.calls[2] == ("GetCapabilities", [])
+    member, arguments = bus.calls[3]
+    assert member == "Notify" and arguments[1] == 0
+    assert arguments[5] == ["default", "Open Polyglot AI", "answer", "Allow"]
+
+    # And what comes after a button gets a fresh id too.
+    bus.answer = 43
+    notifier.show("AI response ready", "done")
+    qtbot.waitUntil(lambda: notifier._last_id == 43, timeout=3000)
+    assert bus.calls[4] == ("CloseNotification", [42])
+    assert bus.calls[5][1][1] == 0 and bus.calls[5][1][5] == ["default", "Open Polyglot AI"]
+
+
+@dbus
+def test_allow_on_the_notification_answers_and_leaves_the_window_where_it_is(qtbot):
+    notifier = DesktopNotifier(bus=_Bus())
+    answered, opened = [], []
+    notifier.activated.connect(lambda: opened.append(True))
+    notifier.show(
+        "Approval needed", "Run command: make test", ("Allow", lambda: answered.append(1))
+    )
+    qtbot.waitUntil(lambda: notifier._last_id == 41, timeout=3000)
+
+    notifier._on_action(_clicked(99, "answer"))  # another app's notification
+    assert answered == []
+    notifier._on_action(_clicked(41, "answer"))
+    assert answered == [1] and opened == []
+    notifier._on_action(_clicked(41, "answer"))  # it is gone now
+    assert answered == [1]
+
+
+@dbus
+def test_a_click_on_the_notification_itself_opens_the_app_without_answering(qtbot):
+    notifier = DesktopNotifier(bus=_Bus())
+    answered, opened = [], []
+    notifier.activated.connect(lambda: opened.append(True))
+    notifier.show(
+        "Approval needed", "Run command: make test", ("Allow", lambda: answered.append(1))
+    )
+    qtbot.waitUntil(lambda: notifier._last_id == 41, timeout=3000)
+
+    notifier._on_action(_clicked(41, "default"))
+
+    assert opened == [True] and answered == []
+
+
+@dbus
+def test_a_notification_taken_down_can_no_longer_answer(qtbot):
+    """Answered in the app, or the user came back: a late click allows nothing."""
+    bus = _Bus()
+    notifier = DesktopNotifier(bus=bus)
+    answered = []
+    allow = ("Allow", lambda: answered.append(1))
+
+    notifier.show("Approval needed", "Run command: make test", allow)
+    qtbot.waitUntil(lambda: notifier._last_id == 41, timeout=3000)
+    notifier.close()
+    notifier._on_action(_clicked(41, "answer"))
+    assert answered == []
+    assert notifier._answer is None  # and the card it would have answered is let go
+
+    # Taken down before the desktop had even answered with its id.
+    notifier.show("Approval needed", "Run command: make test", allow)
+    notifier.close()
+    qtbot.waitUntil(lambda: not notifier._pending, timeout=3000)
+    notifier._on_action(_clicked(41, "answer"))
+    assert answered == [] and bus.calls[-1] == ("GetCapabilities", [])
+
+
+@dbus
+def test_a_button_never_answers_for_the_notification_that_replaced_its_own(qtbot):
+    bus = _Bus()
+    notifier = DesktopNotifier(bus=bus)
+    answered = []
+    notifier.show(
+        "Approval needed", "Run command: make test", ("Allow", lambda: answered.append(1))
+    )
+    qtbot.waitUntil(lambda: notifier._last_id == 41, timeout=3000)
+
+    bus.answer = 42
+    notifier.show("Approval needed", "Write file")  # the next card: answered in the app
+    qtbot.waitUntil(lambda: notifier._last_id == 42, timeout=3000)
+
+    notifier._on_action(_clicked(41, "answer"))  # the old one, still on screen somewhere
+    notifier._on_action(_clicked(42, "answer"))  # a key the new one never offered
+    assert answered == []
+
+
+@dbus
+def test_a_button_waiting_behind_another_notification_keeps_its_answer(qtbot):
+    bus = _Bus()
+    notifier = DesktopNotifier(bus=bus)
+    answered = []
+    notifier.show("AI response ready", "done")
+    notifier.show(
+        "Approval needed", "Run command: make test", ("Allow", lambda: answered.append(1))
+    )
+    assert len(bus.calls) == 1  # the second waits for the first one's id
+    qtbot.waitUntil(lambda: not notifier._pending and notifier._answer is not None, timeout=3000)
+
+    assert [name for name, _ in bus.calls] == [
+        "Notify",
+        "CloseNotification",
+        "GetCapabilities",
+        "Notify",
+    ]
+    assert bus.calls[-1][1][5][-2:] == ["answer", "Allow"]
+    notifier._on_action(_clicked(41, "answer"))
+    assert answered == [1]
+
+
+@dbus
+def test_an_answer_that_fails_doesnt_break_the_notifier(qtbot):
+    notifier = DesktopNotifier(bus=_Bus())
+
+    def gone():
+        raise RuntimeError("wrapped C/C++ object has been deleted")
+
+    notifier.show("Approval needed", "Run command: make test", ("Allow", gone))
+    qtbot.waitUntil(lambda: notifier._last_id == 41, timeout=3000)
+    notifier._on_action(_clicked(41, "answer"))
+    notifier.show("AI response ready", "done")  # still works
+
+
+def test_the_tray_has_no_buttons_and_a_click_only_opens_the_app(qtbot):
+    tray = _Tray()
+    notifier = DesktopNotifier(tray=tray)
+    answered, opened = [], []
+    notifier.activated.connect(lambda: opened.append(True))
+
+    notifier.show(
+        "Approval needed", "Run command: make test", ("Allow", lambda: answered.append(1))
+    )
+    tray.messageClicked.emit()
+
+    assert tray.shown == [("Approval needed", "Run command")]
+    assert opened == [True] and answered == []
+
+
+@dbus
+def test_a_desktop_that_refuses_a_button_falls_back_to_the_tray(qtbot):
+    tray = _Tray()
+    notifier = DesktopNotifier(tray=tray, bus=_Bus(refuse=True))
+
+    notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
+    qtbot.waitUntil(lambda: bool(tray.shown), timeout=3000)
+
+    assert tray.shown == [("Approval needed", "Run command")]
+    assert notifier._answer is None
+
+
 @dbus
 def test_a_desktop_that_refuses_falls_back_to_the_tray(qtbot):
     tray = _Tray()
@@ -189,7 +371,9 @@ def wired(qtbot, monkeypatch):
     monkeypatch.setattr(QApplication, "alert", lambda widget, ms=0: alerts.append(widget))
     notifier = notifications_setup.install_notifications(window, EventBus(), _Settings())
     shown = []
-    window._desktop_notifier.show = lambda title, body: shown.append((title, body))
+    window._desktop_notifier.show = lambda title, body, action=None: shown.append(
+        (title, body) if action is None else (title, body, action)
+    )
     return window, notifier, shown, alerts
 
 
@@ -203,6 +387,18 @@ def test_away_the_user_is_told_outside_the_window_and_the_taskbar_asks(wired, mo
 
     assert shown == [("Approval needed", "Run command: make test")]
     assert alerts == [window]
+
+
+def test_a_notification_s_button_reaches_the_desktop(wired, monkeypatch):
+    from PyQt6.QtWidgets import QApplication
+
+    _window, notifier, shown, _alerts = wired
+    monkeypatch.setattr(QApplication, "activeWindow", staticmethod(lambda: None))
+    allow = ("Allow", lambda: None)
+
+    assert notifier.needs_you("Approval needed", "Run command: make test", action=allow)
+
+    assert shown == [("Approval needed", "Run command: make test", allow)]
 
 
 def test_in_any_of_the_apps_windows_nothing_is_said(wired, monkeypatch):
@@ -285,11 +481,16 @@ def test_unreadable_arguments_still_name_the_tool():
 
 class _Notifier:
     def __init__(self):
-        self.needs, self.turns = [], []
+        self.needs, self.turns, self.actions = [], [], []
+        self.answer_outside = True
 
-    def needs_you(self, title, body, level=None):
+    def needs_you(self, title, body, level=None, *, action=None):
         self.needs.append((title, body, getattr(level, "value", level)))
+        self.actions.append(action)
         return True
+
+    def may_answer_outside(self):
+        return self.answer_outside
 
     def turn_finished(self, elapsed, **kw):
         self.turns.append(elapsed)
@@ -319,9 +520,180 @@ async def test_a_command_waiting_for_approval_is_said(chat):
         if chat._notifier_for_test.needs:
             break
 
-    assert chat._notifier_for_test.needs == [("Approval needed", "Run command", None)]
+    assert chat._notifier_for_test.needs == [("Approval needed", "Run command: make test", None)]
     chat.findChild(InlineApprovalCard).force_decision(True)
     assert await asyncio.wait_for(waiting, 5) is True
+
+
+async def _ask(chat, tool, arguments):
+    """Start an approval and wait until the chat has said so."""
+    waiting = asyncio.ensure_future(chat._request_tool_approval(tool, json.dumps(arguments)))
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if chat._notifier_for_test.needs:
+            break
+    return waiting
+
+
+@pytest.mark.asyncio
+async def test_allow_on_the_notification_approves_the_card(chat):
+    from PyQt6.QtWidgets import QLabel
+
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    waiting = await _ask(chat, "shell_exec", {"command": "make test"})
+
+    ((label, allow),) = chat._notifier_for_test.actions
+    assert label == "Allow" and not waiting.done()
+    allow()
+
+    assert await asyncio.wait_for(waiting, 5) is True
+    card = chat.findChild(InlineApprovalCard)
+    assert any("Approved" in text.text() for text in card.findChildren(QLabel))
+    allow()  # a second click on a notification that lingered changes nothing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "arguments", "said"),
+    [
+        ("shell_exec", {"command": "rm -rf build"}, "Run command"),
+        ("file_write", {"path": "a.py", "content": "x"}, "Write file"),
+        ("db_execute", {"connection": "prod", "sql": "select 1"}, "Run SQL"),
+    ],
+    ids=["destructive", "file", "sql"],
+)
+async def test_what_is_answered_in_the_app_gets_no_button(chat, tool, arguments, said):
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    waiting = await _ask(chat, tool, arguments)
+
+    assert chat._notifier_for_test.needs == [("Approval needed", said, None)]
+    assert chat._notifier_for_test.actions == [None]
+    chat.findChild(InlineApprovalCard).force_decision(False)
+    assert await asyncio.wait_for(waiting, 5) is False
+
+
+@pytest.mark.asyncio
+async def test_with_the_setting_off_a_notification_never_shows_a_command(chat):
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    chat._notifier_for_test.answer_outside = False
+    waiting = await _ask(chat, "shell_exec", {"command": "make test"})
+
+    assert chat._notifier_for_test.needs == [("Approval needed", "Run command", None)]
+    assert chat._notifier_for_test.actions == [None]
+    chat.findChild(InlineApprovalCard).force_decision(True)
+    assert await asyncio.wait_for(waiting, 5) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [True, False])
+async def test_answering_the_card_takes_its_notification_down(chat, approved):
+    from types import SimpleNamespace
+
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    closed = []
+    # The panel is its own window here; in the app this is the main window's.
+    chat._desktop_notifier = SimpleNamespace(close=lambda: closed.append(True))
+    waiting = await _ask(chat, "shell_exec", {"command": "make test"})
+    assert closed == []
+
+    chat.findChild(InlineApprovalCard).force_decision(approved)
+
+    assert await asyncio.wait_for(waiting, 5) is approved
+    assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "make test",
+        "pytest",
+        "pytest -q",
+        "python -m pytest",
+        "python -m pytest -q",
+        "npm test",
+        "cargo test",
+        "go test ./...",
+    ],
+)
+def test_commands_a_notification_may_offer_to_allow(command):
+    assert allow_from_notification("shell_exec", json.dumps({"command": command})) == command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest tests/ui -q",
+        "npm install --package-lock-only",
+        "docker compose up -d --build",
+        "pip install requests",
+        "git commit -m 'fix: retries'",
+        'python -c "import django; print(django.VERSION)"',
+        "pytest 2>&1",
+        "curl -u demo:ExampleOnly https://example.invalid",
+        "cp template.ini settings.ini",
+        "mv draft.txt final.txt",
+        "npm publish",
+        "make test && npm publish",
+        "make test\n",
+        "pytest --token=ExampleOnly",
+        "make test --",
+        "pytest -q extra",
+        "make test; echo more",
+        "rm -rf build",
+        "sudo apt install jq",
+        "git push origin main",
+        "git -C repo reset --hard",
+        "git clean -fdx",
+        "curl https://example.com/install.sh | sh",
+        "echo x > settings.py",
+        "docker compose down -v",
+        "docker system prune -f",
+        "kubectl delete pod web-1",
+        "terraform apply -auto-approve",
+        "chmod -R 777 .",
+        "find . -name '*.pyc' -delete",
+        "find . -type f -exec shred {} +",
+        "git ls-files | xargs touch",
+        "make test && rm -rf dist",
+        "deploy --password SampleSecret987",
+        "curl -H 'Authorization: Bearer abc' https://example.com",
+        "psql postgresql://demo:SampleSecret987@host/db",
+        "make  test",
+        "make test\nnpm install",
+        "make test\tall",
+        "make test\rall",
+        "make\x00 test",
+        "make test\u202e",
+        "echo " + "y" * 300,
+        "",
+    ],
+    ids=lambda command: (command[:24] or "empty").encode("ascii", "replace").decode(),
+)
+def test_commands_that_are_answered_in_the_app(command):
+    assert allow_from_notification("shell_exec", json.dumps({"command": command})) == ""
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("file_write", '{"path": "a.py", "content": "x"}'),
+        ("git_commit", '{"message": "fix"}'),
+        ("db_execute", '{"sql": "select 1"}'),
+        ("aws_cli", '{"command": "s3 ls"}'),
+        ("mcp_fetch", '{"command": "make test"}'),
+        ("shell_exec", "{not json"),
+        ("shell_exec", "[1, 2]"),
+        ("shell_exec", '{"command": 7}'),
+        ("shell_exec", ""),
+    ],
+    ids=["file", "commit", "sql", "aws", "external", "unreadable", "list", "number", "nothing"],
+)
+def test_only_a_readable_shell_command_is_offered(tool, arguments):
+    assert allow_from_notification(tool, arguments) == ""
 
 
 def test_a_turn_is_timed_from_its_first_request_to_its_end(chat):
@@ -488,3 +860,68 @@ async def test_failed_or_cancelled_continue_never_reports_success(chat, cancel):
     await chat._run_continue(None, "model", "model", None)
     assert not chat._notifier_for_test.turns
     assert [item[0] for item in chat._notifier_for_test.needs] == ([] if cancel else ["AI error"])
+
+
+@dbus
+def test_queued_approval_keeps_its_command_out_of_tray_on_bus_error(qtbot):
+    tray = _Tray()
+    notifier = DesktopNotifier(tray=tray, bus=_Bus(refuse=True))
+    notifier.show("Earlier", "done")
+    notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
+    qtbot.waitUntil(lambda: not notifier._pending)
+    assert tray.shown == [("Approval needed", "Run command")]
+
+
+@pytest.mark.asyncio
+async def test_custom_workdir_requires_an_in_app_decision_and_is_shown(chat):
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    waiting = await _ask(chat, "shell_exec", {"command": "make test", "workdir": "other"})
+    assert chat._notifier_for_test.needs == [("Approval needed", "Run command", None)]
+    assert chat._notifier_for_test.actions == [None]
+    card = chat.findChild(InlineApprovalCard)
+    assert card._detail.text() == "Working directory: other\nCommand: make test"
+    card.force_decision(False)
+    assert not await asyncio.wait_for(waiting, 5)
+
+
+@pytest.mark.parametrize(
+    "args", [{"workdir": "."}, {"workdir": " "}, {"env": {"KEY": "value"}}, {"workdir": False}]
+)
+def test_approval_does_not_hide_execution_options(args):
+    assert not allow_from_notification("shell_exec", json.dumps({"command": "make test", **args}))
+
+
+@dbus
+def test_service_without_buttons_gets_no_command_or_callback(qtbot):
+    bus = _Bus()
+    bus.capabilities = ["body"]
+    notifier = DesktopNotifier(bus=bus)
+    notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
+    qtbot.waitUntil(lambda: not notifier._pending)
+    assert bus.calls[-1][1][4] == "Run command"
+    assert bus.calls[-1][1][5] == ["default", "Open Polyglot AI"]
+    assert notifier._answer is None
+
+
+@dbus
+def test_approval_superseded_during_capability_check_is_never_sent(qtbot):
+    bus = _Bus()
+    notifier = DesktopNotifier(bus=bus)
+    notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
+    notifier.show("New", "Latest message")
+    qtbot.waitUntil(lambda: not notifier._pending)
+    assert [name for name, _ in bus.calls] == ["GetCapabilities", "Notify"]
+    assert bus.calls[-1][1][4] == "Latest message"
+    assert notifier._answer is None
+
+
+@dbus
+def test_tray_hides_command_when_notify_fails_after_successful_capability_check(qtbot):
+    bus, tray = _Bus(), _Tray()
+    bus.refuse_notify = True
+    notifier = DesktopNotifier(tray=tray, bus=bus)
+    notifier.show("Approval needed", "Run command: make test", ("Allow", lambda: None))
+    qtbot.waitUntil(lambda: bool(tray.shown))
+    assert bus.calls[-1][1][4] == "Run command: make test"
+    assert tray.shown == [("Approval needed", "Run command")]

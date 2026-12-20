@@ -210,6 +210,8 @@ class Finding:
     requirement_id: str = ""
     #: The user picked it from an audit: it is fixed whatever its severity.
     chosen: bool = False
+    #: The builder says it fixed this; it stays open until the reviewer agrees.
+    builder_fixed: bool = False
 
     @property
     def fingerprint(self) -> str:
@@ -1000,8 +1002,8 @@ def _requirement_key(text: str) -> str:
     return unicodedata.normalize("NFC", text.strip())
 
 
-def _merge_requirements(rows: list[dict], incoming: list[dict]) -> None:
-    """Update in place so R numbers never change when a review omits or reorders rows."""
+def _merge_requirements(rows: list[dict], incoming: list[dict]) -> set[int]:
+    """Keep R numbers stable and return the indices explicitly checked this round."""
     positions = {_requirement_key(r["text"]): i for i, r in enumerate(rows)}
     ids = {f"R{i + 1}": i for i in range(len(rows))}
     seen = set()
@@ -1018,6 +1020,7 @@ def _merge_requirements(rows: list[dict], incoming: list[dict]) -> None:
             continue
         row.update(status=item["status"], note=item.get("note", ""))
         seen.add(index)
+    return seen
 
 
 def _evidence(value: object) -> str:
@@ -1138,6 +1141,7 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             continue
         status = str(entry.get("status", "")).strip().lower()
         finding.reviewer_note = str(entry.get("note") or "")[:2000]
+        finding.builder_fixed = False  # the reviewer has ruled on this claim
         if finding.requirement_id in requirements and status in ("fixed", "withdrawn"):
             requirements[finding.requirement_id].update(
                 status="met" if status == "fixed" else "withdrawn", note=finding.reviewer_note
@@ -1199,10 +1203,16 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             if len(seen) > AUDIT_FINDINGS[state.config.depth]:
                 omitted += 1
                 continue
-        if any(
-            f.fingerprint == finding.fingerprint and f.status in ("open", "disputed")
-            for f in state.ledger.values()
-        ):
+        repeated = next(
+            (
+                f
+                for f in state.ledger.values()
+                if f.fingerprint == finding.fingerprint and f.status in ("open", "disputed")
+            ),
+            None,
+        )
+        if repeated is not None:
+            repeated.builder_fixed = False
             continue  # said again: it is already open
         severity = Severity(finding.severity)
         if not at_or_above(severity, state.floor):
@@ -1258,7 +1268,9 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
 
     # In a loop that began with an audit, the chosen findings are the
     # requirements: a vague "improve it" must not become one never met.
-    _merge_requirements(state.requirements, [] if state.audit else reply.requirements)
+    checked_rows = _merge_requirements(
+        state.requirements, [] if state.audit else reply.requirements
+    )
     linked = {f.requirement_id: f for f in state.ledger.values() if f.requirement_id}
     for i, row in enumerate(state.requirements, 1):
         reference = f"R{i}"
@@ -1267,6 +1279,7 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             if existing and existing.status in ("open", "disputed"):
                 existing.status = "withdrawn" if row["status"] == "withdrawn" else "fixed"
                 existing.closed = state.round
+                existing.builder_fixed = False
                 existing.reviewer_note = row.get("note", "")
                 if existing.status == "fixed":
                     fixed_now += 1
@@ -1275,6 +1288,8 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
         body = row.get("note") or f"The review found this {row['status']}."
         evidence = f"Requirement {reference} was marked {row['status']}."
         if existing and existing.status in ("open", "disputed"):
+            if i - 1 in checked_rows:
+                existing.builder_fixed = False
             existing.body, existing.evidence = body, evidence
             continue
         if existing and existing.status == "fixed":
@@ -1472,6 +1487,7 @@ def apply_builder(state: LoopState, statuses: dict[str, tuple[str, str]]) -> lis
         finding = state.ledger.get(finding_id)
         if finding is None or finding.status not in ("open", "disputed"):
             continue
+        finding.builder_fixed = status == "fixed"
         if status == "disputed":
             finding.status, finding.dispute = "disputed", note or "(no reason given)"
         elif status == "fixed" and finding.status == "disputed":
@@ -1610,6 +1626,15 @@ def report(state: LoopState, names: dict[str, str]) -> str:
         lines.append(
             ("Suggested for fixing:\n" if audit_waiting else "Still open:\n")
             + "\n".join(f"- {f.id} [{f.severity}] {f.file} — {f.title}" for f in open_items)
+        )
+    claimed = [f.id for f in open_items if f.builder_fixed and f.status == "open"]
+    if claimed:
+        # "Fixed 0" beside eleven changed files read as nothing done: a
+        # finding counts as fixed only when the reviewer has agreed.
+        lines.append(
+            f"The builder reports {', '.join(claimed)} fixed. "
+            + ("It stays" if len(claimed) == 1 else "They stay")
+            + " open until the reviewer has checked."
         )
     parked = state.by_status("parked")
     if parked:

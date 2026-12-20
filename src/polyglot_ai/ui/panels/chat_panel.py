@@ -39,7 +39,7 @@ from polyglot_ai.ui.panels import chat_icons
 from polyglot_ai.ui.panels.chat_attachments import ATTACH_DIR as _ATTACH_DIR  # noqa: F401
 from polyglot_ai.ui.panels import chat_conversation_list as conv_list_actions
 from polyglot_ai.ui.panels.chat_attachments import AttachmentManager
-from polyglot_ai.ui.panels.chat_commands import handle_slash_command
+from polyglot_ai.ui.panels.chat_commands import SLASH_COMMANDS, handle_slash_command
 from polyglot_ai.ui.panels.chat_input import ChatInput
 from polyglot_ai.ui.panels.chat_message import ChatMessage
 from polyglot_ai.ui.panels.chat_markdown import project_path
@@ -96,8 +96,11 @@ _AGENT_MODE_INSTRUCTION = (
     "fix what fails. Don't stop to ask for confirmation between steps, and don't "
     "paste whole files into the chat for the user to apply. Keep your edits to "
     "what the task needs. Deleting files, committing, installing packages and "
-    "other commands still need the user's approval, so only call those when the "
-    "task requires them. When you are done, finish with a short summary: what "
+    "other commands still need the user's approval. When the task requires one, "
+    "call it: the app then shows the user an approval card, and they accept or "
+    "reject it there. Don't ask for permission in your reply first, and don't "
+    "give up on a step because it needs approval. Don't call these when the task "
+    "doesn't need them. When you are done, finish with a short summary: what "
     "you changed, what you ran, and anything that still fails or needs a decision."
 )
 
@@ -691,7 +694,8 @@ class ChatPanel(QWidget):
         card_layout.setSpacing(0)
 
         self._input = ChatInput()
-        self._input.setPlaceholderText("Reply... (Shift+Enter for new line)")
+        self._input.set_commands(SLASH_COMMANDS)
+        self._input.setPlaceholderText("Reply... (/ for commands, Shift+Enter for new line)")
         self._input.setMinimumHeight(36)
         self._input.setMaximumHeight(100)
         self._input.submit_requested.connect(self._on_send)
@@ -1462,7 +1466,7 @@ class ChatPanel(QWidget):
         self._input.setPlaceholderText(
             "Ask AI to plan before coding…"
             if self._plan_mode
-            else "Reply... (Shift+Enter for new line)"
+            else "Reply... (/ for commands, Shift+Enter for new line)"
         )
 
     # ─── Agent mode ─────────────────────────────────────────────────
@@ -1890,6 +1894,45 @@ class ChatPanel(QWidget):
                 notifier.needs_you(title, body)
         except Exception:
             logger.debug("notification failed", exc_info=True)
+
+    def _notify_approval(self, tool_name: str, arguments: str, card) -> None:
+        """Tell someone who is away that a card waits, with Allow when it is safe to offer.
+
+        The notification shows the command and an Allow button only for
+        the commands ``allow_from_notification`` accepts, and only when
+        the user has turned that on in Settings. Otherwise it names the
+        kind of action, as before, and a click opens the app.
+        """
+        from polyglot_ai.ui.panels.inline_approval_card import (
+            allow_from_notification,
+            approval_summary,
+        )
+
+        notifier = self._app_notifier()
+        if notifier is None:
+            return
+        try:
+            may = getattr(notifier, "may_answer_outside", None)
+            command = allow_from_notification(tool_name, arguments) if may and may() else ""
+            if command:
+                notifier.needs_you(
+                    "Approval needed",
+                    f"Run command: {command}",
+                    action=("Allow", lambda: card.force_decision(True)),
+                )
+            else:
+                notifier.needs_you("Approval needed", approval_summary(tool_name, arguments))
+        except Exception:
+            logger.debug("notification failed", exc_info=True)
+
+    def _withdraw_notification(self) -> None:
+        """Take down a notification whose question has been answered."""
+        desktop = getattr(self.window(), "_desktop_notifier", None)
+        if desktop is not None:
+            try:
+                desktop.close()
+            except Exception:
+                logger.debug("could not withdraw the notification", exc_info=True)
 
     def _note_turn(self, streaming: bool, outcome: StreamOutcome | None) -> None:
         """Time a whole turn, and say when a long one ends while the user is away.
@@ -3141,7 +3184,7 @@ class ChatPanel(QWidget):
         # the existing italic-gray tool-status label aesthetic so it
         # blends into the conversation instead of breaking it up with
         # a popup.
-        from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard, approval_summary
+        from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
@@ -3170,6 +3213,9 @@ class ChatPanel(QWidget):
                 future.set_result(approved)
 
         row.decided.connect(_on_decided)
+        # Answered (here, from the notification, or by Stop): a notification
+        # still offering Allow for it must not stay up.
+        row.decided.connect(lambda _approved: self._withdraw_notification())
         self._message_layout.addWidget(row)
         self._scroll_to_bottom()
         # Nothing runs until the user answers, so say whose turn it is
@@ -3179,7 +3225,7 @@ class ChatPanel(QWidget):
         self._set_agent_status("Waiting for your approval", waiting_on_user=True)
         # The run stands still until this is answered: someone who has
         # moved to another window is told, or it waits unseen.
-        self._notify_needs_you("Approval needed", approval_summary(tool_name, arguments))
+        self._notify_approval(tool_name, arguments, row)
         try:
             return await future
         finally:

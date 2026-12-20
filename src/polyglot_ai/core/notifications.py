@@ -72,6 +72,9 @@ class Notification:
     # in addition to (or instead of) the in-app toast. The Notifier sets
     # this flag based on window focus — UI doesn't have to know.
     prefer_os: bool = False
+    #: ``(label, callback)``: a button on the notification outside the
+    #: window that answers it there (Allow, for an approval).
+    action: tuple | None = None
 
 
 # Type aliases for the injected hooks. Both default to no-ops so the
@@ -124,16 +127,29 @@ class Notifier:
     # ── For the panels ──────────────────────────────────────────────
 
     def needs_you(
-        self, title: str, body: str, level: NotificationLevel = NotificationLevel.WARN
+        self,
+        title: str,
+        body: str,
+        level: NotificationLevel = NotificationLevel.WARN,
+        *,
+        action: tuple | None = None,
     ) -> bool:
         """Work has stopped to wait for the user. Said only when they are away.
 
-        Returns whether a notification was sent.
+        ``action`` is ``(label, callback)`` for a button that answers
+        from the notification itself. Returns whether a notification
+        was sent.
         """
         if not self._enabled() or self._window_focused():
             return False
-        self._deliver(Notification(title=title, body=body, level=level, prefer_os=True))
+        self._deliver(
+            Notification(title=title, body=body, level=level, prefer_os=True, action=action)
+        )
         return True
+
+    def may_answer_outside(self) -> bool:
+        """May an approval be shown, and allowed, in the notification itself?"""
+        return self._settings.get("notifications.approve_from_notification") is True
 
     def turn_finished(
         self,

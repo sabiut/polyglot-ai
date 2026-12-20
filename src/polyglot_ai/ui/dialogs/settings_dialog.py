@@ -911,6 +911,18 @@ class SettingsDialog(QDialog):
             "Notify when a response takes longer than:", self._notify_long_response_secs
         )
 
+        self._approve_from_notification = QCheckBox("Allow commands from the notification")
+        self._approve_from_notification.setStyleSheet(_CHECKBOX_STYLE)
+        self._approve_from_notification.setChecked(
+            self._settings.get("notifications.approve_from_notification") is True
+        )
+        self._approve_from_notification.setToolTip(
+            "On Linux, offer Allow for specific test commands such as make test "
+            "in the project root. These commands may run project code and appear "
+            "on the lock screen. Other approvals stay in the app."
+        )
+        notif_form.addRow("", self._approve_from_notification)
+
         layout.addWidget(notif_card)
         layout.addStretch()
         return page
@@ -2180,6 +2192,10 @@ class SettingsDialog(QDialog):
         await self._settings.set("terminal.shell", self._shell_path.text())
         await self._settings.set("terminal.font_size", self._term_font_size.value())
         await self._settings.set("notifications.enabled", self._notifications_enabled.isChecked())
+        await self._settings.set(
+            "notifications.approve_from_notification",
+            self._approve_from_notification.isChecked(),
+        )
         await self._settings.set(
             "notifications.ai_long_response_seconds", self._notify_long_response_secs.value()
         )

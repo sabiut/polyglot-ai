@@ -25,6 +25,43 @@ class TestApprovalCard:
         assert tc.get("accent_warning") in card._label.styleSheet()
         assert tc.get("accent_warning") in card.styleSheet()  # edge colour
 
+    def test_card_fits_a_narrow_chat_so_its_buttons_stay_in_view(self, qtbot):
+        """The chat has no sideways scrolling: a card wider than it loses Approve."""
+        card = InlineApprovalCard("shell_exec", '{"command": "rm -rf build"}')
+        qtbot.addWidget(card)
+        buttons = [card._details_btn, card._reject_btn, card._approve_btn]
+        needed = sum(button.sizeHint().width() for button in buttons)
+        hint = card._hint.fontMetrics().horizontalAdvance(card._hint.text())
+
+        # The long warning wraps, so only the buttons set the narrowest width.
+        assert card._hint.wordWrap() and card._label.wordWrap()
+        narrow = card.minimumSizeHint().width()
+        assert narrow < needed + hint
+
+        card.resize(narrow, 400)
+        card.show()
+        qtbot.waitExposed(card)
+        for button in buttons:
+            assert button.isVisibleTo(card)
+            assert button.geometry().right() <= card.width()
+
+    def test_a_command_with_nowhere_to_wrap_scrolls_inside_the_card(self, qtbot):
+        import json
+
+        url = "https://example.com/" + "a" * 300
+        card = InlineApprovalCard("shell_exec", json.dumps({"command": f"curl {url}"}))
+        qtbot.addWidget(card)
+
+        # Shown whole, in a box that scrolls: the card is no wider for it.
+        assert card._detail.text() == f"curl {url}"
+        assert card._detail_scroll is not None
+        one_line = card._detail.fontMetrics().horizontalAdvance(url)
+        assert card.minimumSizeHint().width() < one_line / 2
+
+        ordinary = InlineApprovalCard("shell_exec", '{"command": "ls -la src"}')
+        qtbot.addWidget(ordinary)
+        assert ordinary._detail_scroll is None
+
     def test_file_tool_shows_path_detail(self, qtbot):
         card = InlineApprovalCard("file_write", '{"path": "src/app.py", "content": "x"}')
         qtbot.addWidget(card)
@@ -86,3 +123,25 @@ class TestToolActivityLine:
         html, failed = format_tool_activity("Read file", "{not json", "contents")
         assert html == "✓ Read file"
         assert not failed
+
+
+def test_short_but_wide_argument_scrolls_without_moving_approval_buttons(qtbot):
+    import json
+
+    command = "echo " + "W" * 56
+    card = InlineApprovalCard("shell_exec", json.dumps({"command": command}))
+    qtbot.addWidget(card)
+    ordinary = InlineApprovalCard("shell_exec", '{"command":"echo test"}')
+    qtbot.addWidget(ordinary)
+    width = max(320, ordinary.minimumSizeHint().width())
+    card.resize(width, 300)
+    card.show()
+    qtbot.waitExposed(card)
+    assert card.width() == width
+    assert card._detail.text() == command
+    assert card._approve_btn.geometry().right() < width
+    if card._detail.minimumSizeHint().width() > width:
+        assert card._detail_scroll.horizontalScrollBar().maximum() > 0
+    card.resize(card._detail.minimumSizeHint().width() + 100, 300)
+    if card._detail_scroll:
+        qtbot.waitUntil(lambda: card._detail_scroll.horizontalScrollBar().maximum() == 0)

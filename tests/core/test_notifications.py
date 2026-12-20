@@ -215,6 +215,26 @@ def test_waiting_work_is_not_said_to_a_user_who_is_looking(harness):
     assert capture.received == []
 
 
+def test_waiting_work_can_carry_a_button(harness):
+    _bus, _settings, notifier, capture, _state = harness
+    allow = ("Allow", lambda: None)
+
+    notifier.needs_you("Approval needed", "Run command: make test", action=allow)
+    notifier.needs_you("Approval needed", "Write file")
+
+    assert [sent.action for sent in capture.received] == [allow, None]
+
+
+@pytest.mark.parametrize(
+    ("stored", "may"),
+    [(None, False), (True, True), (False, False), ("false", False)],
+    ids=["never-set", "on", "off", "invalid"],
+)
+def test_answering_from_a_notification_requires_explicit_opt_in(stored, may):
+    settings = _StubSettings(**{"notifications.approve_from_notification": stored})
+    assert Notifier(EventBus(), settings).may_answer_outside() is may
+
+
 def test_good_news_keeps_its_level(harness):
     _bus, _settings, notifier, capture, _state = harness
     notifier.needs_you("Review loop approved", "after 2 rounds", NotificationLevel.SUCCESS)

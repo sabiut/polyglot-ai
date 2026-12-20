@@ -30,6 +30,8 @@ PATH = "/org/freedesktop/Notifications"
 #: The app's desktop entry: how the desktop finds its name, icon and window.
 DESKTOP_ENTRY = "polyglot-ai"
 BODY_CHARS = 240
+#: The key of the button that answers a notification where it is shown.
+ANSWER_ACTION = "answer"
 
 try:  # QtDBus is missing from some builds; the tray is the fallback.
     from PyQt6.QtDBus import (
@@ -104,8 +106,10 @@ class DesktopNotifier(QObject):
         self._bus = bus
         self._last_id = 0
         self._pending = False
-        self._queued: tuple[str, str] | None = None
+        self._queued: tuple | None = None
         self._withdraw_pending = False
+        #: What the shown notification's button does, if it has one.
+        self._answer = None
         if tray is not None:
             tray.messageClicked.connect(self.activated)
         if bus is not None:
@@ -119,15 +123,56 @@ class DesktopNotifier(QObject):
     def available(self) -> bool:
         return self._bus is not None or self._tray is not None
 
-    def show(self, title: str, body: str) -> None:
+    def show(self, title: str, body: str, action: tuple | None = None) -> None:
+        """Show a notification; ``action`` is ``(label, callback)`` for a button on it.
+
+        The tray's message has no buttons: there a click only opens the app.
+        """
         body = one_line(body)
         if self._bus is None:
-            self._show_in_tray(title, body)
+            self._show_in_tray(title, body, action)
             return
         # Wait for the replacement ID before posting the latest request.
         if self._pending:
-            self._queued = (title, body)
+            self._queued = (title, body, action)
             return
+        if action is not None or self._answer is not None:
+            # A button answers what its notification says. Replaced in
+            # place, a notification keeps its id, so a click meant for the
+            # old text would be taken for the new one: the old one is
+            # withdrawn and the new one gets an id of its own.
+            self._withdraw()
+        if action is not None:
+            # A running notification service need not support buttons.
+            # Ask before sending any command, without blocking the UI.
+            query = QDBusMessage.createMethodCall(SERVICE, PATH, SERVICE, "GetCapabilities")
+            watcher = QDBusPendingCallWatcher(self._bus.asyncCall(query), self)
+            self._pending = True
+            watcher.finished.connect(lambda done: self._capabilities(done, title, body, action))
+            return
+        self._post(title, body, None)
+
+    def _capabilities(self, watcher, title: str, body: str, action: tuple) -> None:
+        self._pending = False
+        queued, self._queued = self._queued, None
+        withdrawn, self._withdraw_pending = self._withdraw_pending, False
+        reply = QDBusPendingReply(watcher)
+        watcher.deleteLater()
+        if queued:
+            self.show(*queued)
+            return
+        if withdrawn:
+            return
+        capabilities = None if reply.isError() else reply.argumentAt(0)
+        if isinstance(capabilities, list) and "actions" in capabilities:
+            self._post(title, body, action)
+        else:
+            self._post(title, "Run command", None)
+
+    def _post(self, title: str, body: str, action: tuple | None) -> None:
+        actions = ["default", "Open Polyglot AI"]
+        if action is not None:
+            actions += [ANSWER_ACTION, str(action[0])]
         message = QDBusMessage.createMethodCall(SERVICE, PATH, SERVICE, "Notify")
         message.setArguments(
             [
@@ -137,7 +182,7 @@ class DesktopNotifier(QObject):
                 title,
                 # The service reads the body as simple markup.
                 html.escape(body, quote=False),
-                _strings(["default", "Open Polyglot AI"]),
+                _strings(actions),
                 {"desktop-entry": DESKTOP_ENTRY},
                 -1,
             ]
@@ -146,7 +191,7 @@ class DesktopNotifier(QObject):
         # must not freeze the chat.
         watcher = QDBusPendingCallWatcher(self._bus.asyncCall(message), self)
         self._pending = True
-        watcher.finished.connect(lambda done, t=title, b=body: self._sent(done, t, b))
+        watcher.finished.connect(lambda done, t=title, b=body, a=action: self._sent(done, t, b, a))
 
     def close(self) -> None:
         """Withdraw the notification: the user is back and has seen it."""
@@ -155,6 +200,7 @@ class DesktopNotifier(QObject):
         self._withdraw()
 
     def _withdraw(self) -> None:
+        self._answer = None  # nothing is shown that it could answer
         if self._bus is None or not self._last_id:
             return
         message = QDBusMessage.createMethodCall(SERVICE, PATH, SERVICE, "CloseNotification")
@@ -164,7 +210,7 @@ class DesktopNotifier(QObject):
 
     # ── Internals ──
 
-    def _sent(self, watcher, title: str, body: str) -> None:
+    def _sent(self, watcher, title: str, body: str, action: tuple | None = None) -> None:
         self._pending = False
         queued, self._queued = self._queued, None
         withdrawn, self._withdraw_pending = self._withdraw_pending, False
@@ -176,18 +222,22 @@ class DesktopNotifier(QObject):
             logger.info("Desktop notifications unavailable: %s", reply.error().message())
             self._bus = None
             if queued or not withdrawn:
-                self._show_in_tray(*(queued or (title, body)))
+                self._show_in_tray(*(queued or (title, body, action)))
             return
         try:
             self._last_id = int(reply.argumentAt(0) or 0)
         except (TypeError, ValueError):
             self._last_id = 0
+        self._answer = action[1] if action is not None and self._last_id else None
         if withdrawn:
             self._withdraw()
         if queued:
             self.show(*queued)
 
-    def _show_in_tray(self, title: str, body: str) -> None:
+    def _show_in_tray(self, title: str, body: str, action: tuple | None = None) -> None:
+        # The tray cannot answer an approval. Never forward its command.
+        if action is not None:
+            body = "Run command"
         if self._tray is None:
             return
         try:
@@ -210,7 +260,18 @@ class DesktopNotifier(QObject):
     def _on_action(self, message) -> None:
         arguments = message.arguments()
         # Every app hears every notification's clicks: only ours counts.
-        if arguments and self._last_id and arguments[0] == self._last_id:
-            self._last_id = 0
-            self.close()
+        if not (arguments and self._last_id and arguments[0] == self._last_id):
+            return
+        key = str(arguments[1]) if len(arguments) > 1 else "default"
+        answer = self._answer
+        self._last_id = 0
+        self.close()
+        if key == ANSWER_ACTION:
+            # Answered where it was shown: the window stays where it is.
+            if answer is not None:
+                try:
+                    answer()
+                except Exception:
+                    logger.exception("answering from the notification failed")
+        elif key == "default":
             self.activated.emit()

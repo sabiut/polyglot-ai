@@ -59,7 +59,10 @@ def _describe(tool_name: str, args: dict) -> tuple[str, str, str]:
         recursive = args.get("recursive", False)
         return "FILE", "Delete directory (recursive)" if recursive else "Delete directory", path
     if tool_name == "shell_exec":
-        return "SHELL", "Run command", args.get("command", "")
+        command = args.get("command", "")
+        if args.get("workdir"):
+            command = f"Working directory: {args['workdir']}\nCommand: {command}"
+        return "SHELL", "Run command", command
     if tool_name == "git_commit":
         return "GIT", "Commit", args.get("message", "")
     if tool_name == "aws_cli":
@@ -133,6 +136,38 @@ def approval_summary(tool_name: str, arguments: str) -> str:
     if kind == "SQL":
         return "Query database" if tool_name == "db_query" else "Run SQL"
     return title
+
+
+# Only literal invocations. Never put arbitrary model-supplied arguments,
+# paths, credentials or shell syntax on a desktop or lock screen.
+_NOTIFICATION_COMMANDS = frozenset(
+    {
+        "make test",
+        "npm test",
+        "cargo test",
+        "go test ./...",
+        "pytest",
+        "pytest -q",
+        "python -m pytest",
+        "python -m pytest -q",
+    }
+)
+
+
+def allow_from_notification(tool_name: str, arguments: str) -> str:
+    """Return an eligible project-root test command, or require the in-app card."""
+    if tool_name != "shell_exec":
+        return ""
+    try:
+        args = json.loads(arguments)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(args, dict) or args.keys() - {"command", "workdir", "timeout"}:
+        return ""
+    if args.get("workdir") not in (None, ""):
+        return ""
+    command = args.get("command")
+    return command if isinstance(command, str) and command in _NOTIFICATION_COMMANDS else ""
 
 
 #: Zero-width and bidirectional-override characters: invisible, but they
@@ -303,6 +338,11 @@ class InlineApprovalCard(QFrame):
             f"color: {title_colour}; font-size: {tc.FONT_MD}px; font-weight: 600; "
             "background: transparent;"
         )
+        # The chat has no sideways scrolling, so the card must fit a
+        # narrow chat: the title and the hint wrap, and only the buttons
+        # set how narrow the card can get.
+        self._label.setWordWrap(True)
+        self._label.setMinimumWidth(0)
         head.addWidget(self._label, 1)
         outer.addLayout(head)
 
@@ -317,22 +357,6 @@ class InlineApprovalCard(QFrame):
         )
         self._detail.setWordWrap(True)
         self._detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._detail_scroll = None
-        if shown.count("\n") >= 6 or len(shown) > 600:
-            # Long SQL / manifests scroll inside the card instead of
-            # pushing the buttons off-screen.
-            from PyQt6.QtWidgets import QScrollArea
-
-            self._detail_scroll = QScrollArea()
-            self._detail_scroll.setWidgetResizable(True)
-            self._detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
-            self._detail_scroll.setFixedHeight(180)
-            self._detail_scroll.setWidget(self._detail)
-            outer.addWidget(self._detail_scroll)
-        else:
-            self._detail.setVisible(bool(detail))
-            outer.addWidget(self._detail)
-
         # ── Footer: hint + buttons ──
         foot = QHBoxLayout()
         foot.setContentsMargins(0, 2, 0, 0)
@@ -348,6 +372,8 @@ class InlineApprovalCard(QFrame):
             f"color: {tc.get('accent_warning') if self._dangerous else tc.get('text_muted')}; "
             f"font-size: {tc.FONT_XS}px; background: transparent;"
         )
+        self._hint.setWordWrap(True)
+        self._hint.setMinimumWidth(0)
         foot.addWidget(self._hint, 1)
 
         btn_style = (
@@ -398,6 +424,24 @@ class InlineApprovalCard(QFrame):
         self._approve_btn.clicked.connect(lambda: self._finalise(True))
         foot.addWidget(self._approve_btn)
         outer.addLayout(foot)
+        # Compare Qt's actual minimum widths (including styled fonts and
+        # padding). The detail must never make the card wider than its controls.
+        # QScrollArea only shows scroll bars when the viewport needs them.
+        self._detail_scroll = None
+        self._detail.ensurePolished()
+        long_text = shown.count("\n") >= 6 or len(shown) > 600
+        if long_text or self._detail.minimumSizeHint().width() > foot.minimumSize().width():
+            from PyQt6.QtWidgets import QScrollArea
+
+            self._detail_scroll = QScrollArea()
+            self._detail_scroll.setWidgetResizable(True)
+            self._detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self._detail_scroll.setFixedHeight(180 if long_text else 76)
+            self._detail_scroll.setWidget(self._detail)
+            outer.insertWidget(1, self._detail_scroll)
+        else:
+            self._detail.setVisible(bool(detail))
+            outer.insertWidget(1, self._detail)
 
     def _apply_frame(self, edge_colour: str, *, muted: bool = False) -> None:
         bg = tc.get("bg_surface") if muted else tc.get("bg_card")
