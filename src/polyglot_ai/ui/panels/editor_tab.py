@@ -473,6 +473,12 @@ class EditorTab(QWidget):
 
         lexer_cls = LEXER_MAP.get(suffix)
         if lexer_cls is None:
+            # Plain text: drop any lexer a previous path left behind.
+            if self._editor.lexer() is not None:
+                self._editor.setLexer(None)
+                # Clearing the lexer resets every style, the margins included.
+                self._editor.setMarginsBackgroundColor(QColor(tc.get("bg_surface")))
+                self._editor.setMarginsForegroundColor(QColor(tc.get("text_tertiary")))
             return
 
         lexer = lexer_cls(self._editor)
@@ -619,9 +625,12 @@ class EditorTab(QWidget):
         return self._file_path
 
     @file_path.setter
-    def file_path(self, path: Path) -> None:
+    def file_path(self, path: Path | None) -> None:
+        # None puts an untitled tab back after a failed Save As; the
+        # lexer follows the path either way, so a restored tab keeps
+        # its old highlighting rather than the attempted file's.
         self._file_path = path
-        self._setup_lexer(path.suffix.lower())
+        self._setup_lexer(path.suffix.lower() if path is not None else "")
 
     @property
     def is_modified(self) -> bool:

@@ -96,7 +96,9 @@ class EditorPanel(QTabWidget):
             }}
         """)
 
-        self._open_tabs: dict[str, int] = {}  # abs path -> tab index
+        # abs path -> tab widget. Widgets, not indices: tabs are movable,
+        # and a dragged tab would leave an index pointing at another file.
+        self._open_tabs: dict[str, QWidget] = {}
 
         # Placeholder when no files are open
         self._placeholder = QWidget()
@@ -127,8 +129,9 @@ class EditorPanel(QTabWidget):
         abs_path = str(path.resolve())
 
         # Switch to existing tab if already open
-        if abs_path in self._open_tabs:
-            self.setCurrentIndex(self._open_tabs[abs_path])
+        existing = self._tab_index(abs_path)
+        if existing >= 0:
+            self.setCurrentIndex(existing)
             return
 
         suffix = path.suffix.lower()
@@ -155,7 +158,7 @@ class EditorPanel(QTabWidget):
         self._remove_placeholder()
         index = self.addTab(tab, path.name)
         self.setCurrentIndex(index)
-        self._open_tabs[abs_path] = index
+        self._open_tabs[abs_path] = tab
 
         # Track modification state for editable tabs
         if isinstance(tab, EditorTab):
@@ -268,8 +271,8 @@ class EditorPanel(QTabWidget):
         unsaved edits is left alone — clobbering the user's work is
         worse than a stale view.
         """
-        idx = self._open_tabs.get(str(Path(path).resolve()))
-        if idx is None:
+        idx = self._tab_index(str(Path(path).resolve()))
+        if idx < 0:
             return False
         tab = self.widget(idx)
         if not hasattr(tab, "load") or getattr(tab, "is_modified", False):
@@ -337,18 +340,35 @@ class EditorPanel(QTabWidget):
         )
 
     def _save_as(self, tab: EditorTab) -> bool:
+        """Ask for a destination and save ``tab`` there. False if cancelled or failed.
+
+        A failed write is reported and the tab keeps its previous path,
+        so the next Save asks for a destination again. A destination
+        already open in another tab is refused: two tabs writing one
+        file would overwrite each other's edits.
+        """
         file_path, _ = QFileDialog.getSaveFileName(self, "Save File", "", "All Files (*)")
         if not file_path:
             return False
         path = Path(file_path)
+        if self._other_tab_owning(path, tab) is not None:
+            QMessageBox.warning(
+                self,
+                "File already open",
+                f"{path.name} is already open in another tab, so it was not saved here.\n\n"
+                "Close that tab first, or choose another name.",
+            )
+            return False
+        previous = tab.file_path
         tab.file_path = path
-        if tab.save():
-            idx = self.indexOf(tab)
-            self.setTabText(idx, path.name)
-            self._open_tabs[str(path.resolve())] = idx
-            self._emit_saved(tab)
-            return True
-        return False
+        if not tab.save():
+            self._report_save_failures([tab])
+            tab.file_path = previous
+            return False
+        self._refresh_tab_map()
+        self._update_tab_title(self.indexOf(tab))
+        self._emit_saved(tab)
+        return True
 
     def close_tab(self, index: int) -> None:
         """Close tab at index, prompting to save if modified."""
@@ -356,7 +376,8 @@ class EditorPanel(QTabWidget):
         if widget is self._placeholder:
             return
 
-        if isinstance(widget, EditorTab) and widget.is_modified:
+        # Any editable tab (code or Markdown) gets the prompt.
+        if hasattr(widget, "save") and getattr(widget, "is_modified", False):
             name = self.tabText(index).rstrip(" *")
             reply = QMessageBox.question(
                 self,
@@ -372,10 +393,6 @@ class EditorPanel(QTabWidget):
                 self.setCurrentIndex(index)
                 if not self.save_current():
                     return
-
-        # Remove from tracking
-        if isinstance(widget, EditorTab) and widget.file_path:
-            self._open_tabs.pop(str(widget.file_path.resolve()), None)
 
         self.removeTab(index)
         widget.deleteLater()
@@ -395,7 +412,38 @@ class EditorPanel(QTabWidget):
         for i in range(self.count()):
             tab = self.widget(i)
             if hasattr(tab, "file_path") and tab.file_path:
-                self._open_tabs[str(tab.file_path.resolve())] = i
+                self._open_tabs[str(tab.file_path.resolve())] = tab
+
+    def _other_tab_owning(self, path: Path, tab: QWidget) -> QWidget | None:
+        """Another open tab showing ``path``, or None.
+
+        The resolved path catches symlinks. An existing destination is
+        also compared by file identity (device and inode), so a hard
+        link to an open file counts as that file.
+        """
+        owner = self._open_tabs.get(str(path.resolve()))
+        if owner is not None and owner is not tab and self.indexOf(owner) >= 0:
+            return owner
+        try:
+            target = path.stat()
+        except OSError:
+            return None  # a new file can't be open elsewhere
+        for other in self._open_tabs.values():
+            other_path = getattr(other, "file_path", None)
+            if other is tab or other_path is None or self.indexOf(other) < 0:
+                continue
+            try:
+                st = other_path.stat()
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino):
+                return other
+        return None
+
+    def _tab_index(self, abs_path: str) -> int:
+        """Current index of the tab showing ``abs_path``, or -1."""
+        widget = self._open_tabs.get(abs_path)
+        return -1 if widget is None else self.indexOf(widget)
 
     def get_current_tab(self) -> QWidget | None:
         """Return current tab (EditorTab, DocumentTab, PreviewTab, or None)."""
