@@ -23,6 +23,23 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.39" date="2026-12-20">
+      <description>
+        <p>Screenshots and files in the review loop. Paste or drop
+        them with the task, or with your answer to a paused loop:
+        text files become part of the task, and images go to the
+        builder and to the reviewer every round. When a model can't
+        see images, the chat says so.</p>
+        <p>Allow once from the notification, now on by default. The
+        notification names the project and asks whether to run the
+        command. Besides the built-in test commands, you can list
+        commands of your own for each project in Settings; each must
+        match exactly.</p>
+        <p>Fixes: every Settings page now scrolls instead of drawing
+        its fields cut in half, and closing the app while it is still
+        starting no longer prints errors.</p>
+      </description>
+    </release>
     <release version="0.18.38" date="2026-12-20">
       <description>
         <p>A list of commands. Type / in the chat input and the
