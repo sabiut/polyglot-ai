@@ -38,7 +38,10 @@ event loop starts (see ``startup/services.py``).
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+from pathlib import Path
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -82,6 +85,51 @@ class Notification:
 # delivery callback.
 DeliveryFn = Callable[[Notification], None]
 WindowFocusedFn = Callable[[], bool]
+
+
+#: The longest command a notification shows whole (its body holds 240 characters).
+ALLOWED_COMMAND_CHARS = 200
+
+
+def command_settings_key(project_root) -> str | None:
+    """Scope custom commands to the canonical project, never to a global fallback."""
+    if not project_root:
+        return None
+    try:
+        root = Path(project_root).resolve(strict=True)
+        if not root.is_dir():
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(root))).hexdigest()
+    return f"notifications.allowed_commands.{digest}"
+
+
+def clean_allowed_commands(value) -> tuple[str, ...]:
+    """The user's list of commands to allow from a notification, made safe to match.
+
+    Each entry is one command exactly as the AI runs it: one line, at
+    most ``ALLOWED_COMMAND_CHARS`` long, with no control or invisible
+    characters (a notification must show what will run, character for
+    character). Anything else, and anything that isn't a list of
+    strings, is dropped; duplicates are kept once.
+    """
+    if not isinstance(value, (list, tuple)):
+        return ()
+    kept: list[str] = []
+    for entry in value:
+        if not isinstance(entry, str):
+            continue
+        command = entry.strip(" ")
+        if (
+            command
+            and len(command) <= ALLOWED_COMMAND_CHARS
+            and command.isprintable()  # no tabs, newlines, escapes or zero-width marks
+            and " ".join(command.split()) == command  # desktop_notify.one_line
+            and command not in kept
+        ):
+            kept.append(command)
+    return tuple(kept)
 
 
 class Notifier:
@@ -147,8 +195,15 @@ class Notifier:
         )
         return True
 
+    def commands_answered_outside(self, project_root) -> tuple[str, ...]:
+        """The user's own commands that a notification may offer to Allow."""
+        key = command_settings_key(project_root)
+        return clean_allowed_commands(self._settings.get(key)) if key else ()
+
     def may_answer_outside(self) -> bool:
         """May an approval be shown, and allowed, in the notification itself?"""
+        # SettingsManager supplies the default for an absent key. A stored
+        # null or any other malformed value must not enable approval.
         return self._settings.get("notifications.approve_from_notification") is True
 
     def turn_finished(

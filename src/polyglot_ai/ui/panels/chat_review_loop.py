@@ -53,6 +53,8 @@ from polyglot_ai.core.review.loop import (
     DEPTH_TOOL_ROUNDS,
     LIMIT_KINDS,
     MAX_ROUNDS,
+    MAX_LOOP_IMAGES,
+    MAX_LOOP_BYTES,
     RESUMABLE,
     LoopConfig,
     LoopState,
@@ -215,8 +217,18 @@ def parse_loop_command(arg: str) -> tuple[str, dict]:
     return task, overrides
 
 
-def start_loop(panel: "ChatPanel", task: str, overrides: dict | None = None) -> bool:
-    """Start a loop on ``task``. False, with a message, when it can't start."""
+def start_loop(
+    panel: "ChatPanel",
+    task: str,
+    overrides: dict | None = None,
+    *,
+    attachments: tuple[str, list] | None = None,
+) -> bool:
+    """Start a loop on ``task``. False, with a message, when it can't start.
+
+    ``attachments`` is ``(text, images)`` from the chat input: text files
+    pasted in (added to the task) and images (``Attachment``).
+    """
     from polyglot_ai.core.ai.models import Conversation
 
     task = (task or "").strip()
@@ -283,13 +295,22 @@ def start_loop(panel: "ChatPanel", task: str, overrides: dict | None = None) -> 
     ):
         panel._add_system_message("The review loop was not started.")
         return False
+    extra, images = attachments or ("", [])
+    try:
+        records = _image_records(images, answer=-1)
+    except ImageUnavailable as error:
+        panel._add_system_message(str(error))
+        return False
     if panel._current_conversation and panel._current_conversation.messages:
         panel._new_conversation()
         panel._welcome.hide()
     if panel._current_conversation is None:
         panel._current_conversation = Conversation(model=builder.full_id)
         panel._persisted_message_count = 0
-    state = LoopState(config=config, task=task)
+    state = LoopState(config=config, task=task + extra)
+    state.images = records
+    if images:
+        state.task += "\n\nAttached: " + ", ".join(image.filename for image in images)
     state.builder_id, state.reviewer_id = builder.full_id, reviewer.full_id
     state.project_key = project_key
     state.project_name = Path(panel._get_project_root()).name
@@ -300,6 +321,7 @@ def start_loop(panel: "ChatPanel", task: str, overrides: dict | None = None) -> 
         state.audit = True
         state.phase = Phase.REVIEW.value
         state.config.max_rounds = min(MAX_ROUNDS, state.config.max_rounds + 1)
+    say_who_sees_images(panel, state, len(state.images))
     if model_resolver.family_of(builder.full_id) == model_resolver.family_of(reviewer.full_id):
         panel._add_system_message(
             "The builder and the reviewer are from the same family. A model reviewing its own "
@@ -441,6 +463,7 @@ def resume_loop(
     more: bool = False,
     answer: str = "",
     refresh: bool = False,
+    attachments: tuple[str, list] | None = None,
 ) -> bool:
     if (
         panel._streaming
@@ -474,6 +497,14 @@ def resume_loop(
     # (now stale) loop attached to it.
     if state is not panel._saved_loop or panel._streaming or panel._workflow_running:
         return False
+    if not _ready_to_resume(panel, state):
+        return False
+    extra, images = attachments or ("", [])
+    try:
+        added = _image_records(images, answer=len(state.answers), previous=state.images)
+    except ImageUnavailable as error:
+        panel._add_system_message(str(error))
+        return False
     if state.stop == Stop.DISAGREEMENT:
         rule_on_dispute(state, builder_is_right=ruling)
         _, why = decide_after_review(state)
@@ -494,10 +525,200 @@ def resume_loop(
     if refresh:
         state.pending_tree = ""
     if answer:
-        state.answers.append(answer)
+        if added:
+            extra += "\n\nAttached: " + ", ".join(image["filename"] for image in added)
+        state.answers.append(answer + extra)
+        state.images += added
         state.waiting_for_user = False
+        say_who_sees_images(panel, state, len(added))
     _launch(panel, state, resuming=state.phase_started)
     return True
+
+
+class ImageUnavailable(ValueError):
+    """A screenshot cannot be safely included in a request."""
+
+
+def _image_records(images, *, answer: int, previous=()) -> list[dict]:
+    from polyglot_ai.ui.panels.chat_attachments import checked_image
+
+    records = []
+    total = sum(item["size"] for item in previous)
+    for image in images or ():
+        record = dict(
+            path=image.path,
+            filename=image.filename,
+            mime_type=image.mime_type,
+            size=image.size,
+            answer=answer,
+        )
+        checked = checked_image(record)
+        if checked is None or not image.filename.isprintable():
+            raise ImageUnavailable(
+                f"Cannot attach {image.filename}. Choose a valid PNG, JPEG, WebP or GIF up to 10 MiB and 24 megapixels."
+            )
+        total += checked.size
+        if len(records) + len(previous) >= MAX_LOOP_IMAGES or total > MAX_LOOP_BYTES:
+            raise ImageUnavailable("A review loop accepts up to 8 images and 24 MiB in total.")
+        record.update(size=checked.size, sha256=hashlib.sha256(checked.image_data).hexdigest())
+        records.append(record)
+    return records
+
+
+def _read_images(state):
+    """Keep each verified file paired with its original task or answer."""
+    from polyglot_ai.ui.panels.chat_attachments import checked_image
+
+    result = []
+    total = 0
+    if len(state.images) > MAX_LOOP_IMAGES:
+        raise ImageUnavailable("Too many saved images. Start a new loop with up to 8 images.")
+    for record in state.images:
+        image = checked_image(record)
+        if image:
+            total += image.size
+            if total > MAX_LOOP_BYTES:
+                raise ImageUnavailable("Saved images exceed 24 MiB. Start a new loop.")
+        result.append(image)
+    return result
+
+
+def _warning(state, images):
+    missing = [r["filename"] for r, img in zip(state.images, images) if img is None]
+    if not missing:
+        return ""
+    warning = "Visual evidence unavailable: " + ", ".join(missing) + "."
+    if state.stop is None or state.stop in RESUMABLE or state.stop == Stop.AUDIT:
+        warning += (
+            " Attach the original images in this order and click Reattach images before continuing."
+        )
+    return warning
+
+
+def loop_images(state: LoopState, answer: int | None = None) -> list:
+    images = _read_images(state)
+    warning = _warning(state, images)
+    if warning:
+        raise ImageUnavailable(warning)
+    return [img for r, img in zip(state.images, images) if answer is None or r["answer"] == answer]
+
+
+def _bind_images(panel, state):
+    """Restore the builder's user messages, excluding app-generated continuations."""
+    if not state.images:
+        return
+    images = _read_images(state)
+    state.image_warning = _warning(state, images)
+    conversation = panel._current_conversation
+    if conversation:
+        messages = (
+            m
+            for m in conversation.messages
+            if m.role == "user" and m.origin != "app" and m.task_id == state.store
+        )
+        for index, message in enumerate(messages, -1):
+            message.attachments = [
+                img
+                for record, img in zip(state.images, images)
+                if record["answer"] == index and img is not None
+            ] or None
+
+
+def _reattach(panel, state):
+    """Replace missing copies without sending a new answer or changing the task."""
+    if (
+        panel._saved_loop is not state
+        or panel._workflow_running
+        or panel._streaming
+        or not matches_project(panel, state)
+    ):
+        return False
+    missing = [i for i, image in enumerate(_read_images(state)) if image is None]
+    _, images, _ = panel._compose_attachments("", panel._get_project_root())
+    if len(images) != len(missing) or len(images) != len(panel._attachments.pending):
+        panel._add_system_message(state.image_warning)
+        return False
+    updated = list(state.images)
+    try:
+        for index, image in zip(missing, images):
+            old = state.images[index]
+            (new,) = _image_records([image], answer=old["answer"])
+            if old.get("sha256") and new["sha256"] != old["sha256"]:
+                raise ImageUnavailable(f"Choose the original image for {old['filename']}.")
+            new["filename"] = old["filename"]
+            updated[index] = new
+        if sum(r["size"] for r in updated) > MAX_LOOP_BYTES:
+            raise ImageUnavailable("The images exceed the loop's 24 MiB limit.")
+    except ImageUnavailable as error:
+        panel._add_system_message(str(error))
+        return False
+    state.images = updated
+    _bind_images(panel, state)
+    panel._attachments.clear()
+    conversation = panel._current_conversation
+    if panel._db and conversation and conversation.id:
+        from polyglot_ai.core.async_utils import safe_task
+
+        safe_task(
+            panel._db.set_review_loop(conversation.id, state.to_json()), name="reattach_loop_images"
+        )
+    panel._add_system_message("Images restored. Continue the loop when ready.")
+    _show_end(panel, state)
+    return True
+
+
+def _ready_to_resume(panel, state):
+    _bind_images(panel, state)
+    if not state.image_warning:
+        return True
+    panel._add_system_message(state.image_warning)
+    _add_actions(panel, [("Reattach images", lambda: _reattach(panel, state))])
+    return False
+
+
+def say_who_sees_images(panel: "ChatPanel", state: LoopState, count: int) -> None:
+    """Say which of the two models can't see the images just attached.
+
+    The Claude and Google sign-ins run through a command-line tool that
+    takes text only, and some models read no images at all: without a
+    word, the builder would work as if it had seen the screenshot.
+    """
+    if not count:
+        return
+    from polyglot_ai.core.ai import model_catalog
+
+    blind = [
+        f"{role}, {model_name(panel, full_id)},"
+        for role, full_id in (
+            ("the builder", state.builder_id),
+            ("the reviewer", state.reviewer_id),
+        )
+        if not model_catalog.capabilities(full_id)["vision"]
+    ]
+    if not blind:
+        return
+    what = "The image" if count == 1 else f"The {count} images"
+    who = " and ".join(blind)
+    who = who[0].upper() + who[1:]
+    panel._add_system_message(
+        f"{who} can't see images: {what.lower()} reach{'es' if count == 1 else ''} "
+        f"{'neither model' if len(blind) == 2 else 'only the other model'}, and "
+        f"{'it gets' if len(blind) == 1 else 'they get'} the file name"
+        f"{'' if count == 1 else 's'} instead. Describe what matters in words too, or "
+        "choose models marked Vision in **Loop**."
+    )
+
+
+def _reviewer_images(state: LoopState, model_id: str, provider) -> list | None:
+    """Every image, for a reviewer that can see images; None for one that can't."""
+    if not state.images:
+        return None
+    from polyglot_ai.core.ai import model_catalog
+
+    images = loop_images(state)
+    if not model_catalog.capabilities(model_id, getattr(provider, "name", ""))["vision"]:
+        return None
+    return images or None
 
 
 def _launch(panel: "ChatPanel", state: LoopState, *, resuming: bool) -> None:
@@ -561,7 +782,7 @@ def ask_to_send(panel: "ChatPanel", names: str, *, from_commit: bool = False) ->
     )
     box.setText(
         f"Project {panel._get_project_root()}\nThe builder starts a fresh chat in Agent mode with your enabled tools and context. "
-        f"The reviewer receives your task, answers, check output, project reads and {scope}. "
+        f"The reviewer receives your task, answers, attached images, check output, project reads and {scope}. "
         "Concurrent edits may be included. API usage may incur charges."
     )
     box.setInformativeText(names)
@@ -590,9 +811,14 @@ async def restore(panel: "ChatPanel", conv_id: int) -> None:
         return
     try:
         state = LoopState.from_json(raw)
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError) as exc:
+        if "images" in str(exc):
+            panel._add_system_message(
+                "Saved screenshot records are invalid. Start a new review loop."
+            )
         logger.warning("review loop: ignoring an unreadable saved loop")
         return
+    _bind_images(panel, state)
     panel._saved_loop = state
     if state.stop is None and state.phase != Phase.DONE.value:
         # The app closed mid-loop.
@@ -787,6 +1013,9 @@ class ReviewLoop:
                     return
                 state.phase, state.fix_reason = Phase.FIX.value, outcome[1]
                 await self._save()
+        except ImageUnavailable as error:
+            state.image_warning = str(error)
+            state.finish(Stop.FAILED, "Visual verification paused.")
         except asyncio.CancelledError:
             state.finish(Stop.STOPPED)
         except Exception as error:
@@ -819,8 +1048,11 @@ class ReviewLoop:
         start = len(conversation.messages)
         if state.phase == Phase.BUILD.value and not resuming:
             panel._add_system_message(f"**Build** · {model_name(panel, state.builder_id)}")
+            images = loop_images(state, -1)
             conversation.messages.append(
-                Message(role="user", content=state.task, task_id=state.store)
+                Message(
+                    role="user", content=state.task, task_id=state.store, attachments=images or None
+                )
             )
             panel._add_message_widget("user", state.task)
         elif resuming:
@@ -832,8 +1064,14 @@ class ReviewLoop:
                 - 1
             )
             if state.answers and answers < len(state.answers):
+                images = loop_images(state, len(state.answers) - 1)
                 conversation.messages.append(
-                    Message(role="user", content=state.answers[-1], task_id=state.store)
+                    Message(
+                        role="user",
+                        content=state.answers[-1],
+                        task_id=state.store,
+                        attachments=images or None,
+                    )
                 )
                 panel._add_message_widget("user", state.answers[-1])
             else:
@@ -1111,6 +1349,7 @@ class ReviewLoop:
                 on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
                 result=result,
                 follow_up=lambda reply: evidence_request(reply, state.floor),
+                images=_reviewer_images(state, model_id, provider),
             )
         except ReviewerFailed as error:
             if error.kind in LIMIT_KINDS:
@@ -1282,8 +1521,11 @@ class ReviewLoop:
                 "lists what it finds. Nothing is changed until you choose what "
                 f"{model_name(panel, state.builder_id)} fixes."
             )
+            images = loop_images(state, -1)
             conversation.messages.append(
-                Message(role="user", content=state.task, task_id=state.store)
+                Message(
+                    role="user", content=state.task, task_id=state.store, attachments=images or None
+                )
             )
             panel._add_message_widget("user", state.task)
             await panel._persist_conversation()
@@ -1338,6 +1580,7 @@ class ReviewLoop:
                 on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
                 result=result,
                 follow_up=lambda reply: evidence_request(reply, state.floor),
+                images=_reviewer_images(state, model_id, provider),
             )
         except ReviewerFailed as error:
             if error.kind in LIMIT_KINDS:
@@ -1924,6 +2167,8 @@ def fix_chosen(panel: "ChatPanel", state: LoopState, chosen: list[str]) -> bool:
     # The dialog runs its own event loop: see ``resume_loop``.
     if state is not panel._saved_loop or panel._streaming or panel._workflow_running:
         return False
+    if not _ready_to_resume(panel, state):
+        return False
     to_fix = choose_findings(state, chosen)
     if not to_fix:
         return False
@@ -2127,6 +2372,17 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
     panel._add_system_message(report(state, names))
     actions = []
     stop = Stop(state.stop) if state.stop else None
+    if state.image_warning and (stop in RESUMABLE or stop == Stop.AUDIT):
+        from PyQt6.QtWidgets import QApplication
+
+        _add_actions(
+            panel,
+            [
+                ("Reattach images", lambda: _reattach(panel, state)),
+                ("Copy report", lambda: QApplication.clipboard().setText(report(state, names))),
+            ],
+        )
+        return
     if stop == Stop.AUDIT:
         _add_audit_choice(panel, state)
         return

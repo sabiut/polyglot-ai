@@ -1913,12 +1913,21 @@ class ChatPanel(QWidget):
             return
         try:
             may = getattr(notifier, "may_answer_outside", None)
-            command = allow_from_notification(tool_name, arguments) if may and may() else ""
+            root = self._get_project_root()
+            own = getattr(notifier, "commands_answered_outside", None)
+            command = (
+                allow_from_notification(tool_name, arguments, own(root) if own and root else ())
+                if may and may()
+                else ""
+            )
             if command:
+                # Laid out like the question it is: which project, the
+                # command whole, and a button that answers this once.
+                title = f"{Path(root).name} · Approval needed" if root else "Approval needed"
                 notifier.needs_you(
-                    "Approval needed",
-                    f"Run command: {command}",
-                    action=("Allow", lambda: card.force_decision(True)),
+                    title,
+                    f"Allow the AI to run {command}?",
+                    action=("Allow once", lambda: card.force_decision(True)),
                 )
             else:
                 notifier.needs_you("Approval needed", approval_summary(tool_name, arguments))
@@ -2091,6 +2100,20 @@ class ChatPanel(QWidget):
 
     # ─── Send / Stream ──────────────────────────────────────────────
 
+    def _start_loop_from_input(self, task, original, overrides=None):
+        """Consume the same attachments for Loop, /loop and /audit only after acceptance."""
+        from polyglot_ai.ui.panels.chat_review_loop import start_loop
+
+        extra, images, accepted = self._compose_attachments("", self._get_project_root())
+        self._input.clear()
+        self._welcome.hide()
+        if len(accepted) == len(self._attachments.pending) and start_loop(
+            self, task, overrides=overrides, attachments=(extra, images)
+        ):
+            self._attachments.clear()
+        else:
+            self._input.setPlainText(original)
+
     def _on_send(self) -> None:
         text = self._input.toPlainText().strip()
         if not text and not self._attachments.has_pending():
@@ -2106,10 +2129,14 @@ class ChatPanel(QWidget):
         if self._loop_awaits_answer() and not text.startswith("/"):
             from polyglot_ai.ui.panels.chat_review_loop import resume_loop
 
-            if self._attachments.has_pending():
-                self._add_system_message("The loop takes text answers only.")
-            elif resume_loop(self, self._saved_loop, answer=text):
+            extra, images, attached = self._compose_attachments("", self._get_project_root())
+            if len(attached) != len(self._attachments.pending):
+                return
+            # An image alone is an answer too.
+            answer = text or ("See the attached file." if attached else "")
+            if resume_loop(self, self._saved_loop, answer=answer, attachments=(extra, images)):
                 self._input.clear()
+                self._attachments.clear()
             return
 
         # Handle slash commands
@@ -2123,20 +2150,7 @@ class ChatPanel(QWidget):
             return
 
         if self._loop_enabled():
-            if self._attachments.has_pending():
-                self._add_system_message(
-                    "The review loop takes text only. Remove the attachments, or turn the "
-                    "loop off with the Loop button."
-                )
-                return
-            from polyglot_ai.ui.panels.chat_review_loop import start_loop
-
-            self._input.clear()
-            self._welcome.hide()
-            if not start_loop(self, text):
-                # Refused (consent cancelled, no usable model, no project):
-                # the typed task is given back rather than lost.
-                self._input.setPlainText(text)
+            self._start_loop_from_input(text, text)
             return
 
         full_id, display_model = self._get_selected_model()
@@ -2170,8 +2184,6 @@ class ChatPanel(QWidget):
                     mentioned_files.append(match.group(1))
 
         # Build message content with attachments
-        from polyglot_ai.core.ai.models import Attachment
-
         content = text
         if mentioned_files:
             from polyglot_ai.core.context_files import read_mentioned
@@ -2187,75 +2199,10 @@ class ChatPanel(QWidget):
                 content += f"\n\n--- {mf} ---\n```\n{fc}\n```"
                 if note:
                     self._add_system_message(f"@{mf}: {note}.")
-        attachment_info = []
-        message_attachments: list[Attachment] = []
-
-        if self._attachments.has_pending():
-            for att in self._attachments.pending:
-                attachment_info.append(att)
-                if att["mime_type"].startswith("image/"):
-                    # Store as image attachment for vision API
-                    message_attachments.append(
-                        Attachment(
-                            path=att["path"],
-                            filename=att["filename"],
-                            mime_type=att["mime_type"],
-                            size=att.get("size", 0),
-                        )
-                    )
-                elif att["mime_type"].startswith("text/") or att["filename"].endswith(
-                    (
-                        ".py",
-                        ".js",
-                        ".ts",
-                        ".html",
-                        ".css",
-                        ".json",
-                        ".yaml",
-                        ".yml",
-                        ".toml",
-                        ".md",
-                        ".rst",
-                        ".txt",
-                        ".sh",
-                        ".bash",
-                        ".sql",
-                        ".xml",
-                        ".cfg",
-                        ".ini",
-                        ".env",
-                        ".rs",
-                        ".go",
-                        ".java",
-                        ".c",
-                        ".cpp",
-                        ".h",
-                        ".rb",
-                        ".php",
-                        ".swift",
-                        ".kt",
-                    )
-                ):
-                    try:
-                        path = Path(att["path"])
-                        from polyglot_ai.core.context_files import read_mentioned
-
-                        root = (
-                            Path(project_root)
-                            if project_root and path.is_relative_to(project_root)
-                            else path.parent
-                        )
-                        file_content, note = read_mentioned(root, path.relative_to(root).as_posix())
-                        if note:
-                            self._add_system_message(f"{att['filename']}: {note}")
-                        if file_content is None:
-                            continue
-                        content += f"\n\n--- {att['filename']} ---\n```\n{file_content}\n```"
-                    except Exception:
-                        content += f"\n\n[Attached: {att['filename']}]"
-                else:
-                    content += f"\n\n[Attached: {att['filename']} ({att['mime_type']})]"
-            self._attachments.clear()
+        content, message_attachments, attachment_info = self._compose_attachments(
+            content, project_root
+        )
+        self._attachments.clear()
 
         user_msg = Message(
             role="user",
@@ -4265,6 +4212,100 @@ class ChatPanel(QWidget):
         else:
             widget.bookmark.setChecked(bool(self._setting(key)))
         widget.bookmark.toggled.connect(lambda checked: self._save_setting(key, checked))
+
+    def _compose_attachments(self, content: str, project_root) -> tuple[str, list, list[dict]]:
+        """What the pending attachments add to a message, without taking them.
+
+        Returns ``(content, images, attached)``: the text with text files
+        pasted in and other files named, the images to send as images,
+        and every attachment, for the chips under the message. Used by a
+        chat message and by the review loop, so both send the same thing.
+        """
+        from polyglot_ai.core.ai.models import Attachment
+
+        from polyglot_ai.core.context_files import attachment_exclusion, read_mentioned
+        from polyglot_ai.core.security import is_secret_file
+
+        attachment_info: list[dict] = []
+        message_attachments: list[Attachment] = []
+        for att in self._attachments.pending:
+            original = att.get("original")
+            if is_secret_file(Path(att["filename"])):
+                note = "its name says it holds secrets"
+            elif original and original != "clipboard":
+                note = attachment_exclusion(
+                    Path(original), project_root, self._rules_for(project_root)
+                )
+            else:
+                note = ""
+            if note:
+                self._add_system_message(
+                    f"{att['filename']}: {note}. Remove this attachment to continue."
+                )
+                continue
+            if att["mime_type"].startswith("image/"):
+                # Store as image attachment for vision API
+                message_attachments.append(
+                    Attachment(
+                        path=att["path"],
+                        filename=att["filename"],
+                        mime_type=att["mime_type"],
+                        size=att.get("size", 0),
+                    )
+                )
+            elif att["mime_type"].startswith("text/") or att["filename"].endswith(
+                (
+                    ".py",
+                    ".js",
+                    ".ts",
+                    ".html",
+                    ".css",
+                    ".json",
+                    ".yaml",
+                    ".yml",
+                    ".toml",
+                    ".md",
+                    ".rst",
+                    ".txt",
+                    ".sh",
+                    ".bash",
+                    ".sql",
+                    ".xml",
+                    ".cfg",
+                    ".ini",
+                    ".env",
+                    ".rs",
+                    ".go",
+                    ".java",
+                    ".c",
+                    ".cpp",
+                    ".h",
+                    ".rb",
+                    ".php",
+                    ".swift",
+                    ".kt",
+                )
+            ):
+                try:
+                    path = Path(att["path"])
+                    root = (
+                        Path(project_root)
+                        if project_root and path.is_relative_to(project_root)
+                        else path.parent
+                    )
+                    file_content, note = read_mentioned(root, path.relative_to(root).as_posix())
+                    if note:
+                        self._add_system_message(f"{att['filename']}: {note}")
+                    if file_content is None:
+                        continue
+                    content += f"\n\n--- {att['filename']} ---\n```\n{file_content}\n```"
+                except (OSError, ValueError):
+                    self._add_system_message(f"{att['filename']}: the copy could not be read.")
+                    continue
+            else:
+                content += f"\n\n[Attached: {att['filename']} ({att['mime_type']})]"
+            attachment_info.append(att)
+        return content, message_attachments, attachment_info
 
     def _make_message(self, role, content, model=None):
         root = self._get_project_root()

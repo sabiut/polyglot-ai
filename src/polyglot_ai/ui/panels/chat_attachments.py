@@ -15,7 +15,10 @@ lives here. The panel no longer carries any attachment-specific state.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+import stat
 import mimetypes
 import shutil
 import uuid
@@ -33,6 +36,69 @@ logger = logging.getLogger(__name__)
 #: ``chat_panel.py`` — keeping it identical means any on-disk files
 #: from previous app versions are still found.
 ATTACH_DIR = Path.home() / ".local" / "share" / "polyglot-ai" / "attachments"
+
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_PIXELS = 24_000_000
+_IMAGE_FORMATS = {
+    "image/png": b"png",
+    "image/jpeg": b"jpeg",
+    "image/webp": b"webp",
+    "image/gif": b"gif",
+}
+
+
+def checked_image(record: dict):
+    """Decode only bounded raster files directly in the app's attachment store.
+
+    Never trust a saved path, size or MIME type. Dispatch exactly the bytes
+    checked here, even if the file changes before a provider reads them.
+    """
+    from PyQt6.QtCore import QBuffer, QIODevice
+    from PyQt6.QtGui import QImageReader
+    from polyglot_ai.core.ai.models import Attachment
+
+    fmt = _IMAGE_FORMATS.get(record["mime_type"])
+    path = Path(record["path"])
+    try:
+        if (
+            not fmt
+            or not path.is_absolute()
+            or path.parent != ATTACH_DIR
+            or ATTACH_DIR.is_symlink()
+            or path.is_symlink()
+            or not path.is_file()
+            or path.resolve(strict=True).parent != ATTACH_DIR.resolve(strict=True)
+        ):
+            return None
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_IMAGE_BYTES:
+                return None
+            raw = handle.read(MAX_IMAGE_BYTES + 1)
+        if len(raw) != info.st_size or record.get("size", 0) not in (0, len(raw)):
+            return None
+        if "sha256" in record and hashlib.sha256(raw).hexdigest() != record["sha256"]:
+            return None
+        buffer = QBuffer()
+        buffer.setData(raw)
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        reader = QImageReader(buffer, fmt)
+        reader.setAutoDetectImageFormat(False)
+        size = reader.size()
+        if not size.isValid() or not 0 < size.width() * size.height() <= MAX_IMAGE_PIXELS:
+            return None
+        if reader.read().isNull():
+            return None
+        return Attachment(str(path), record["filename"], record["mime_type"], len(raw), raw)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 class AttachmentManager:
@@ -157,13 +223,18 @@ class AttachmentManager:
         # Thumbnail for image attachments
         if attach["mime_type"].startswith("image/"):
             thumb = QLabel()
-            pm = QPixmap(attach["path"]).scaled(
-                24,
-                24,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            thumb.setPixmap(pm)
+            image = checked_image(attach)
+            if image:
+                pm = QPixmap()
+                pm.loadFromData(image.image_data)
+                thumb.setPixmap(
+                    pm.scaled(
+                        24,
+                        24,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
             chip_layout.addWidget(thumb)
 
         name = QLabel(attach["filename"][:20])

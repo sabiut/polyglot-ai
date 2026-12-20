@@ -210,25 +210,17 @@ def handle_slash_command(panel: "ChatPanel", text: str) -> bool:
             )
         return True
 
-    if cmd == "/loop":
-        from polyglot_ai.ui.panels.chat_review_loop import parse_loop_command, start_loop
+    if cmd in ("/loop", "/audit"):
+        from polyglot_ai.ui.panels.chat_review_loop import AUDIT_TASK, parse_loop_command
 
-        if not arg.strip():
+        if cmd == "/loop" and not arg.strip():
             panel._open_loop_setup()
             return True
         task, overrides = parse_loop_command(arg)
-        start_loop(panel, task, overrides)
-        return True
-
-    if cmd == "/audit":
-        from polyglot_ai.ui.panels.chat_review_loop import (
-            AUDIT_TASK,
-            parse_loop_command,
-            start_loop,
-        )
-
-        task, overrides = parse_loop_command(arg)
-        start_loop(panel, task or AUDIT_TASK, {**overrides, "audit": True})
+        if cmd == "/audit":
+            task = task or AUDIT_TASK
+            overrides["audit"] = True
+        panel._start_loop_from_input(task, text, overrides)
         return True
 
     if cmd == "/workflow":

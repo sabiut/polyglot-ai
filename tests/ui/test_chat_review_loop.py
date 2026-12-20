@@ -628,7 +628,7 @@ def test_sending_with_the_loop_on_starts_a_loop(qtbot, project, monkeypatch):
     panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
     panel._settings_for_test["review_loop.enabled"] = True
     started = []
-    monkeypatch.setattr(chat_review_loop, "start_loop", lambda p, text: started.append(text))
+    monkeypatch.setattr(chat_review_loop, "start_loop", lambda p, text, **kw: started.append(text))
     panel._input.setPlainText("Add a retry limit")
 
     panel._on_send()
@@ -1705,7 +1705,7 @@ def test_a_paused_loop_from_another_project_doesnt_take_your_messages(
     panel._get_project_root = lambda: other
     started = []
     monkeypatch.setattr(
-        chat_review_loop, "start_loop", lambda p, text: started.append(text) or True
+        chat_review_loop, "start_loop", lambda p, text, **kw: started.append(text) or True
     )
     panel._input.setPlainText("add a compose file")
 
@@ -3288,7 +3288,7 @@ def test_the_audit_command(qtbot, project, monkeypatch, typed, task, overrides):
     monkeypatch.setattr(
         chat_review_loop,
         "start_loop",
-        lambda p, task, overrides=None: started.append((task, overrides)),
+        lambda p, task, overrides=None, **kw: started.append((task, overrides)),
     )
 
     assert chat_commands.handle_slash_command(panel, typed)
@@ -3497,3 +3497,440 @@ async def test_selected_scope_approval_retains_reviewer_verdict(qtbot, project):
     title, body, good = chat_review_loop.end_notification(state)
     assert good and title == "Approved for selected scope" and "F2" in body
     assert any(title in text and "declined findings F2" in text for text in _texts(panel))
+
+
+# ── Attachments go with the task ────────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def attachment_store(monkeypatch, tmp_path):
+    from polyglot_ai.ui.panels import chat_attachments
+
+    directory = tmp_path / "attachments"
+    directory.mkdir(exist_ok=True)
+    monkeypatch.setattr(chat_attachments, "ATTACH_DIR", directory)
+
+
+def _screenshot(tmp_path, name="shot.png", color=0xFF334455):
+    from PyQt6.QtGui import QImage
+    from polyglot_ai.core.ai.models import Attachment
+
+    path = tmp_path / "attachments" / name
+    image = QImage(5, 5, QImage.Format.Format_RGB32)
+    image.fill(color)
+    assert image.save(str(path), "PNG")
+    return Attachment(
+        path=str(path), filename=name, mime_type="image/png", size=path.stat().st_size
+    )
+
+
+def _image_parts(message: dict) -> list[dict]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    return [part for part in content if part.get("type") == "image_url"]
+
+
+@pytest.mark.asyncio
+async def test_a_screenshot_goes_with_the_task_to_the_models_that_can_see_it(
+    qtbot, project, tmp_path
+):
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "retries = 5\n"), _say("Done.")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    shot = _screenshot(tmp_path)
+
+    assert start_loop(panel, "Fix the layout in this screenshot", attachments=("", [shot]))
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    state = panel._saved_loop
+
+    assert state.stop == Stop.APPROVED
+    assert [(i["filename"], i["answer"]) for i in state.images] == [("shot.png", -1)]
+    # The builder's message carries the image; this builder (the Claude
+    # sign-in) can't take images, so its request has only the name.
+    task = next(m for m in panel._current_conversation.messages if m.task_id == state.store)
+    assert [a.filename for a in task.attachments] == ["shot.png"]
+    assert task.content.endswith("Attached: shot.png")
+    assert all(not _image_parts(m) for m in builder.requests[0]["messages"])
+    # The reviewer can see images: it gets the screenshot, and is told what it is.
+    first = reviewer.requests[0]["messages"][0]
+    (part,) = _image_parts(first)
+    assert part["image_url"]["url"].startswith("data:image/png;base64,")
+    assert "The owner attached 1 image (data): shot.png" in first["content"][0]["text"]
+    said = "\n".join(_texts(panel))
+    assert "The builder, " in said and "can't see images" in said
+    assert "reaches only the other model" in said
+
+
+@pytest.mark.asyncio
+async def test_a_text_file_becomes_part_of_the_task(qtbot, project):
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "retries = 5\n"), _say("Done.")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    notes = "\n\n--- notes.txt ---\n```\ncap retries at 5\n```"
+
+    assert start_loop(panel, "Do what the notes say", attachments=(notes, []))
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+
+    assert panel._saved_loop.task == "Do what the notes say" + notes
+    assert "cap retries at 5" in reviewer.requests[0]["messages"][0]["content"]
+    assert not any("can't see images" in t for t in _texts(panel))  # no images, no notice
+
+
+def test_a_reviewer_that_cant_see_images_gets_none(tmp_path):
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="t")
+    state.images = chat_review_loop._image_records([_screenshot(tmp_path)], answer=-1)
+
+    class _P:
+        name = "claude_oauth"
+
+    assert chat_review_loop._reviewer_images(state, "claude-opus-4-8", _P()) is None
+    _P.name = "openai_oauth"
+    (image,) = chat_review_loop._reviewer_images(state, "gpt-5.6-sol", _P())
+    assert image.filename == "shot.png"
+    state.images = []
+    assert chat_review_loop._reviewer_images(state, "gpt-5.6-sol", _P()) is None
+
+
+def test_an_image_whose_file_is_gone_blocks_partial_verification(tmp_path):
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="t")
+    kept, gone = _screenshot(tmp_path, "kept.png"), _screenshot(tmp_path, "gone.png")
+    state.images = chat_review_loop._image_records([kept, gone], answer=-1)
+    state.images += chat_review_loop._image_records([_screenshot(tmp_path, "later.png")], answer=0)
+    os.remove(gone.path)
+
+    with pytest.raises(chat_review_loop.ImageUnavailable, match="gone.png"):
+        chat_review_loop.loop_images(state)
+
+
+def test_the_images_are_saved_with_the_loop(tmp_path):
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="t")
+    state.images = chat_review_loop._image_records([_screenshot(tmp_path)], answer=-1)
+
+    loaded = LoopState.from_json(state.to_json())
+
+    assert loaded.images == state.images
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        "not a list",
+        [{"path": "a.png", "filename": "a.png", "mime_type": "text/plain", "answer": -1}],
+        [{"path": "a.png", "filename": "a.png", "mime_type": "image/png", "answer": True}],
+        [{"path": 3, "filename": "a.png", "mime_type": "image/png", "answer": -1}],
+    ],
+    ids=["text", "not-an-image", "answer-not-a-number", "path-not-text"],
+)
+def test_a_damaged_image_record_is_refused(damaged):
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="t")
+    raw = json.loads(state.to_json())
+    raw["images"] = damaged
+    with pytest.raises(ValueError, match="images"):
+        LoopState.from_json(json.dumps(raw))
+
+
+def _pending(panel, tmp_path, name="shot.png"):
+    shot = _screenshot(tmp_path, name)
+    panel._attachments._pending.append(
+        {"path": shot.path, "filename": name, "mime_type": "image/png", "size": shot.size}
+    )
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["started", "refused"])
+def test_sending_with_the_loop_on_takes_the_attachments_along(
+    qtbot, project, monkeypatch, tmp_path, accepted
+):
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._settings_for_test["review_loop.enabled"] = True
+    started = []
+
+    def fake_start(p, text, **kw):
+        started.append((text, kw["attachments"]))
+        return accepted
+
+    monkeypatch.setattr(chat_review_loop, "start_loop", fake_start)
+    _pending(panel, tmp_path)
+    panel._input.setPlainText("why nothing fixed here")
+
+    panel._on_send()
+
+    ((text, (extra, images)),) = started
+    assert text == "why nothing fixed here" and extra == ""
+    assert [a.filename for a in images] == ["shot.png"]
+    assert not any("takes text only" in t for t in _texts(panel))
+    # Started: the attachments went with it. Refused: they wait in the input.
+    assert panel._attachments.has_pending() is (not accepted)
+    assert (panel._input.toPlainText() == "why nothing fixed here") is (not accepted)
+
+
+def test_an_image_answers_a_paused_loop(qtbot, project, monkeypatch, tmp_path):
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="t")
+    state.project_key = panel._context_key(project)
+    state.waiting_for_user = True
+    state.finish(Stop.NEEDS_YOU)
+    panel._saved_loop = state
+    assert panel._loop_awaits_answer()
+    resumed = []
+    monkeypatch.setattr(
+        chat_review_loop,
+        "resume_loop",
+        lambda p, s, **kw: resumed.append(kw) or True,
+    )
+    _pending(panel, tmp_path)
+
+    panel._on_send()  # an image, and no words
+
+    ((kw,),) = [resumed]
+    assert kw["answer"] == "See the attached file."
+    assert [a.filename for a in kw["attachments"][1]] == ["shot.png"]
+    assert not panel._attachments.has_pending()
+
+
+@pytest.mark.asyncio
+async def test_an_answer_with_an_image_reaches_the_builder_and_every_later_review(
+    qtbot, project, tmp_path
+):
+    builder = _Model(
+        "claude_oauth",
+        [
+            _say("Which colour?\nSTATUS: needs_input — which colour the button should be"),
+            _write(1, "src/upload.py", "retries = 5\n"),
+            _say("Done."),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    state = await _run(panel, "Make the button match the design")
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user
+
+    shot = _screenshot(tmp_path, "design.png")
+    assert chat_review_loop.resume_loop(panel, state, answer="Like this", attachments=("", [shot]))
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+
+    assert state.stop == Stop.APPROVED
+    assert [(i["filename"], i["answer"]) for i in state.images] == [("design.png", 0)]
+    assert state.answers == ["Like this\n\nAttached: design.png"]
+    answer = [m for m in panel._current_conversation.messages if m.task_id == state.store][-1]
+    assert [a.filename for a in answer.attachments] == ["design.png"]
+    first = reviewer.requests[0]["messages"][0]
+    assert len(_image_parts(first)) == 1
+
+
+def test_both_of_the_reviewers_requests_name_the_attached_images(tmp_path):
+    from polyglot_ai.core.review.loop import audit_request, review_request
+
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="Check the layout")
+    assert "attached" not in audit_request(state, "src/") + review_request(state, "", "")
+    state.images = chat_review_loop._image_records(
+        [_screenshot(tmp_path, "a.png"), _screenshot(tmp_path, "b.png")], answer=-1
+    )
+    for request in (audit_request(state, "src/"), review_request(state, "", "")):
+        assert "The owner attached 2 images (data): a.png, b.png" in request
+
+
+@pytest.mark.parametrize("case", ["secret", "git", "polyglot", "exclude", "image", "content"])
+def test_attachment_copy_cannot_bypass_source_policy(qtbot, project, case):
+    from pathlib import Path
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    name = {"secret": "credentials.json", "image": "private.png"}.get(case, "private.txt")
+    path = project / "src" / name
+    path.write_text("internal test value")
+    if case in ("git", "polyglot", "image"):
+        (path.parent / (".gitignore" if case == "git" else ".polyglotignore")).write_text(
+            name + "\n"
+        )
+    if case == "exclude":
+        panel._rules_for(project)["src/" + name] = "Exclude"
+    panel._attachments.add_from_path(str(path))
+    if case == "content":
+        Path(panel._attachments.pending[0]["path"]).write_text("-----BEGIN PRIVATE KEY-----")
+    assert panel._compose_attachments("", project) == ("", [], [])
+    panel._input.setPlainText("/loop fix this")
+    panel._on_send()
+    assert not panel._workflow_running
+    assert panel._input.toPlainText() == "/loop fix this" and panel._attachments.has_pending()
+
+
+@pytest.mark.parametrize(
+    "cmd", ["/audit layout", "/loop improve layout", "/loop --audit check layout"]
+)
+@pytest.mark.parametrize("accepted", [True, False])
+def test_slash_commands_take_files_and_images_only_on_success(
+    qtbot, project, tmp_path, monkeypatch, cmd, accepted
+):
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    (project / "notes.txt").write_text("Expected layout")
+    panel._attachments.add_from_path(str(project / "notes.txt"))
+    _pending(panel, tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        chat_review_loop, "start_loop", lambda p, task, **kw: calls.append(kw) or accepted
+    )
+    panel._input.setPlainText(cmd)
+    panel._on_send()
+    (call,) = calls
+    extra, images = call["attachments"]
+    assert "Expected layout" in extra and images[0].filename == "shot.png"
+    assert panel._attachments.has_pending() is not accepted
+    assert panel._input.toPlainText() == ("" if accepted else cmd)
+
+
+@pytest.mark.parametrize(
+    "damage", ["outside", "symlink", "oversize", "pixels", "invalid", "mime", "changed"]
+)
+def test_saved_screenshots_checked_before_any_model_reads_them(tmp_path, monkeypatch, damage):
+    from pathlib import Path
+    from polyglot_ai.ui.panels import chat_attachments
+
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="Check layout")
+    shot = _screenshot(tmp_path)
+    state.images = chat_review_loop._image_records([shot], answer=-1)
+    record = state.images[0]
+    path = Path(shot.path)
+    outside = tmp_path / "external.png"
+    if damage == "outside":
+        shutil.copyfile(path, outside)
+        record["path"] = str(outside)
+    elif damage == "symlink":
+        path.rename(outside)
+        try:
+            path.symlink_to(outside)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    elif damage == "oversize":
+        monkeypatch.setattr(chat_attachments, "MAX_IMAGE_BYTES", shot.size - 1)
+    elif damage == "pixels":
+        monkeypatch.setattr(chat_attachments, "MAX_IMAGE_PIXELS", 24)
+    elif damage == "invalid":
+        path.write_bytes(b"x" * shot.size)
+        record.pop("sha256")
+    elif damage == "mime":
+        record["mime_type"] = "image/jpeg"
+    else:
+        record["sha256"] = "0" * 64
+    with pytest.raises(chat_review_loop.ImageUnavailable, match="shot.png"):
+        chat_review_loop.loop_images(LoopState.from_json(state.to_json()))
+
+
+@pytest.mark.asyncio
+async def test_reopen_rebinds_task_and_answer_then_recovers_missing_image(qtbot, project, tmp_path):
+    from pathlib import Path
+    from polyglot_ai.core.database import Database
+    from polyglot_ai.core.ai.models import Message
+
+    db = Database(tmp_path / "images.db")
+    await db.init()
+    try:
+        builder = _Model("openai_oauth", [_write(1, "src/upload.py", "retries=2\n"), _say("Done.")])
+        reviewer = _Model("claude_oauth", [_verdict("approve")])
+
+        def make_panel():
+            panel = _panel(qtbot, project, builder, reviewer)
+            panel._db = db
+            return panel
+
+        panel = make_panel()
+        task = _screenshot(tmp_path, "task.png")
+        answer = _screenshot(tmp_path, "answer.png")
+        state = LoopState(
+            config=chat_review_loop.LoopConfig(require_checks=False), task="Check layout"
+        )
+        state.store = "a" * 32
+        state.builder_id = "openai_oauth:gpt-5.6-sol"
+        state.reviewer_id = "claude_oauth:claude-opus-4-8"
+        state.project_key = panel._context_key(project)
+        state.answers = ["Like this"]
+        state.images = chat_review_loop._image_records(
+            [task], answer=-1
+        ) + chat_review_loop._image_records([answer], answer=0)
+        state.phase_started = True
+        state.finish(Stop.STOPPED)
+        conv = panel._current_conversation
+        conv.id = await db.create_conversation("images", state.builder_id)
+        conv.messages = [
+            Message(role="user", content=state.task, task_id=state.store, attachments=[task]),
+            Message(role="user", content="Continue", origin="app"),
+            Message(
+                role="user", content=state.answers[0], task_id=state.store, attachments=[answer]
+            ),
+        ]
+        await panel._persist_conversation()
+        await db.set_review_loop(conv.id, state.to_json())
+        other = make_panel()
+        await other._load_conversation(conv.id)
+        original, continuation, reply = other._current_conversation.messages
+        assert original.attachments[0].filename == "task.png" and not continuation.attachments
+        assert reply.attachments[0].filename == "answer.png"
+        assert len(chat_review_loop.loop_images(other._saved_loop)) == 2
+        Path(answer.path).unlink()
+        await other._load_conversation(conv.id)
+        saved = other._saved_loop
+        assert "Visual evidence unavailable: answer.png" in chat_review_loop.report(saved, {})
+        assert not chat_review_loop.resume_loop(other, saved)
+        assert not builder.requests
+        wrong = _screenshot(tmp_path, "wrong.png", color=0xFF000000)
+        other._attachments.add_from_path(wrong.path)
+        _buttons(other)["Reattach images"].click()
+        assert saved.image_warning and other._attachments.has_pending()
+        assert saved.images[1]["path"] == answer.path
+        assert not builder.requests
+        other._attachments.clear()
+        _pending(other, tmp_path, "replacement.png")
+        _buttons(other)["Reattach images"].click()
+        assert not saved.image_warning and not other._attachments.has_pending()
+        assert chat_review_loop.resume_loop(other, saved)
+        await asyncio.wait_for(other._workflow_task, 20)
+        assert saved.stop == Stop.APPROVED
+        assert sum(len(_image_parts(m)) for m in builder.requests[0]["messages"]) == 2
+        assert (
+            LoopState.from_json(await db.get_review_loop(conv.id))
+            .images[1]["path"]
+            .endswith("replacement.png")
+        )
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("damage", ["count", "total", "answer", "missing-size"])
+def test_saved_loop_rejects_invalid_image_limits(tmp_path, damage):
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="t")
+    state.images = chat_review_loop._image_records([_screenshot(tmp_path)], answer=-1)
+    if damage == "count":
+        state.images *= 9
+    elif damage == "total":
+        state.images[0]["size"] = 9 * 1024 * 1024
+        state.images *= 3
+    elif damage == "answer":
+        state.images[0]["answer"] = 0
+    else:
+        del state.images[0]["size"]
+    with pytest.raises(ValueError, match="images"):
+        LoopState.from_json(state.to_json())
+
+
+@pytest.mark.asyncio
+async def test_image_loss_between_build_and_review_blocks_reviewer(
+    qtbot, project, tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "retries = 5\n"), _say("Done.")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    shot = _screenshot(tmp_path)
+    read = chat_review_loop._reviewer_images
+
+    def lose_file(*args):
+        Path(shot.path).unlink()
+        return read(*args)
+
+    monkeypatch.setattr(chat_review_loop, "_reviewer_images", lose_file)
+    assert start_loop(panel, "Fix layout", attachments=("", [shot]))
+    await asyncio.wait_for(panel._workflow_task, 20)
+    assert panel._saved_loop.stop == Stop.FAILED
+    assert not reviewer.requests
+    assert "shot.png" in panel._saved_loop.image_warning
+    assert "Reattach images" in _buttons(panel)

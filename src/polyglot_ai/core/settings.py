@@ -74,8 +74,12 @@ DEFAULTS = {
     # the user doesn't need a notification".
     "notifications.enabled": True,
     "notifications.ai_long_response_seconds": 8,
-    # Showing a command outside the app requires explicit opt-in.
-    "notifications.approve_from_notification": False,
+    # Allow, on the notification, for the short list of test commands in
+    # inline_approval_card.allow_from_notification. On unless turned off.
+    "notifications.approve_from_notification": True,
+    # The user's own commands that may be allowed from the notification
+    # too, matched exactly (see notifications.clean_allowed_commands).
+    "notifications.allowed_commands": [],
     # Activity-bar panels hidden by default. The bar had grown to a
     # dozen icons; the niche ones start hidden and stay reachable via
     # the View menu / command palette. Settings → Panels toggles them.

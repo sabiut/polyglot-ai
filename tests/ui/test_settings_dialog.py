@@ -71,8 +71,8 @@ def settings(tmp_path, loop):
 
 
 @pytest.fixture
-def dialog(qtbot, settings):
-    dlg = SettingsDialog(settings, _StubKeyring())
+def dialog(qtbot, settings, tmp_path):
+    dlg = SettingsDialog(settings, _StubKeyring(), project_root=tmp_path)
     qtbot.addWidget(dlg)
     return dlg
 
@@ -129,8 +129,8 @@ class TestDialogSavesValues:
         dialog._ai_completions.setChecked(False)
         dialog._notifications_enabled.setChecked(False)
         dialog._notify_long_response_secs.setValue(30)
-        assert not dialog._approve_from_notification.isChecked()
-        dialog._approve_from_notification.setChecked(True)
+        assert dialog._approve_from_notification.isChecked()  # on unless turned off
+        dialog._approve_from_notification.setChecked(False)
 
         loop.run_until_complete(dialog._save())
 
@@ -139,7 +139,7 @@ class TestDialogSavesValues:
         assert settings.get("editor.ai_completions") is False
         assert settings.get("notifications.enabled") is False
         assert settings.get("notifications.ai_long_response_seconds") == 30
-        assert settings.get("notifications.approve_from_notification") is True
+        assert settings.get("notifications.approve_from_notification") is False
 
     def test_save_persists_to_disk(self, dialog, settings, loop):
         dialog._word_wrap.setChecked(True)
@@ -185,3 +185,193 @@ def test_progress_interval_is_clamped_without_raising_spending_ceiling(dialog, l
     assert dialog._max_tool_rounds.maximum() == 10
     loop.run_until_complete(dialog._save())
     assert settings.get("ai.max_tool_rounds_total") == settings.get("ai.max_tool_rounds") == 10
+
+
+def test_the_default_for_allow_from_the_notification_is_on():
+    assert DEFAULTS["notifications.approve_from_notification"] is True
+
+
+@pytest.mark.parametrize(
+    "index", range(6), ids=["accounts", "editor", "panels", "ai", "terminal", "mcp"]
+)
+@pytest.mark.parametrize("size", [(860, 640), (700, 540)], ids=["default", "minimum"])
+def test_every_page_scrolls_instead_of_squeezing_its_fields(dialog, qtbot, index, size):
+    """A page taller than the dialog was squeezed: the AI page's fields were
+    drawn shorter than their text once it outgrew the default height."""
+    from PyQt6.QtWidgets import QComboBox, QScrollArea, QSpinBox, QTextEdit
+
+    dialog.resize(*size)
+    dialog.show()
+    dialog._stack.setCurrentIndex(index)
+    qtbot.waitExposed(dialog)
+    page = dialog._stack.currentWidget()
+    assert isinstance(page, QScrollArea)
+    # The page fills the dialog's width; only its height scrolls.
+    assert page.horizontalScrollBar().maximum() == 0
+    assert page.widgetResizable() and page.widget().width() == page.viewport().width()
+    cut = [
+        f"{type(field).__name__} {field.height()} < {field.sizeHint().height()}"
+        for field in page.findChildren((QComboBox, QSpinBox))
+        if field.isVisibleTo(page) and field.height() < field.sizeHint().height()
+    ]
+    assert cut == []
+    for box in page.findChildren(QTextEdit):
+        if box.isVisibleTo(page):
+            assert box.height() >= min(box.maximumHeight(), box.sizeHint().height())
+
+
+@pytest.mark.parametrize(
+    ("stored", "ticked"),
+    [(None, False), (True, True), (False, False), ("false", False), (1, False)],
+    ids=["null", "on", "off", "invalid", "number"],
+)
+def test_the_allow_checkbox_shows_the_stored_choice(qtbot, stored, ticked):
+    dlg = SettingsDialog(
+        _StubSettings({"notifications.approve_from_notification": stored}), _StubKeyring()
+    )
+    qtbot.addWidget(dlg)
+    assert dlg._approve_from_notification.isChecked() is ticked
+
+
+def test_missing_and_stored_null_have_different_approval_policies(settings, loop, qtbot):
+    from polyglot_ai.core.bridge import EventBus
+    from polyglot_ai.core.notifications import Notifier
+
+    notifier = Notifier(EventBus(), settings)
+    assert notifier.may_answer_outside()
+    loop.run_until_complete(settings.set("notifications.approve_from_notification", None))
+    loop.run_until_complete(settings.load())
+    assert not notifier.may_answer_outside()
+    dlg = SettingsDialog(settings, _StubKeyring())
+    qtbot.addWidget(dlg)
+    assert not dlg._approve_from_notification.isChecked()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["_default_model", "_temperature", "_max_tokens", "_max_tool_rounds_total", "_context_mode"],
+)
+def test_wheel_scrolls_page_until_field_is_focused(dialog, qtbot, name):
+    from PyQt6.QtCore import Qt, QPoint, QPointF
+    from PyQt6.QtGui import QWheelEvent
+    from PyQt6.QtWidgets import QApplication, QComboBox
+
+    dialog.resize(700, 540)
+    dialog._stack.setCurrentIndex(3)
+    dialog.show()
+    dialog.activateWindow()
+    qtbot.waitExposed(dialog)
+    field = getattr(dialog, name)
+    read = field.currentText if isinstance(field, QComboBox) else field.value
+    page = dialog._stack.currentWidget()
+    bar = page.verticalScrollBar()
+    dialog._system_prompt.setFocus()
+    qtbot.waitUntil(dialog._system_prompt.hasFocus)
+    page.ensureWidgetVisible(field)
+    direction = 120 if bar.value() else -120
+    start = bar.value()
+    before = read()
+
+    def wheel(delta):
+        point = field.rect().center()
+        event = QWheelEvent(
+            QPointF(point),
+            QPointF(field.mapToGlobal(point)),
+            QPoint(),
+            QPoint(0, delta),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        )
+        QApplication.sendEvent(field, event)
+
+    wheel(direction)
+    assert read() == before and not field.hasFocus()
+    assert bar.value() != start
+    field.setFocus()
+    qtbot.waitUntil(field.hasFocus)
+    start = bar.value()
+    wheel(-120)
+    assert read() != before
+    assert bar.value() == start
+
+
+def test_mcp_grid_reflows_on_resize(dialog, qtbot):
+    dialog._stack.setCurrentIndex(5)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    page = dialog._stack.currentWidget()
+    first, second, *_ = list(dialog._mcp_cards.values())
+    for width, side_by_side in [(1050, True), (700, False), (1050, True)]:
+        dialog.resize(width, 540)
+        qtbot.waitUntil(lambda: (first["card"].y() == second["card"].y()) == side_by_side)
+        assert page.horizontalScrollBar().maximum() == 0
+
+
+def test_accounts_fit_with_a_long_address_and_api_test_result(dialog, qtbot):
+    dialog.resize(700, 540)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    dialog._gemini_account_name = "an.unusually.long.google.account.name@example.org"
+    dialog._show_gemini_account(True)
+    dialog._api_inputs["anthropic"].clear()
+    dialog._test_provider("anthropic")
+    qtbot.waitUntil(dialog._test_labels["anthropic"].isVisible)
+    page = dialog._stack.currentWidget()
+    assert dialog._gemini_account.isVisible()
+    assert page.horizontalScrollBar().maximum() == 0
+    assert page.widget().width() == page.viewport().width()
+
+
+def test_your_commands_are_saved_one_per_line_and_cleaned(dialog, settings, loop):
+    assert dialog._allowed_commands.toPlainText() == ""
+    assert dialog._allowed_commands.isEnabled()  # the Allow setting is on
+    dialog._allowed_commands.setPlainText(
+        "docker compose run --rm backend python manage.py test -v 2\n\n  npm run e2e  \nnpm run e2e\n"
+    )
+    loop.run_until_complete(dialog._save())
+    assert settings.get(dialog._commands_key) == [
+        "docker compose run --rm backend python manage.py test -v 2",
+        "npm run e2e",
+    ]
+
+
+def test_your_saved_commands_are_shown_again(qtbot, tmp_path):
+    from polyglot_ai.core.notifications import command_settings_key
+
+    dlg = SettingsDialog(
+        _StubSettings({command_settings_key(tmp_path): ["npm run e2e", "a\tb", 5]}),
+        _StubKeyring(),
+        project_root=tmp_path,
+    )
+    qtbot.addWidget(dlg)
+    assert dlg._allowed_commands.toPlainText() == "npm run e2e"
+
+
+def test_the_list_is_greyed_out_while_allow_is_off(dialog):
+    dialog._approve_from_notification.setChecked(False)
+    assert not dialog._allowed_commands.isEnabled()
+    dialog._approve_from_notification.setChecked(True)
+    assert dialog._allowed_commands.isEnabled()
+
+
+def test_the_list_starts_empty():
+    assert DEFAULTS["notifications.allowed_commands"] == []
+
+
+def test_project_commands_require_a_project_and_do_not_load_old_global_list(
+    qtbot, settings, loop, tmp_path
+):
+    from polyglot_ai.core.notifications import command_settings_key
+
+    loop.run_until_complete(settings.set("notifications.allowed_commands", ["global command"]))
+    for root in (None, tmp_path):
+        dlg = SettingsDialog(settings, _StubKeyring(), project_root=root)
+        qtbot.addWidget(dlg)
+        assert dlg._allowed_commands.isEnabled() is bool(root)
+        assert not dlg._allowed_commands.toPlainText()
+        dlg._allowed_commands.setPlainText('tool "a  b"\ntool\u00a0arg\nnpm run check')
+        loop.run_until_complete(dlg._save())
+        assert settings.get("notifications.allowed_commands") == ["global command"]
+    assert settings.get(command_settings_key(tmp_path)) == ["npm run check"]

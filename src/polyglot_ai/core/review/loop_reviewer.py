@@ -133,6 +133,7 @@ async def run_review(
     on_status: Callable[[str], None] | None = None,
     result: ReviewRound | None = None,
     follow_up: Callable[[ReviewReply], str] | None = None,
+    images: list | None = None,
 ) -> ReviewRound:
     """Run one review round to its verdict.
 
@@ -145,7 +146,15 @@ async def run_review(
     from polyglot_ai.core.ai.context_budget import prepare
 
     allowed = {t["function"]["name"] for t in tools} & {*READ_TOOLS, *OWN_TOOLS}
-    messages: list[dict] = [{"role": "user", "content": request}]
+    first: dict = {"role": "user", "content": request}
+    if images:
+        # The owner's screenshots, in the shape every provider client reads.
+        from polyglot_ai.core.ai.models import Message
+
+        first = Message(role="user", content=request, attachments=list(images)).to_api_dict(
+            include_images=True
+        )
+    messages: list[dict] = [first]
     result = result if result is not None else ReviewRound(reply=None, text="")
     rounds = 0
     asked_for_json = False

@@ -154,8 +154,13 @@ _NOTIFICATION_COMMANDS = frozenset(
 )
 
 
-def allow_from_notification(tool_name: str, arguments: str) -> str:
-    """Return an eligible project-root test command, or require the in-app card."""
+def allow_from_notification(tool_name: str, arguments: str, extra=()) -> str:
+    """Return an eligible project-root command, or require the in-app card.
+
+    ``extra`` is the user's own list (Settings → Notifications), matched
+    exactly like the built-in test commands: the same command with an
+    argument more or less, or other spacing, is answered in the app.
+    """
     if tool_name != "shell_exec":
         return ""
     try:
@@ -167,7 +172,13 @@ def allow_from_notification(tool_name: str, arguments: str) -> str:
     if args.get("workdir") not in (None, ""):
         return ""
     command = args.get("command")
-    return command if isinstance(command, str) and command in _NOTIFICATION_COMMANDS else ""
+    if not isinstance(command, str):
+        return ""
+    from polyglot_ai.core.notifications import clean_allowed_commands
+
+    if command in _NOTIFICATION_COMMANDS or command in clean_allowed_commands(extra):
+        return command
+    return ""
 
 
 #: Zero-width and bidirectional-override characters: invisible, but they

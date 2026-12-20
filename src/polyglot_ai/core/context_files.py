@@ -118,6 +118,37 @@ def may_descend(directory: Path) -> bool:
         return False
 
 
+def attachment_exclusion(source: Path, root: Path | None, rules: dict) -> str:
+    """Check the original attachment before its UUID-prefixed copy is read."""
+    if is_secret_file(source):
+        return "its name says it holds secrets"
+    try:
+        if source.is_symlink():
+            return "symbolic links cannot be attached"
+        if not root:
+            return ""
+        base = Path(root).resolve()
+        path = source.absolute()
+        resolved = path.resolve()
+        if not (path.is_relative_to(root) or resolved.is_relative_to(base)):
+            return ""  # a file explicitly selected outside the project
+        relative = (
+            path.relative_to(root) if path.is_relative_to(root) else resolved.relative_to(base)
+        )
+        full = base / relative
+        if (
+            not _inside(full, base)
+            or not resolved.is_relative_to(base)
+            or ignored(full, base)
+            or any(part in SKIP_DIRS for part in relative.parts)
+            or rules.get(relative.as_posix()) == "Exclude"
+        ):
+            return "it is excluded from project context"
+    except (OSError, RuntimeError, ValueError):
+        return "its source could not be verified"
+    return ""
+
+
 def read_mentioned(root: Path, rel_path: str) -> tuple[str | None, str]:
     """Read a file a message named with ``@path``.
 

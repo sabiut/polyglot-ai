@@ -227,10 +227,10 @@ def test_waiting_work_can_carry_a_button(harness):
 
 @pytest.mark.parametrize(
     ("stored", "may"),
-    [(None, False), (True, True), (False, False), ("false", False)],
-    ids=["never-set", "on", "off", "invalid"],
+    [(None, False), (True, True), (False, False), ("false", False), (1, False)],
+    ids=["null", "on", "off", "invalid", "number"],
 )
-def test_answering_from_a_notification_requires_explicit_opt_in(stored, may):
+def test_only_a_boolean_true_enables_answering_from_a_notification(stored, may):
     settings = _StubSettings(**{"notifications.approve_from_notification": stored})
     assert Notifier(EventBus(), settings).may_answer_outside() is may
 
@@ -282,3 +282,70 @@ def test_nothing_is_said_with_notifications_off(harness):
     assert notifier.needs_you("Approval needed", "x") is False
     assert notifier.turn_finished(60.0) is False
     assert capture.received == []
+
+
+# ── Your own commands to allow from the notification ─────────────
+
+
+def test_your_commands_are_kept_exactly_once_each():
+    from polyglot_ai.core.notifications import clean_allowed_commands
+
+    assert clean_allowed_commands(
+        ["  docker compose run --rm backend python manage.py test -v 2 ", "", "pytest", "pytest"]
+    ) == ("docker compose run --rm backend python manage.py test -v 2", "pytest")
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "make\ttest",
+        "make test\nrm -rf /",
+        "make\x1b[2Jtest",
+        "make test\u202e",
+        "x\u200by",
+        "y" * 201,
+        7,
+        None,
+    ],
+    ids=["tab", "newline", "escape", "bidi", "zero-width", "too-long", "number", "none"],
+)
+def test_an_entry_a_notification_could_not_show_exactly_is_dropped(entry):
+    from polyglot_ai.core.notifications import clean_allowed_commands
+
+    assert clean_allowed_commands(["pytest", entry]) == ("pytest",)
+
+
+@pytest.mark.parametrize(
+    "stored", [None, "pytest", {"pytest": 1}, 3], ids=["none", "text", "dict", "number"]
+)
+def test_a_stored_value_that_is_not_a_list_allows_nothing(stored, tmp_path):
+    from polyglot_ai.core.notifications import command_settings_key
+
+    settings = _StubSettings(**{command_settings_key(tmp_path): stored})
+    assert Notifier(EventBus(), settings).commands_answered_outside(tmp_path) == ()
+
+
+def test_the_notifier_reads_your_list(tmp_path):
+    from polyglot_ai.core.notifications import command_settings_key
+
+    settings = _StubSettings(**{command_settings_key(tmp_path): ["  npm run e2e "]})
+    assert Notifier(EventBus(), settings).commands_answered_outside(tmp_path) == ("npm run e2e",)
+
+
+def test_custom_commands_do_not_cross_projects_or_inherit_global_entries(tmp_path):
+    from polyglot_ai.core.notifications import command_settings_key
+
+    a, b = tmp_path / "first" / "repo", tmp_path / "other" / "repo"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    settings = _StubSettings(
+        **{
+            "notifications.allowed_commands": ["old global"],
+            command_settings_key(a): ["npm run check"],
+        }
+    )
+    notifier = Notifier(EventBus(), settings)
+    assert notifier.commands_answered_outside(a) == ("npm run check",)
+    assert notifier.commands_answered_outside(b) == ()
+    assert notifier.commands_answered_outside(None) == ()
+    assert notifier.commands_answered_outside(tmp_path / "missing") == ()

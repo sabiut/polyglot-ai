@@ -35,6 +35,8 @@ class Attachment:
     filename: str
     mime_type: str
     size: int = 0
+    # A validated snapshot avoids reopening a mutable path during dispatch.
+    image_data: bytes | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -81,8 +83,11 @@ class Message:
                     parts.append({"type": "text", "text": self.content})
                 for att in image_atts:
                     try:
-                        with open(att.path, "rb") as f:
-                            b64 = base64.b64encode(f.read()).decode("utf-8")
+                        raw = att.image_data
+                        if raw is None:
+                            with open(att.path, "rb") as f:
+                                raw = f.read()
+                        b64 = base64.b64encode(raw).decode("utf-8")
                         parts.append(
                             {
                                 "type": "image_url",

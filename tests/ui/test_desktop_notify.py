@@ -483,6 +483,10 @@ class _Notifier:
     def __init__(self):
         self.needs, self.turns, self.actions = [], [], []
         self.answer_outside = True
+        self.own_commands = ()
+
+    def commands_answered_outside(self, root):
+        return self.own_commands
 
     def needs_you(self, title, body, level=None, *, action=None):
         self.needs.append((title, body, getattr(level, "value", level)))
@@ -520,7 +524,9 @@ async def test_a_command_waiting_for_approval_is_said(chat):
         if chat._notifier_for_test.needs:
             break
 
-    assert chat._notifier_for_test.needs == [("Approval needed", "Run command: make test", None)]
+    assert chat._notifier_for_test.needs == [
+        ("Approval needed", "Allow the AI to run make test?", None)
+    ]
     chat.findChild(InlineApprovalCard).force_decision(True)
     assert await asyncio.wait_for(waiting, 5) is True
 
@@ -544,13 +550,90 @@ async def test_allow_on_the_notification_approves_the_card(chat):
     waiting = await _ask(chat, "shell_exec", {"command": "make test"})
 
     ((label, allow),) = chat._notifier_for_test.actions
-    assert label == "Allow" and not waiting.done()
+    assert label == "Allow once" and not waiting.done()
     allow()
 
     assert await asyncio.wait_for(waiting, 5) is True
     card = chat.findChild(InlineApprovalCard)
     assert any("Approved" in text.text() for text in card.findChildren(QLabel))
     allow()  # a second click on a notification that lingered changes nothing
+
+
+DOCKER_TEST = "docker compose run --rm backend python manage.py test -v 2"
+
+
+@pytest.mark.asyncio
+async def test_a_command_of_your_own_gets_allow_once_and_names_the_project(chat, tmp_path):
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    project = tmp_path / "django"
+    project.mkdir()
+    chat._get_project_root = lambda: project
+    chat._notifier_for_test.own_commands = (DOCKER_TEST,)
+
+    waiting = await _ask(chat, "shell_exec", {"command": DOCKER_TEST})
+
+    assert chat._notifier_for_test.needs == [
+        ("django · Approval needed", f"Allow the AI to run {DOCKER_TEST}?", None)
+    ]
+    ((label, allow),) = chat._notifier_for_test.actions
+    assert label == "Allow once"
+    allow()
+    assert await asyncio.wait_for(waiting, 5) is True
+    assert chat.findChild(InlineApprovalCard)._decided_already
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [DOCKER_TEST + " --keepdb", DOCKER_TEST.replace("-v 2", "-v 3"), DOCKER_TEST + "; rm -rf /"],
+    ids=["argument-added", "argument-changed", "command-added"],
+)
+async def test_your_own_command_must_match_exactly(chat, command, tmp_path):
+    chat._get_project_root = lambda: tmp_path
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    chat._notifier_for_test.own_commands = (DOCKER_TEST,)
+    waiting = await _ask(chat, "shell_exec", {"command": command})
+
+    assert chat._notifier_for_test.actions == [None]
+    assert chat._notifier_for_test.needs == [("Approval needed", "Run command", None)]
+    chat.findChild(InlineApprovalCard).force_decision(False)
+    assert await asyncio.wait_for(waiting, 5) is False
+
+
+@pytest.mark.asyncio
+async def test_your_own_commands_need_the_setting_on(chat):
+    from polyglot_ai.ui.panels.inline_approval_card import InlineApprovalCard
+
+    chat._notifier_for_test.answer_outside = False
+    chat._notifier_for_test.own_commands = (DOCKER_TEST,)
+    waiting = await _ask(chat, "shell_exec", {"command": DOCKER_TEST})
+
+    assert chat._notifier_for_test.actions == [None]
+    chat.findChild(InlineApprovalCard).force_decision(False)
+    assert await asyncio.wait_for(waiting, 5) is False
+
+
+@pytest.mark.parametrize(
+    ("arguments", "offered"),
+    [
+        ({"command": DOCKER_TEST}, DOCKER_TEST),
+        ({"command": DOCKER_TEST, "workdir": "backend"}, ""),
+        ({"command": DOCKER_TEST, "env": {"KEY": "x"}}, ""),
+        ({"command": " " + DOCKER_TEST}, ""),
+    ],
+    ids=["exact", "other-folder", "extra-option", "spacing"],
+)
+def test_your_own_commands_follow_the_same_rules_as_the_built_in_ones(arguments, offered):
+    assert allow_from_notification("shell_exec", json.dumps(arguments), (DOCKER_TEST,)) == offered
+    assert allow_from_notification("shell_exec", json.dumps(arguments)) == ""  # not built in
+
+
+def test_an_unsafe_entry_in_your_list_is_never_matched():
+    sneaky = "make test\u202e"  # reads differently from what runs
+    assert allow_from_notification("shell_exec", json.dumps({"command": sneaky}), (sneaky,)) == ""
+    assert allow_from_notification("file_write", json.dumps({"command": "x"}), ("x",)) == ""
 
 
 @pytest.mark.asyncio
@@ -925,3 +1008,9 @@ def test_tray_hides_command_when_notify_fails_after_successful_capability_check(
     qtbot.waitUntil(lambda: bool(tray.shown))
     assert bus.calls[-1][1][4] == "Run command: make test"
     assert tray.shown == [("Approval needed", "Run command")]
+
+
+@pytest.mark.parametrize("command", ['tool "a  b"', "npm  run check", "cmd\targ", "cmd\nother"])
+def test_commands_changed_by_desktop_formatting_are_never_offered(command):
+    assert one_line(command) != command
+    assert not allow_from_notification("shell_exec", json.dumps({"command": command}), [command])

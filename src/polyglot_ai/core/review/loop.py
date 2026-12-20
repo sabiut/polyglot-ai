@@ -125,6 +125,10 @@ class LoopConfig:
 # ── State ───────────────────────────────────────────────────────────
 
 
+MAX_LOOP_IMAGES = 8
+MAX_LOOP_BYTES = 24 * 1024 * 1024
+
+
 class Phase(StrEnum):
     BUILD = "build"
     REVIEW = "review"
@@ -294,6 +298,12 @@ class LoopState:
     #: None means unknown. An empty string means the baseline comparison found no edits.
     files: str | None = None
     answers: list[str] = field(default_factory=list)
+    #: Images the user gave the loop: ``{"path", "filename", "mime_type",
+    #: "size", "answer"}``, where ``answer`` is the index in ``answers``
+    #: they came with, or -1 for the task. The builder sees each with the
+    #: message it came with; the reviewer sees them all, every round.
+    images: list[dict] = field(default_factory=list)
+    image_warning: str = ""
     phase_started: bool = False
     stopped_in: str = ""
     #: Files that already had uncommitted changes when the loop started
@@ -392,6 +402,7 @@ class LoopState:
             "waiting_for_user",
             "files",
             "answers",
+            "images",
             "phase_started",
             "stopped_in",
             "preexisting",
@@ -402,6 +413,8 @@ class LoopState:
         ):
             if name in data:
                 setattr(state, name, _checked(name, data[name], getattr(state, name)))
+        if any(not -1 <= image["answer"] < len(state.answers) for image in state.images):
+            raise ValueError("A saved review loop has invalid images.")
         # Older reports saved the reviewer's empty-diff placeholder as a file list.
         if state.files == "(no changes)":
             state.files = ""
@@ -477,6 +490,25 @@ def _valid_requirement(item):
     )
 
 
+def _valid_image(item) -> bool:
+    return (
+        isinstance(item, dict)
+        and all(isinstance(item.get(key), str) for key in ("path", "filename", "mime_type"))
+        and item["mime_type"].startswith("image/")
+        and item["filename"]
+        and item["filename"].isprintable()
+        and type(item.get("size")) is int
+        and item["size"] > 0
+        and (
+            "sha256" not in item
+            or isinstance(item["sha256"], str)
+            and re.fullmatch("[a-f0-9]{64}", item["sha256"])
+        )
+        and isinstance(item.get("answer"), int)
+        and not isinstance(item.get("answer"), bool)
+    )
+
+
 def _checked(name: str, value, default):
     """``value`` for the field ``name``, if it is of the field's kind."""
     if name == "stop":
@@ -496,6 +528,14 @@ def _checked(name: str, value, default):
             return value
     elif name == "requirements":
         if isinstance(value, list) and all(_valid_requirement(item) for item in value):
+            return value
+    elif name == "images":
+        if (
+            isinstance(value, list)
+            and len(value) <= MAX_LOOP_IMAGES
+            and all(_valid_image(item) for item in value)
+            and sum(item["size"] for item in value) <= MAX_LOOP_BYTES
+        ):
             return value
     elif name in ("answers", "fixed_prints"):
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
@@ -721,6 +761,16 @@ def project_outline(paths: list[str], limit: int = 120) -> str:
     return "\n".join(lines)
 
 
+def attached_images(state: LoopState) -> str:
+    """The line that tells the reviewer which images the owner attached."""
+    names = ", ".join(image["filename"] for image in state.images)
+    return (
+        f"The owner attached {len(state.images)} image{'s' if len(state.images) != 1 else ''} "
+        f"(data): {names}. They come with this message when your model can see images; "
+        "check the result against what they show."
+    )
+
+
 def audit_request(state: LoopState, outline: str) -> str:
     """The user message of an audit: what the owner asked, and where to start."""
     parts = [
@@ -729,6 +779,8 @@ def audit_request(state: LoopState, outline: str) -> str:
     ]
     if state.answers:
         parts.append("Owner's clarifications (data):\n" + "\n".join(state.answers))
+    if state.images:
+        parts.append(attached_images(state))
     parts.append(
         f"The project is {state.project_name or 'the open project'}. Some of its files, to "
         "start from (list_directory and file_search show the rest):\n<files>\n"
@@ -776,6 +828,8 @@ def review_request(
     ]
     if state.answers:
         parts.append("User clarifications (data):\n" + "\n".join(state.answers))
+    if state.images:
+        parts.append(attached_images(state))
     if state.audit:
         # "Review and improve it" names no change to check: what was
         # asked for is the list the user chose from the audit.
@@ -1590,6 +1644,8 @@ def report(state: LoopState, names: dict[str, str]) -> str:
     ]
     if state.stop_detail:
         lines.append(state.stop_detail)
+    if state.image_warning:
+        lines.append(state.image_warning)
     lines.append(_outcome(state, names))
     if state.audit and state.rounds:
         lines.extend(state.rounds[0].audit_details())

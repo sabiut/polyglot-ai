@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -20,6 +21,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QPlainTextEdit,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
@@ -127,6 +129,22 @@ _SECTION_TITLE = f"font-size: {tc.FONT_XL}px; font-weight: bold; color: {tc.get(
 _SECTION_DESC = f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')}; margin-bottom: 12px;"
 
 
+def _scrolling(page: QWidget) -> QWidget:
+    """``page`` in a scroll area, unless it is one already.
+
+    A page taller than the dialog isn't scrolled by Qt but squeezed:
+    every field is drawn shorter than its text, which is how the AI
+    page's fields came to be cut in half once it outgrew 640 pixels.
+    """
+    if isinstance(page, QScrollArea):
+        return page
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+    scroll.setWidget(page)
+    return scroll
+
+
 # How a ``ProviderHealth.state`` is shown: (mark, theme colour).
 _HEALTH_MARKS = {
     "ok": ("✓", "accent_success_muted"),
@@ -157,14 +175,23 @@ class SettingsDialog(QDialog):
         settings: SettingsManager,
         keyring_store: KeyringStore,
         parent: QWidget | None = None,
+        *,
+        project_root=None,
     ) -> None:
         super().__init__(parent)
+        from polyglot_ai.core.notifications import command_settings_key
+
+        if project_root is None:
+            project_root = getattr(getattr(parent, "file_explorer", None), "project_root", None)
+        self._commands_key = command_settings_key(project_root)
+        self._commands_project = str(project_root) if self._commands_key else ""
         self._settings = settings
         self._keyring = keyring_store
         self._save_task: asyncio.Task | None = None
         self._mcp_client = None  # Set externally if available
         self._provider_manager = None  # Set externally if available
         self._status_rows: dict[str, dict] = {}
+        self._mcp_viewport = None
 
         self.setWindowTitle("Settings")
         self.setMinimumSize(700, 540)
@@ -270,12 +297,19 @@ class SettingsDialog(QDialog):
 
         # Stacked widget for sections
         self._stack = QStackedWidget()
-        self._stack.addWidget(self._create_accounts_section())
-        self._stack.addWidget(self._create_editor_section())
-        self._stack.addWidget(self._create_panels_section())
-        self._stack.addWidget(self._create_ai_section())
-        self._stack.addWidget(self._create_terminal_section())
-        self._stack.addWidget(self._create_mcp_section())
+        for page in (
+            self._create_accounts_section(),
+            self._create_editor_section(),
+            self._create_panels_section(),
+            self._create_ai_section(),
+            self._create_terminal_section(),
+            self._create_mcp_section(),
+        ):
+            self._stack.addWidget(_scrolling(page))
+            for field in page.findChildren((QSpinBox, QComboBox)):
+                # WheelFocus would give focus to the field on the first scroll.
+                field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                field.installEventFilter(self)
         content_layout.addWidget(self._stack)
 
         # Bottom buttons
@@ -312,6 +346,18 @@ class SettingsDialog(QDialog):
 
     def _switch_section(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Wheel and isinstance(watched, (QComboBox, QSpinBox)):
+            if not watched.hasFocus():
+                # Forward rather than dropping the wheel delta when the pointer
+                # crosses a field. Keep native wheel handling after click or Tab.
+                viewport = self._stack.currentWidget().viewport()
+                QApplication.sendEvent(viewport, event)
+                return True
+        elif event.type() == QEvent.Type.Resize and watched is self._mcp_viewport:
+            self._fit_server_cards(event.size().width())
+        return super().eventFilter(watched, event)
 
     # ── Section: Accounts ────────────────────────────────────────
 
@@ -351,6 +397,7 @@ class SettingsDialog(QDialog):
         row.addWidget(self._openai_oauth_btn)
 
         self._openai_oauth_status = QLabel("")
+        self._openai_oauth_status.setWordWrap(True)
         self._openai_oauth_status.setStyleSheet(
             f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
         )
@@ -397,6 +444,7 @@ class SettingsDialog(QDialog):
         claude_row.addWidget(self._claude_oauth_btn)
 
         self._claude_oauth_status = QLabel("")
+        self._claude_oauth_status.setWordWrap(True)
         self._claude_oauth_status.setStyleSheet(
             f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
         )
@@ -444,6 +492,7 @@ class SettingsDialog(QDialog):
         gemini_row.addWidget(self._gemini_oauth_btn)
 
         self._gemini_oauth_status = QLabel("")
+        self._gemini_oauth_status.setWordWrap(True)
         self._gemini_oauth_status.setStyleSheet(
             f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
         )
@@ -463,13 +512,15 @@ class SettingsDialog(QDialog):
         # Which account it is, and the way to another one. Disconnect
         # alone can't do that: Antigravity stays signed in, and signing
         # in again finds the same account without opening the browser.
-        account_row = QHBoxLayout()
         self._gemini_account = QLabel("")
+        self._gemini_account.setWordWrap(True)
         self._gemini_account.setStyleSheet(
             f"font-size: {tc.FONT_SM}px; color: {tc.get('text_secondary')};"
         )
         self._gemini_account.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        account_row.addWidget(self._gemini_account, stretch=1)
+        # Give the address the full row so it fits beside no other controls.
+        self._gemini_account.hide()
+        gemini_inner.addWidget(self._gemini_account)
         self._gemini_switch_btn = QPushButton("Use a different account…")
         self._gemini_switch_btn.setStyleSheet(
             _BTN_OUTLINE + f"QPushButton:disabled {{ color: {tc.get('text_disabled')}; "
@@ -482,8 +533,7 @@ class SettingsDialog(QDialog):
         )
         self._gemini_switch_btn.clicked.connect(self._switch_gemini_account)
         self._gemini_switch_btn.setEnabled(False)
-        account_row.addWidget(self._gemini_switch_btn)
-        gemini_inner.addLayout(account_row)
+        gemini_inner.addWidget(self._gemini_switch_btn, alignment=Qt.AlignmentFlag.AlignRight)
 
         # Shown only when the CLI is missing: the command to install it,
         # on a line of its own so it can be selected and copied.
@@ -602,14 +652,14 @@ class SettingsDialog(QDialog):
 
             # Test result
             test_label = QLabel("")
-            test_label.setFixedWidth(110)
+            test_label.setWordWrap(True)
+            test_label.hide()
             test_label.setStyleSheet(
                 f"font-size: {tc.FONT_SM}px; color: {tc.get('text_tertiary')};"
             )
             self._test_labels[provider["name"]] = test_label
-            row.addWidget(test_label)
-
             api_layout.addLayout(row)
+            api_layout.addWidget(test_label)
 
         # backend_ok is False when keyring fell back to its fail/null
         # backend (no Secret Service / KWallet / pass on this system) —
@@ -650,6 +700,7 @@ class SettingsDialog(QDialog):
         card = QGroupBox()
         card.setStyleSheet(_CARD_STYLE)
         form = QFormLayout(card)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setSpacing(12)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -731,6 +782,7 @@ class SettingsDialog(QDialog):
         card = QGroupBox()
         card.setStyleSheet(_CARD_STYLE)
         form = QFormLayout(card)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setSpacing(10)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -775,6 +827,7 @@ class SettingsDialog(QDialog):
         card = QGroupBox()
         card.setStyleSheet(_CARD_STYLE)
         form = QFormLayout(card)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setSpacing(12)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -846,7 +899,7 @@ class SettingsDialog(QDialog):
             "request and carries on if something you asked for is not done. Uses one "
             "more request per run."
         )
-        form.addRow("", self._completion_check)
+        form.addRow(self._completion_check)
 
         self._task_notes = QCheckBox("Keep task notes on long runs")
         self._task_notes.setChecked(self._settings.get("ai.task_notes") is not False)
@@ -856,11 +909,11 @@ class SettingsDialog(QDialog):
             "in for the earlier steps that have to be left out, and are saved with the "
             "conversation. Uses an extra request now and then on long runs."
         )
-        form.addRow("", self._task_notes)
+        form.addRow(self._task_notes)
 
         self._system_prompt = QTextEdit()
         self._system_prompt.setPlaceholderText("Additional system prompt instructions...")
-        self._system_prompt.setMaximumHeight(100)
+        self._system_prompt.setFixedHeight(100)  # about five lines, on any page height
         self._system_prompt.setStyleSheet(
             f"background: {tc.get('bg_input_deep')}; color: {tc.get('text_primary')}; border: 1px solid {tc.get('border_card')}; "
             f"border-radius: 5px; padding: 6px; font-size: {tc.FONT_MD}px;"
@@ -887,6 +940,7 @@ class SettingsDialog(QDialog):
         notif_card = QGroupBox("Notifications")
         notif_card.setStyleSheet(_CARD_STYLE)
         notif_form = QFormLayout(notif_card)
+        notif_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         notif_form.setSpacing(12)
         notif_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -896,7 +950,7 @@ class SettingsDialog(QDialog):
         self._notifications_enabled.setToolTip(
             "Show desktop notifications when the app is in the background"
         )
-        notif_form.addRow("", self._notifications_enabled)
+        notif_form.addRow(self._notifications_enabled)
 
         self._notify_long_response_secs = QSpinBox()
         self._notify_long_response_secs.setRange(5, 600)
@@ -913,15 +967,50 @@ class SettingsDialog(QDialog):
 
         self._approve_from_notification = QCheckBox("Allow commands from the notification")
         self._approve_from_notification.setStyleSheet(_CHECKBOX_STYLE)
-        self._approve_from_notification.setChecked(
-            self._settings.get("notifications.approve_from_notification") is True
-        )
+        allow = self._settings.get("notifications.approve_from_notification")
+        self._approve_from_notification.setChecked(allow is True)
         self._approve_from_notification.setToolTip(
             "On Linux, offer Allow for specific test commands such as make test "
             "in the project root. These commands may run project code and appear "
             "on the lock screen. Other approvals stay in the app."
         )
-        notif_form.addRow("", self._approve_from_notification)
+        notif_form.addRow(self._approve_from_notification)
+
+        from polyglot_ai.core.notifications import clean_allowed_commands
+
+        self._allowed_commands = QPlainTextEdit()
+        self._allowed_commands.setPlaceholderText(
+            "One command per line, exactly as the AI runs it, e.g.\n"
+            "docker compose run --rm backend python manage.py test -v 2"
+        )
+        self._allowed_commands.setPlainText(
+            "\n".join(clean_allowed_commands(self._settings.get(self._commands_key)))
+            if self._commands_key
+            else ""
+        )
+        self._allowed_commands.setFixedHeight(76)
+        self._allowed_commands.setStyleSheet(
+            f"background: {tc.get('bg_input_deep')}; color: {tc.get('text_primary')}; "
+            f"border: 1px solid {tc.get('border_card')}; border-radius: 5px; padding: 4px; "
+            f"font-size: {tc.FONT_MD}px; font-family: 'JetBrains Mono', 'Fira Code', monospace;"
+        )
+        self._allowed_commands.setToolTip(
+            "Your own commands that may be allowed from the notification too, "
+            "besides make test, pytest and the other built-in test commands. "
+            "Each must match exactly, run in the project root: the same command "
+            "with anything added or changed is approved in the app. They can run "
+            "anything they are written to run, and are shown on the notification."
+        )
+        if self._commands_key:
+            self._allowed_commands.setEnabled(self._approve_from_notification.isChecked())
+            self._approve_from_notification.toggled.connect(self._allowed_commands.setEnabled)
+            self._allowed_commands.setToolTip(
+                self._commands_project + "\n" + self._allowed_commands.toolTip()
+            )
+        else:
+            self._allowed_commands.setEnabled(False)
+            self._allowed_commands.setPlaceholderText("Open a project to add commands.")
+        notif_form.addRow("Also allow in this project:", self._allowed_commands)
 
         layout.addWidget(notif_card)
         layout.addStretch()
@@ -944,6 +1033,7 @@ class SettingsDialog(QDialog):
         card = QGroupBox()
         card.setStyleSheet(_CARD_STYLE)
         form = QFormLayout(card)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setSpacing(12)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -990,8 +1080,8 @@ class SettingsDialog(QDialog):
 
         for i, entry in enumerate(MCP_CATALOG):
             card = self._create_server_card(entry)
-            row, col = divmod(i, 2)
-            self._mcp_grid.addWidget(card, row, col)
+            self._mcp_grid.addWidget(card, i, 0)
+        self._mcp_columns = 1
 
         layout.addLayout(self._mcp_grid)
 
@@ -1033,12 +1123,28 @@ class SettingsDialog(QDialog):
         layout.addStretch()
 
         scroll.setWidget(page)
+        self._mcp_viewport = scroll.viewport()
+        self._mcp_viewport.installEventFilter(self)
         return scroll
+
+    def _fit_server_cards(self, width: int) -> None:
+        """Use two columns only when the viewport can fit both cards."""
+        cards = [entry["card"] for entry in self._mcp_cards.values()]
+        margins = self._mcp_grid.parentWidget().layout().contentsMargins()
+        available = width - margins.left() - margins.right()
+        minimum = max((card.minimumSizeHint().width() for card in cards), default=0)
+        columns = 2 if available >= 2 * minimum + self._mcp_grid.spacing() else 1
+        if columns == self._mcp_columns:
+            return
+        self._mcp_columns = columns
+        for index, card in enumerate(cards):
+            self._mcp_grid.removeWidget(card)
+            self._mcp_grid.addWidget(card, *divmod(index, columns))
 
     def _create_server_card(self, entry: dict) -> QWidget:
         """Create a marketplace card for one MCP server."""
         card = QWidget()
-        card.setFixedHeight(124)
+        card.setMinimumHeight(124)
         card.setStyleSheet(
             f"QWidget {{"
             f"  background-color: {tc.get('bg_card')}; border: 1px solid {tc.get('border_card')};"
@@ -1095,6 +1201,7 @@ class SettingsDialog(QDialog):
         status.setStyleSheet(
             f"font-size: {tc.FONT_XS}px; color: {tc.get('accent_success_muted')}; background: transparent; border: none;"
         )
+        status.setWordWrap(True)
         bottom.addWidget(status)
         bottom.addStretch()
         auto = QCheckBox("Run tools without asking")
@@ -1166,6 +1273,7 @@ class SettingsDialog(QDialog):
             else:
                 widgets["btn"].setText("Connect")
                 widgets["status"].setText("")
+        self._fit_server_cards(self._mcp_viewport.width())
 
     def _toggle_mcp_server(self, server_id: str) -> None:
         """Connect or disconnect an MCP server from the catalog."""
@@ -1440,6 +1548,7 @@ class SettingsDialog(QDialog):
         """Name the account under the status line, while one is in use."""
         name = self._gemini_account_name if signed_in else ""
         self._gemini_account.setText(f"Account: {name}" if name else "")
+        self._gemini_account.setVisible(bool(name))
 
     def _on_gemini_account_found(self, generation: int, account: str) -> None:
         if generation != self._gemini_generation:
@@ -1792,6 +1901,7 @@ class SettingsDialog(QDialog):
         def show(text: str, colour: str, tip: str = "") -> None:
             try:
                 label.setText(text)
+                label.show()
                 label.setToolTip(tip)
                 label.setStyleSheet(f"font-size: {tc.FONT_SM}px; color: {tc.get(colour)};")
             except RuntimeError:
@@ -1954,6 +2064,7 @@ class SettingsDialog(QDialog):
         outer.addLayout(self._status_layout)
 
         self._status_empty = QLabel("Nothing is set up yet. Sign in or add a key below, then save.")
+        self._status_empty.setWordWrap(True)
         self._status_empty.setStyleSheet(
             f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')};"
         )
@@ -2196,6 +2307,17 @@ class SettingsDialog(QDialog):
             "notifications.approve_from_notification",
             self._approve_from_notification.isChecked(),
         )
+        from polyglot_ai.core.notifications import clean_allowed_commands
+
+        if self._commands_key:
+            await self._settings.set(
+                self._commands_key,
+                list(
+                    clean_allowed_commands(
+                        self._allowed_commands.document().toRawText().split("\u2029")
+                    )
+                ),
+            )
         await self._settings.set(
             "notifications.ai_long_response_seconds", self._notify_long_response_secs.value()
         )
