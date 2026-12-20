@@ -23,6 +23,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.40" date="2026-12-20">
+      <description>
+        <p>Review in app from the approval notification. It, or a
+        click on the notification itself, takes you to the waiting
+        card in the chat. When Allow once isn't offered, the card says
+        why.</p>
+        <p>Add to project list on an approval card: confirm the exact
+        command and project, and future requests for it can be allowed
+        from the notification. The request in front of you is still
+        yours to approve or reject.</p>
+      </description>
+    </release>
     <release version="0.18.39" date="2026-12-20">
       <description>
         <p>Screenshots and files in the review loop. Paste or drop
