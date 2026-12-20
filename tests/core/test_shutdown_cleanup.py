@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import asyncio
 
-from polyglot_ai.app import cancel_pending_tasks, close_databases
+import pytest
+
+from polyglot_ai.app import cancel_pending_tasks, close_databases, run_until_done
 
 
 def test_cancel_pending_tasks_drains_stragglers():
@@ -152,3 +154,128 @@ async def test_disconnect_all_closes_stderr_log(tmp_path, monkeypatch):
     await client.disconnect_all()
     assert fh.closed
     assert client._stderr_log is None
+
+
+# ── Driving the Qt loop through startup and shutdown ────────────────
+
+
+def _qt_loop(qapp):
+    qasync = pytest.importorskip("qasync")
+    return qasync.QEventLoop(qapp)
+
+
+def test_a_task_waking_up_as_a_shutdown_step_ends_stays_inside_the_loop(qapp):
+    """Reproduced from a session log: quitting while startup's requests were
+    in flight logged "no running event loop" from httpcore and the MCP
+    client. qasync's ``run_until_complete`` lets Qt run once more after it
+    has cleared the running loop, and a task resumed there fails."""
+    loop = _qt_loop(qapp)
+    outside = []
+
+    async def streaming():  # a reply arriving chunk by chunk
+        while True:
+            await asyncio.sleep(0)
+            if asyncio._get_running_loop() is None:
+                outside.append(1)
+
+    async def instant():
+        return None
+
+    try:
+        task = loop.create_task(streaming())
+        run_until_done(loop, asyncio.sleep(0.02))
+        for _ in range(6):  # as many steps as shutdown takes
+            run_until_done(loop, instant())
+        assert not task.done()  # still waiting, for the next run
+        assert cancel_pending_tasks(loop) >= 1
+        assert task.cancelled()
+    finally:
+        loop.close()
+    assert outside == []
+
+
+def test_run_until_done_returns_the_result_and_raises_the_error(qapp):
+    loop = _qt_loop(qapp)
+
+    async def answer():
+        await asyncio.sleep(0)
+        return 42
+
+    async def broken():
+        await asyncio.sleep(0)
+        raise ValueError("disconnect failed")
+
+    try:
+        assert run_until_done(loop, answer()) == 42
+        with pytest.raises(ValueError, match="disconnect failed"):
+            run_until_done(loop, broken())
+        assert run_until_done(loop, answer()) == 42  # the loop still runs
+        assert not loop.is_running()
+    finally:
+        loop.close()
+
+
+def test_run_until_done_works_on_a_plain_asyncio_loop():
+    loop = asyncio.new_event_loop()
+    try:
+
+        async def answer():
+            await asyncio.sleep(0)
+            return "done"
+
+        assert run_until_done(loop, answer()) == "done"
+        assert not loop.is_running()
+    finally:
+        loop.close()
+
+
+def test_a_loop_stopped_early_says_so_and_a_later_run_is_not_stopped():
+    loop = asyncio.new_event_loop()
+    try:
+        first = asyncio.ensure_future(asyncio.sleep(0.05), loop=loop)
+        loop.call_soon(loop.stop)  # something else stops the loop first
+        with pytest.raises(RuntimeError, match="stopped before"):
+            run_until_done(loop, first)
+
+        async def answer():
+            await asyncio.sleep(0.3)  # the first one finishes meanwhile
+            return 1
+
+        assert run_until_done(loop, answer()) == 1
+        assert first.done()
+    finally:
+        loop.close()
+
+
+def test_shutdown_never_drives_the_loop_with_qasyncs_run_until_complete():
+    from pathlib import Path
+
+    import polyglot_ai.app as app_module
+
+    source = Path(app_module.__file__).read_text(encoding="utf-8")
+    calls = [
+        line
+        for line in source.splitlines()
+        if "loop.run_until_complete(" in line and "``" not in line  # code, not the docstring
+    ]
+    assert calls == [], calls
+
+
+@pytest.mark.parametrize("use_qt", [False, True], ids=["asyncio", "qasync"])
+def test_stop_already_queued_by_a_completed_step_cannot_stop_next_run(qapp, use_qt):
+    loop = _qt_loop(qapp) if use_qt else asyncio.new_event_loop()
+
+    async def finish_and_stop():
+        # Completion queues the done callback after the independent stop.
+        if use_qt:
+            qapp.quit()
+        else:
+            loop.stop()
+        return 1
+
+    try:
+        assert run_until_done(loop, finish_and_stop()) == 1
+        assert run_until_done(loop, asyncio.sleep(0.01, result=2)) == 2
+    finally:
+        cancel_pending_tasks(loop)
+        loop.close()

@@ -22,6 +22,42 @@ from polyglot_ai.ui.theme import ThemeManager
 logger = logging.getLogger(__name__)
 
 
+def run_until_done(loop: asyncio.AbstractEventLoop, awaitable):
+    """``loop.run_until_complete(awaitable)``, without qasync's extra pass.
+
+    qasync's ``run_until_complete`` stops the loop, tells asyncio that no
+    loop is running, and only then lets Qt process its events once more.
+    Every asyncio callback is a Qt timer, so a task that was waking up as
+    the step finished (a reply streaming in, an MCP server's output) is
+    resumed in that pass with no running loop, and fails with "no running
+    event loop" / "unknown async library". Shutdown made six such calls
+    while startup's requests were still in flight.
+
+    Running the loop until the awaitable is done and stopping it from the
+    awaitable's own callback leaves anything still waiting for the next
+    run, inside the loop. Works on any asyncio loop.
+    """
+    future = asyncio.ensure_future(awaitable, loop=loop)
+
+    active = True
+
+    def stop(_done) -> None:
+        if active:
+            loop.stop()
+
+    future.add_done_callback(stop)
+    try:
+        loop.run_forever()
+    finally:
+        # A completed future may already have queued stop on the loop.
+        # Removing the callback alone cannot cancel that queued invocation.
+        active = False
+        future.remove_done_callback(stop)
+    if not future.done():
+        raise RuntimeError("Event loop stopped before the awaitable completed.")
+    return future.result()
+
+
 def close_databases(loop: asyncio.AbstractEventLoop, timeout: float = 8.0) -> None:
     """Disconnect the Database panel's connections and stop their tunnels.
 
@@ -39,7 +75,7 @@ def close_databases(loop: asyncio.AbstractEventLoop, timeout: float = 8.0) -> No
     manager = getattr(explorer, "_global_db_manager", None)
     if manager is not None:
         try:
-            loop.run_until_complete(asyncio.wait_for(manager.disconnect_all(), timeout))
+            run_until_done(loop, asyncio.wait_for(manager.disconnect_all(), timeout))
         except Exception:
             logger.exception("Error disconnecting databases at shutdown")
     tunnels = sys.modules.get("polyglot_ai.core.db_tunnel")
@@ -63,7 +99,7 @@ def cancel_pending_tasks(loop: asyncio.AbstractEventLoop) -> int:
 
     Returns the number of tasks that were cancelled. Safe to call with no
     pending tasks (returns 0). Must be called while ``loop`` is not already
-    running (i.e. between ``run_until_complete`` calls at shutdown).
+    running (i.e. between ``run_until_done`` calls at shutdown).
     """
     try:
         pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
@@ -75,7 +111,7 @@ def cancel_pending_tasks(loop: asyncio.AbstractEventLoop) -> int:
     for task in pending:
         task.cancel()
     # Drain so each cancelled task runs its except/finally to completion.
-    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+    run_until_done(loop, asyncio.gather(*pending, return_exceptions=True))
     return len(pending)
 
 
@@ -276,7 +312,7 @@ def main() -> None:
         await settings.load()
         logger.info("Core services initialized")
 
-    loop.run_until_complete(init_services())
+    run_until_done(loop, init_services())
     startup_timer.mark("lock, core services, database + settings load")
 
     # Load custom fonts if available
@@ -611,7 +647,7 @@ def main() -> None:
                     for key, value in session.items():
                         await settings.set(key, value)
 
-                loop.run_until_complete(_save_session())
+                run_until_done(loop, _save_session())
             except Exception:
                 logger.exception("Error saving session")
 
@@ -619,8 +655,8 @@ def main() -> None:
             terminal.stop_terminal()
             close_databases(loop)
             try:
-                loop.run_until_complete(mcp_client.disconnect_all())
-                loop.run_until_complete(db.close())
+                run_until_done(loop, mcp_client.disconnect_all())
+                run_until_done(loop, db.close())
                 # Cancel any still-pending background tasks (e.g. the Arduino
                 # panel's in-flight board detection) so the loop doesn't get
                 # torn down with tasks mid-await — which logs "Task was
@@ -635,7 +671,7 @@ def main() -> None:
                 # not delay shutdown noticeably.
                 import asyncio as _asyncio
 
-                loop.run_until_complete(_asyncio.sleep(0.15))
+                run_until_done(loop, _asyncio.sleep(0.15))
             except Exception:
                 logger.exception("Error during async cleanup")
     finally:
