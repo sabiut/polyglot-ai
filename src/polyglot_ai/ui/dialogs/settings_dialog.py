@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -129,6 +129,38 @@ _SECTION_TITLE = f"font-size: {tc.FONT_XL}px; font-weight: bold; color: {tc.get(
 _SECTION_DESC = f"font-size: {tc.FONT_MD}px; color: {tc.get('text_tertiary')}; margin-bottom: 12px;"
 
 
+class _PageScroll(QScrollArea):
+    """A settings page: scrolls up and down, never sideways.
+
+    A plain scroll area asks for almost no width, so a page whose fields
+    need more than the dialog gives them (wider fonts and widgets on
+    Windows) gained a sideways scroll bar and fields cut off at the
+    right edge. This one asks for the width its page needs, so the
+    dialog can't be made narrower than its widest page.
+    """
+
+    def setWidget(self, widget: QWidget) -> None:  # noqa: N802 - Qt name
+        super().setWidget(widget)
+        widget.installEventFilter(self)
+
+    def eventFilter(self, watched, event):  # noqa: N802 - Qt name
+        if watched is self.widget() and event.type() == QEvent.Type.LayoutRequest:
+            self.updateGeometry()  # the page's needs changed: so do ours
+        return super().eventFilter(watched, event)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt name
+        hint = super().minimumSizeHint()
+        page = self.widget()
+        if page is None:
+            return hint
+        needed = (
+            page.minimumSizeHint().expandedTo(page.minimumSize()).width()
+            + self.verticalScrollBar().sizeHint().width()
+            + 2 * self.frameWidth()
+        )
+        return QSize(max(hint.width(), needed), hint.height())
+
+
 def _scrolling(page: QWidget) -> QWidget:
     """``page`` in a scroll area, unless it is one already.
 
@@ -138,7 +170,7 @@ def _scrolling(page: QWidget) -> QWidget:
     """
     if isinstance(page, QScrollArea):
         return page
-    scroll = QScrollArea()
+    scroll = _PageScroll()
     scroll.setWidgetResizable(True)
     scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
     scroll.setWidget(page)
@@ -155,6 +187,28 @@ _HEALTH_MARKS = {
 
 class SettingsDialog(QDialog):
     """Application settings dialog with sidebar navigation."""
+
+    #: The smallest the dialog gets, unless a page needs more width.
+    SMALLEST = (700, 540)
+
+    def event(self, event):  # noqa: N802 - Qt name
+        if event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Show):
+            self._fit_widest_page()
+        return super().event(event)
+
+    def _fit_widest_page(self) -> None:
+        """No narrower than the widest page needs, so no page scrolls sideways.
+
+        A fixed minimum size overrides what the layout asks for: with
+        Windows' wider fonts and widgets the pages needed more than 700
+        pixels and were cut off at the right edge instead.
+        """
+        layout = self.layout()
+        if layout is None:
+            return
+        width = max(self.SMALLEST[0], layout.totalMinimumSize().width())
+        if width != self.minimumWidth():
+            self.setMinimumWidth(width)
 
     oauth_status_changed = pyqtSignal(str, str)
     claude_oauth_status_changed = pyqtSignal(str, str)
@@ -194,7 +248,7 @@ class SettingsDialog(QDialog):
         self._mcp_viewport = None
 
         self.setWindowTitle("Settings")
-        self.setMinimumSize(700, 540)
+        self.setMinimumSize(*self.SMALLEST)
         self.resize(860, 640)
         self.setStyleSheet(f"QDialog {{ background-color: {tc.get('bg_base')}; }}")
 
@@ -362,7 +416,7 @@ class SettingsDialog(QDialog):
     # ── Section: Accounts ────────────────────────────────────────
 
     def _create_accounts_section(self) -> QWidget:
-        scroll = QScrollArea()
+        scroll = _PageScroll()
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
 

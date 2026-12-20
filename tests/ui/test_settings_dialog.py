@@ -191,6 +191,28 @@ def test_the_default_for_allow_from_the_notification_is_on():
     assert DEFAULTS["notifications.approve_from_notification"] is True
 
 
+def _too_wide(page) -> str:
+    """Why a page scrolls sideways: the widgets that need the most width."""
+    from PyQt6.QtWidgets import QWidget
+
+    inner = page.widget()
+    rows = sorted(
+        (
+            (max(c.minimumSizeHint().width(), c.minimumWidth()), type(c).__name__, c)
+            for c in inner.findChildren(QWidget)
+            if c.isVisibleTo(inner) and type(c).__name__ not in ("QWidget", "QFrame", "QGroupBox")
+        ),
+        key=lambda row: -row[0],
+    )[:6]
+    named = ", ".join(
+        f"{width} {kind} {getattr(c, 'text', lambda: '')()[:30]!r}" for width, kind, c in rows
+    )
+    return (
+        f"page needs {inner.minimumSizeHint().width()} px, viewport has "
+        f"{page.viewport().width()} px; widest: {named}"
+    )
+
+
 @pytest.mark.parametrize(
     "index", range(6), ids=["accounts", "editor", "panels", "ai", "terminal", "mcp"]
 )
@@ -207,7 +229,7 @@ def test_every_page_scrolls_instead_of_squeezing_its_fields(dialog, qtbot, index
     page = dialog._stack.currentWidget()
     assert isinstance(page, QScrollArea)
     # The page fills the dialog's width; only its height scrolls.
-    assert page.horizontalScrollBar().maximum() == 0
+    assert page.horizontalScrollBar().maximum() == 0, _too_wide(page)
     assert page.widgetResizable() and page.widget().width() == page.viewport().width()
     cut = [
         f"{type(field).__name__} {field.height()} < {field.sizeHint().height()}"
@@ -320,7 +342,7 @@ def test_accounts_fit_with_a_long_address_and_api_test_result(dialog, qtbot):
     qtbot.waitUntil(dialog._test_labels["anthropic"].isVisible)
     page = dialog._stack.currentWidget()
     assert dialog._gemini_account.isVisible()
-    assert page.horizontalScrollBar().maximum() == 0
+    assert page.horizontalScrollBar().maximum() == 0, _too_wide(page)
     assert page.widget().width() == page.viewport().width()
 
 
@@ -375,3 +397,10 @@ def test_project_commands_require_a_project_and_do_not_load_old_global_list(
         loop.run_until_complete(dlg._save())
         assert settings.get("notifications.allowed_commands") == ["global command"]
     assert settings.get(command_settings_key(tmp_path)) == ["npm run check"]
+
+
+def test_with_room_to_spare_the_smallest_size_stays_as_it_was(dialog, qtbot):
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    assert dialog.minimumWidth() == SettingsDialog.SMALLEST[0]
+    assert dialog.minimumHeight() == SettingsDialog.SMALLEST[1]
