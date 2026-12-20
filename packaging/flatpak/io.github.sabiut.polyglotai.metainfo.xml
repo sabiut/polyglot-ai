@@ -23,6 +23,23 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.42" date="2026-12-20">
+      <description>
+        <p>From review to commit. When the reviewer approves, the chat
+        says so plainly, the builder drafts the commit message, and a
+        card offers what fits the branch: commit, commit and push, a
+        pull request, or a new branch and a pull request. Whether a
+        project commits to its main branch or works through pull
+        requests is asked once and remembered.</p>
+        <p>Every step is confirmed first. Only the files the loop
+        changed are committed, and only while they are still the ones
+        the reviewer approved. When the project documents its release,
+        Release asks the builder to follow it, with your approval for
+        each push, tag and publish.</p>
+        <p>The window title now shows the project and the app, without
+        the version.</p>
+      </description>
+    </release>
     <release version="0.18.41" date="2026-12-20">
       <description>
         <p>Editor fixes. Closing a Markdown file with unsaved changes
