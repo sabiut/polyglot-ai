@@ -217,11 +217,18 @@ def _too_wide(page) -> str:
     "index", range(6), ids=["accounts", "editor", "panels", "ai", "terminal", "mcp"]
 )
 @pytest.mark.parametrize("size", [(860, 640), (700, 540)], ids=["default", "minimum"])
-def test_every_page_scrolls_instead_of_squeezing_its_fields(dialog, qtbot, index, size):
+def test_every_page_scrolls_instead_of_squeezing_its_fields(
+    dialog, qtbot, monkeypatch, index, size
+):
     """A page taller than the dialog was squeezed: the AI page's fields were
     drawn shorter than their text once it outgrew the default height."""
     from PyQt6.QtWidgets import QComboBox, QScrollArea, QSpinBox, QTextEdit
 
+    from PyQt6.QtCore import QRect
+
+    # A monitor with room for every page. Offscreen Qt's screen is 800
+    # pixels wide, less than Windows' wider fonts need.
+    monkeypatch.setattr(dialog, "_available_geometry", lambda: QRect(0, 0, 3000, 1080))
     dialog.resize(*size)
     dialog.show()
     dialog._stack.setCurrentIndex(index)
@@ -346,7 +353,12 @@ def test_mcp_grid_reflows_on_resize(dialog, qtbot, monkeypatch):
     assert side_by_side  # back to two columns at the end
 
 
-def test_accounts_fit_with_a_long_address_and_api_test_result(dialog, qtbot):
+def test_accounts_fit_with_a_long_address_and_api_test_result(dialog, qtbot, monkeypatch):
+    from PyQt6.QtCore import QRect
+
+    # A monitor with room for every page. Offscreen Qt's screen is 800
+    # pixels wide, less than Windows' wider fonts need.
+    monkeypatch.setattr(dialog, "_available_geometry", lambda: QRect(0, 0, 3000, 1080))
     dialog.resize(700, 540)
     dialog.show()
     qtbot.waitExposed(dialog)
