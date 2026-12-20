@@ -23,6 +23,15 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.41" date="2026-12-20">
+      <description>
+        <p>Editor fixes. Closing a Markdown file with unsaved changes
+        now asks to save it first. After you drag a tab to a new
+        place, opening or reloading a file goes to the right tab. A
+        failed Save As says so and leaves the file untitled, and Save
+        As won't write over a file that is open in another tab.</p>
+      </description>
+    </release>
     <release version="0.18.40" date="2026-12-20">
       <description>
         <p>Review in app from the approval notification. It, or a
