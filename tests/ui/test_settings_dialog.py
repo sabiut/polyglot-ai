@@ -325,10 +325,22 @@ def test_mcp_grid_reflows_on_resize(dialog, qtbot):
     qtbot.waitExposed(dialog)
     page = dialog._stack.currentWidget()
     first, second, *_ = list(dialog._mcp_cards.values())
-    for width, side_by_side in [(1050, True), (700, False), (1050, True)]:
+    cards = [entry["card"] for entry in dialog._mcp_cards.values()]
+    grid = dialog._mcp_grid
+    margins = grid.parentWidget().layout().contentsMargins()
+    two_columns = 2 * max(c.minimumSizeHint().width() for c in cards) + grid.spacing()
+    # As narrow as the dialog goes (wider than 700 where the other pages
+    # need it, as on Windows), and wide enough for two cards.
+    narrow = dialog.minimumWidth()
+    wide = narrow + two_columns + margins.left() + margins.right()
+    for width in (wide, narrow, wide):
         dialog.resize(width, 540)
+        qtbot.waitUntil(lambda: page.viewport().width() <= width)
+        room = page.viewport().width() - margins.left() - margins.right()
+        side_by_side = room >= two_columns
         qtbot.waitUntil(lambda: (first["card"].y() == second["card"].y()) == side_by_side)
         assert page.horizontalScrollBar().maximum() == 0
+    assert side_by_side  # back to two columns at the end
 
 
 def test_accounts_fit_with_a_long_address_and_api_test_result(dialog, qtbot):
@@ -402,5 +414,7 @@ def test_project_commands_require_a_project_and_do_not_load_old_global_list(
 def test_with_room_to_spare_the_smallest_size_stays_as_it_was(dialog, qtbot):
     dialog.show()
     qtbot.waitExposed(dialog)
-    assert dialog.minimumWidth() == SettingsDialog.SMALLEST[0]
+    # 700 wide, unless a page needs more (Windows' wider widgets: 944).
+    needed = dialog.layout().totalMinimumSize().width()
+    assert dialog.minimumWidth() == max(SettingsDialog.SMALLEST[0], needed)
     assert dialog.minimumHeight() == SettingsDialog.SMALLEST[1]
