@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from polyglot_ai.constants import APP_NAME, APP_VERSION
+from polyglot_ai.constants import APP_NAME
 from polyglot_ai.core.action_registry import ActionRegistry
 from polyglot_ai.ui.panels.chat_panel import ChatPanel
 from polyglot_ai.ui.panels.cicd_panel import CICDPanel
@@ -78,10 +78,19 @@ def _window_is_alive(widget) -> bool:
         return True
 
 
+def window_title(project: str | None = None) -> str:
+    """The project's name and the app's ("polyglot-ai · Polyglot AI"), or the app's alone.
+
+    The version is in Help → About, not the title bar, as in other
+    desktop editors.
+    """
+    return f"{project} · {APP_NAME}" if project else APP_NAME
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
+        self.setWindowTitle(window_title())
 
         # Adaptive minimum and initial size based on the actual screen
         from polyglot_ai.ui import theme_colors as _tc
@@ -1030,7 +1039,7 @@ class MainWindow(QMainWindow):
         self._arduino_project_root = path
         if self._arduino_panel is not None:
             self._arduino_panel.set_project_root(path)
-        self.setWindowTitle(f"{path.name} — {APP_NAME} v{APP_VERSION}")
+        self.setWindowTitle(window_title(path.name))
         self.statusBar().showMessage(f"Project: {path}")
 
     def _on_editor_tab_changed(self, index: int) -> None:

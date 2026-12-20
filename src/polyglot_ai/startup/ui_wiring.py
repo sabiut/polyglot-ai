@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from polyglot_ai.constants import APP_NAME, APP_VERSION, EVT_INDEX_READY
+from polyglot_ai.constants import EVT_INDEX_READY
 from polyglot_ai.core.async_utils import safe_task
 from polyglot_ai.startup.services import register_ai_providers, sync_cli_subscriptions
 
@@ -326,7 +326,9 @@ def wire_open_project(window, event_bus, settings=None):
     def _activate_project(path: Path, *, keep_previous: bool = False) -> None:
         project_manager.open_project(path)
         window._file_explorer.set_root(path, keep_previous=keep_previous)
-        window.setWindowTitle(f"{path.name} — {APP_NAME} v{APP_VERSION}")
+        from polyglot_ai.ui.main_window import window_title
+
+        window.setWindowTitle(window_title(path.name))
         window.statusBar().showMessage(f"Project: {path}")
         if settings is not None:
             safe_task(
