@@ -23,6 +23,26 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.38" date="2026-12-20">
+      <description>
+        <p>A list of commands. Type / in the chat input and the
+        commands appear above it, each with a line saying what it
+        does. Keep typing to narrow the list, move with the arrow
+        keys, and press Enter or click to choose.</p>
+        <p>Allow from the notification. With Allow commands from the
+        notification turned on in Settings, a common test command
+        such as make test or pytest that is waiting for approval can
+        be allowed from the desktop notification, without returning
+        to the app. It is off by default, Linux only, and every other
+        approval is still answered in the app.</p>
+        <p>Review loop fixes. The report says which findings the
+        builder reports fixed before the reviewer has checked them,
+        the builder requests a command that needs approval instead
+        of stopping to ask, and a long finding title or command no
+        longer widens the chat and pushes the Approve button out of
+        view.</p>
+      </description>
+    </release>
     <release version="0.18.37" date="2026-12-20">
       <description>
         <p>Review loop. One model does the task and a model from
