@@ -490,5 +490,15 @@ class ChangeTracker:
     async def changes(self, old: str, new: str) -> Changes:
         return await asyncio.to_thread(self._changes, old, new)
 
+    def _fingerprints(self, tree: str, names) -> dict:
+        from polyglot_ai.core.review.loop_ship import manifest_fingerprint
+
+        entries = json.loads(self._read(tree))
+        return {name: manifest_fingerprint(entries.get(name)) for name in names}
+
+    async def fingerprints(self, tree: str, names) -> dict:
+        """``loop_ship.fingerprint`` of each of ``names`` as snapshot ``tree`` recorded it."""
+        return await asyncio.to_thread(self._fingerprints, tree, list(names))
+
     def close(self):
         shutil.rmtree(self.store, ignore_errors=True)

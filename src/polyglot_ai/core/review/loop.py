@@ -318,6 +318,16 @@ class LoopState:
     #: first (round 1) and the user chose which findings the builder fixes.
     audit: bool = False
     audit_tree: str = ""
+    #: The paths that already had uncommitted changes when the loop started.
+    preexisting_paths: list[str] = field(default_factory=list)
+    #: Set on approval: each changed path's fingerprint as it was reviewed
+    #: (``loop_ship.fingerprint``; None for a deleted file), so a commit
+    #: can check the files are still what the reviewer approved.
+    approved: dict = field(default_factory=dict)
+    #: The commit message and pull request text (``loop_ship.Draft``).
+    draft: dict = field(default_factory=dict)
+    #: What became of the approved work: route, commit, branch, pr, at.
+    shipped: dict = field(default_factory=dict)
 
     @property
     def scoped_approval(self) -> bool:
@@ -410,6 +420,10 @@ class LoopState:
             "requirements",
             "audit",
             "audit_tree",
+            "preexisting_paths",
+            "approved",
+            "draft",
+            "shipped",
         ):
             if name in data:
                 setattr(state, name, _checked(name, data[name], getattr(state, name)))
@@ -537,8 +551,25 @@ def _checked(name: str, value, default):
             and sum(item["size"] for item in value) <= MAX_LOOP_BYTES
         ):
             return value
-    elif name in ("answers", "fixed_prints"):
+    elif name in ("answers", "fixed_prints", "preexisting_paths"):
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return value
+    elif name == "approved":
+        if isinstance(value, dict) and all(
+            isinstance(path, str)
+            and (
+                entry is None
+                or isinstance(entry, list)
+                and all(isinstance(x, (str, int)) and not isinstance(x, bool) for x in entry)
+            )
+            for path, entry in value.items()
+        ):
+            return value
+    elif name in ("draft", "shipped"):
+        if isinstance(value, dict) and all(
+            isinstance(key, str) and (item is None or isinstance(item, (str, int, bool)))
+            for key, item in value.items()
+        ):
             return value
     elif isinstance(default, bool):
         if isinstance(value, bool):
@@ -1607,6 +1638,31 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
     return f"{builder} built it. {reviewer} has reviewed it in {rounds} and has not approved yet."
 
 
+def approval_line(state: LoopState) -> str:
+    """An approved loop at a glance: round, fixes, checks, files, and whether it's committed."""
+    fixed = len(state.by_status("fixed"))
+    files = len(state.approved) if state.approved else len((state.files or "").splitlines())
+    parts = [
+        f"Round {state.round} of {state.config.max_rounds}",
+        f"{fixed} finding{'s' if fixed != 1 else ''} fixed",
+        "checks passed" if state.checks_ok() else "no passing checks recorded",
+        f"{files} file{'s' if files != 1 else ''} changed",
+    ]
+    shipped = state.shipped
+    if shipped.get("commit"):
+        done = (
+            f"committed as {str(shipped['commit'])[:7]} on {shipped.get('branch') or 'the branch'}"
+        )
+        if shipped.get("pushed"):
+            done += ", pushed"
+        if shipped.get("pr"):
+            done += f", pull request {shipped['pr']}"
+        parts.append(done)
+    else:
+        parts.append("nothing committed yet")
+    return " · ".join(parts)
+
+
 def _findings_table(state: LoopState) -> str:
     rows = []
     for severity in SEVERITY_ORDER:
@@ -1636,12 +1692,16 @@ def report(state: LoopState, names: dict[str, str]) -> str:
     converged = "converged" if state.converged else "not converged"
     # An audit that waits for the user's choice hasn't been reviewed either.
     audit_waiting = stop == Stop.AUDIT
+    if state.converged:
+        title = "Approved by " + (names.get(state.reviewer_id) or "the reviewer")
     if state.converged and state.scoped_approval:
         title = "Approved for selected scope"
     lines = [
         f"**Review loop: {title}**"
         + (f" ({converged})" if state.round and not audit_waiting else "")
     ]
+    if state.converged:
+        lines.append(approval_line(state))
     if state.stop_detail:
         lines.append(state.stop_detail)
     if state.image_warning:

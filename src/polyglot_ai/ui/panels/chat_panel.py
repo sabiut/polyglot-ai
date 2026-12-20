@@ -391,6 +391,7 @@ class ChatPanel(QWidget):
         self._current_conversation: Conversation | None = None
         self._streaming = False
         self._stream_task: asyncio.Task | None = None
+        self._shipping = False
         self._workflow_running = False
         self._workflow_task: asyncio.Task | None = None
         self._workflow_read_only = False
@@ -2204,6 +2205,9 @@ class ChatPanel(QWidget):
             return
         if self._streaming:
             return
+        if self._shipping:
+            self._add_system_message("Wait for the Git operation to finish before sending.")
+            return
         if self._workflow_running:
             self._add_system_message(
                 "A workflow is running. Wait for it to finish, or click Stop to cancel."
@@ -2321,6 +2325,8 @@ class ChatPanel(QWidget):
         self._start_stream_task()
 
     async def _stream_response(self) -> StreamOutcome:
+        if self._shipping:
+            return StreamOutcome.FAILED
         # Include setup failures and cancellation before the first token.
         outcome = StreamOutcome.FAILED
         try:
@@ -2986,7 +2992,7 @@ class ChatPanel(QWidget):
     def _continue_agent(
         self, btn, label, conversation, provider, model_id, display_model, system_prompt
     ) -> None:
-        if self._streaming:
+        if self._streaming or self._shipping:
             return
         if (
             conversation is not self._current_conversation
@@ -3826,6 +3832,9 @@ class ChatPanel(QWidget):
         """
         if not self._workflow_running:
             return False
+        if self._shipping:
+            self._add_system_message(f"Wait for the Git operation to finish before you {action}.")
+            return True
         what = "A review loop" if self._loop_running else "A workflow"
         self._add_system_message(f"{what} is running. Click Stop before you {action}.")
         return True

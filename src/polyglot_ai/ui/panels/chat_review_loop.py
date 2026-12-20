@@ -1004,6 +1004,8 @@ class ReviewLoop:
                 self.ensure_active()
                 outcome = await self._review(changes, cumulative)
                 if outcome[0] == "done":
+                    if outcome[1] == Stop.APPROVED:
+                        await self._approved(cumulative)
                     if outcome[1] == Stop.ROUND_CAP:
                         state.phase = Phase.FIX.value
                         state.fix_reason = "findings" if state.blocking() else "checks"
@@ -1183,6 +1185,84 @@ class ReviewLoop:
             return Stop.NEEDS_YOU, "Send your answer to continue this loop."
         return None
 
+    async def _approved(self, cumulative) -> None:
+        """Record what the reviewer approved, and ask the builder for a commit message.
+
+        The fingerprints let a commit check, later, that the files are
+        still the ones reviewed. Neither step can undo the approval: a
+        failure (or Stop) leaves the app's own message in place of the
+        builder's.
+        """
+        from polyglot_ai.core.review.loop_changes import TrackingError
+        from polyglot_ai.core.review.loop_ship import fallback_draft
+
+        state = self.state
+        names = {f.path for f in cumulative.files} | {
+            f.old_path for f in cumulative.files if f.old_path
+        }
+        try:
+            state.approved = await self.tracker.fingerprints(state.last_tree, sorted(names))
+        except (TrackingError, OSError, ValueError):
+            logger.warning("review loop: could not record the approved files", exc_info=True)
+            state.approved = {}
+        await self._save()
+        draft = None
+        try:
+            draft = await self._draft()
+        except asyncio.CancelledError:
+            pass  # Stop, or another conversation: the approval stands
+        except Exception:
+            logger.warning("review loop: the builder's commit message failed", exc_info=True)
+        state.draft = (draft or fallback_draft(state)).to_dict()
+
+    async def _draft(self):
+        """The builder, told it was approved, drafts the commit message: tools read-only."""
+        from polyglot_ai.core.ai.models import Message
+        from polyglot_ai.core.review.loop_ship import draft_request, parse_draft
+        from polyglot_ai.ui.panels.chat_panel import StreamOutcome
+
+        panel, state = self.panel, self.state
+        self.ensure_active()
+        if (
+            not panel._model_picker.select(state.builder_id)
+            or panel._model_picker.current_id() != state.builder_id
+        ):
+            return None
+        reviewer = model_name(panel, state.reviewer_id)
+        builder = model_name(panel, state.builder_id)
+        declined = state.rounds[-1].declined_only if state.scoped_approval else ""
+        verdict = (
+            f"**Approved for selected scope** · {reviewer} still requested changes for declined findings {declined}."
+            if declined
+            else f"**Approved** · {reviewer} approved round {state.round}."
+        )
+        panel._add_system_message(
+            f"{verdict} {builder} drafts the commit message. Nothing is committed yet."
+        )
+        conversation = panel._current_conversation
+        start = len(conversation.messages)
+        conversation.messages.append(
+            Message(
+                role="user", content=draft_request(reviewer, state.round, declined), origin="app"
+            )
+        )
+        await panel._persist_conversation()
+        panel.set_agent_mode(False, save=False)
+        read_only = panel._workflow_read_only
+        panel._workflow_read_only = True
+        panel._set_agent_status("Review loop · drafting the commit message...")
+        try:
+            outcome = await panel._stream_response()
+        finally:
+            panel._workflow_read_only = read_only
+            panel._set_streaming_ui(True)
+        new = conversation.messages[start:]
+        self._record_usage("commit message", state.builder_id, new)
+        if outcome != StreamOutcome.COMPLETED:
+            return None
+        text = next((m.content for m in reversed(new) if m.role == "assistant" and m.content), "")
+        return parse_draft(text)
+
     @staticmethod
     def _completion(messages) -> tuple[str, str]:
         """The builder's last STATUS line in this phase.
@@ -1226,6 +1306,9 @@ class ReviewLoop:
             return committed
         earlier = await tracker.changes(committed, current)
         state.preexisting = len(earlier.files)
+        state.preexisting_paths = sorted(
+            {f.path for f in earlier.files} | {f.old_path for f in earlier.files if f.old_path}
+        )
         return current
 
     async def _note_files(self) -> None:
@@ -2316,7 +2399,7 @@ def review_card(state: LoopState, result) -> str:
 # ── The end of a loop ───────────────────────────────────────────────
 
 
-def end_notification(state: LoopState) -> tuple[str, str, bool]:
+def end_notification(state: LoopState, reviewer: str = "") -> tuple[str, str, bool]:
     """``(title, body, good news)`` for a loop that ended while the user was away."""
     try:
         stop = Stop(state.stop) if state.stop else None
@@ -2340,6 +2423,12 @@ def end_notification(state: LoopState) -> tuple[str, str, bool]:
     body = text + (f" (round {state.round} of {state.config.max_rounds})" if state.round else "")
     if state.stop_detail and stop != Stop.APPROVED:
         body += ". " + state.stop_detail
+    if stop == Stop.APPROVED:
+        where = f" in {state.project_name}" if state.project_name else ""
+        body = (
+            f"{reviewer or 'The reviewer'} approved the changes{where} "
+            f"(round {state.round} of {state.config.max_rounds}). Ready to commit."
+        )
     if stop == Stop.APPROVED and state.scoped_approval:
         title = "Approved for selected scope"
         body = f"Reviewer requested changes only for declined findings {state.rounds[-1].declined_only}."
@@ -2348,7 +2437,7 @@ def end_notification(state: LoopState) -> tuple[str, str, bool]:
 
 def _finished(panel: "ChatPanel", state: LoopState) -> None:
     _show_end(panel, state)
-    title, body, good_news = end_notification(state)
+    title, body, good_news = end_notification(state, model_name(panel, state.reviewer_id))
     panel._notify_needs_you(title, body, good_news=good_news)
     if getattr(panel, "_task_manager", None) is not None:
         try:
@@ -2417,6 +2506,10 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         # opened an empty Changes tab, which looked like a lost edit.
         actions.append(("View changes", lambda: _open_changes(panel)))
     _add_actions(panel, actions)
+    if stop == Stop.APPROVED:
+        from polyglot_ai.ui.panels.chat_loop_ship import offer
+
+        offer(panel, state)
 
 
 def next_step(state: LoopState) -> tuple[str, str]:
@@ -2636,6 +2729,27 @@ class LoopSetup(QFrame):
             "reviewer sees only what the loop itself changes."
         )
         form.addRow("", self.from_commit)
+        from polyglot_ai.ui.panels import chat_loop_ship
+
+        # Per project, unlike the rest: how approved work on the default
+        # branch is committed (asked the first time if left on Ask).
+        self.ship_mode = QComboBox()
+        for title, value in [
+            ("Ask the first time", ""),
+            ("Commit to the default branch", "solo"),
+            ("New branch and pull request", "team"),
+        ]:
+            self.ship_mode.addItem(title, value)
+        self.ship_mode.setCurrentIndex(
+            max(0, self.ship_mode.findData(chat_loop_ship.project_mode(panel) or ""))
+        )
+        self.ship_mode.setToolTip(
+            "For this project: what the chat offers first once the reviewer approves work on "
+            "the default branch. On any other branch it offers a pull request. Nothing is "
+            "committed until you confirm."
+        )
+        self.ship_mode.setEnabled(chat_loop_ship.mode_key(panel) is not None)
+        form.addRow("After approval:", self.ship_mode)
         layout.addLayout(form)
         self.warning = QLabel()
         self.warning.setWordWrap(True)
@@ -2649,6 +2763,7 @@ class LoopSetup(QFrame):
         self.floor.currentIndexChanged.connect(self._changed)
         self.checks.toggled.connect(self._changed)
         self.from_commit.toggled.connect(self._changed)
+        self.ship_mode.currentIndexChanged.connect(self._ship_mode_changed)
         self.enabled.toggled.connect(self._enabled_changed)
         self.swap.clicked.connect(self._swap)
         self.setMinimumWidth(380)
@@ -2691,6 +2806,11 @@ class LoopSetup(QFrame):
     def _changed(self, *_):
         save_config(self.panel, self.config())
         self._refresh_notes()
+
+    def _ship_mode_changed(self, *_):
+        from polyglot_ai.ui.panels import chat_loop_ship
+
+        chat_loop_ship.set_project_mode(self.panel, self.ship_mode.currentData() or None)
 
     def _enabled_changed(self, on: bool) -> None:
         self.panel._save_setting(ENABLED_KEY, on)

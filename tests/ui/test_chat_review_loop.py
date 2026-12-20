@@ -204,6 +204,11 @@ def _resume(panel) -> QPushButton | None:
 # ── A loop that converges ───────────────────────────────────────────
 
 
+def _draft(message) -> bool:
+    """The app's request for a commit message after approval."""
+    return message.origin == "app" and "Draft the commit message" in (message.content or "")
+
+
 @pytest.mark.asyncio
 async def test_build_review_fix_review_approved(qtbot, project):
     builder = _Model(
@@ -234,7 +239,9 @@ async def test_build_review_fix_review_approved(qtbot, project):
     first, second = (r["messages"][0]["content"] for r in reviewer.requests)
     assert "+retries = forever" in first and "-retries = 0" in first
     assert "-retries = forever" in second and "+retries = 5" in second
-    assert "Review loop: Approved by the reviewer** (converged)" in "\n".join(_texts(panel))
+    assert "Review loop: Approved by GPT-5.6 Sol (ChatGPT)** (converged)" in "\n".join(
+        _texts(panel)
+    )
 
 
 @pytest.mark.asyncio
@@ -274,7 +281,7 @@ async def test_findings_reach_the_builder_as_an_app_message(qtbot, project):
 
     state = await _run(panel)
 
-    fix = [m for m in panel._current_conversation.messages if m.origin == "app"]
+    fix = [m for m in panel._current_conversation.messages if m.origin == "app" and not _draft(m)]
     assert len(fix) == 1 and "F1 [high] src/upload.py:1 — Retries never stop" in fix[0].content
     assert fix[0].content not in _texts(panel)  # kept, not shown
     # The review card is shown, and kept out of the builder's conversation.
@@ -468,7 +475,9 @@ async def test_stop_during_the_build_and_resume(qtbot, project):
     await asyncio.wait_for(panel._workflow_task, timeout=20)
     state = panel._saved_loop
     assert state.stop == Stop.APPROVED
-    resumed = [m for m in panel._current_conversation.messages if m.origin == "app"]
+    resumed = [
+        m for m in panel._current_conversation.messages if m.origin == "app" and not _draft(m)
+    ]
     assert resumed and "Carry on with the task" in resumed[-1].content
 
 
@@ -791,9 +800,11 @@ async def test_answer_continues_original_task_with_loop_enabled(qtbot, project):
     assert state.stop == Stop.APPROVED and base == state.base_tree
     assert state.answers == ["Five please"]
     assert "Five please" in reviewer.requests[0]["messages"][0]["content"]
-    assert {m.task_id for m in panel._current_conversation.messages if m.role == "user"} == {
-        state.store
-    }
+    assert {
+        m.task_id
+        for m in panel._current_conversation.messages
+        if m.role == "user" and not _draft(m)
+    } == {state.store}
 
 
 @pytest.mark.asyncio
@@ -2117,7 +2128,8 @@ async def test_an_old_unfinished_status_doesnt_outlive_the_work_that_finished_it
 
     state = await _run(panel)
 
-    assert state.stop == Stop.APPROVED and len(builder.requests) == 3
+    # Two for the work, one to carry on, one for the commit message.
+    assert state.stop == Stop.APPROVED and len(builder.requests) == 4
 
 
 @pytest.mark.asyncio
@@ -2578,7 +2590,11 @@ async def test_corrected_builder_status_stops_before_review(qtbot, project):
             Stop.APPROVED,
             "",
             False,
-            ("Review loop approved", "Approved by the reviewer (round 2 of 3)", True),
+            (
+                "Review loop approved",
+                "The reviewer approved the changes (round 2 of 3). Ready to commit.",
+                True,
+            ),
         ),
         (
             Stop.NEEDS_YOU,
@@ -2851,7 +2867,8 @@ async def test_an_audit_first_loop_from_the_audit_to_approved_fixes(qtbot, proje
     assert "Fix selected" not in _buttons(panel) and _ticks(panel) == {}
     assert chat_review_loop.fix_chosen(panel, state, ["F2"]) is False
     assert not panel._loop_running and state.ledger["F2"].status == "parked"
-    assert len(builder.requests) == 2
+    # The fix, and the commit message once it was approved.
+    assert len(builder.requests) == 3
 
 
 def test_quoted_code_in_a_finding_cannot_break_out_of_its_block():
@@ -3497,6 +3514,13 @@ async def test_selected_scope_approval_retains_reviewer_verdict(qtbot, project):
     title, body, good = chat_review_loop.end_notification(state)
     assert good and title == "Approved for selected scope" and "F2" in body
     assert any(title in text and "declined findings F2" in text for text in _texts(panel))
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    assert "Only the selected scope passed" in builder.requests[-1]["messages"][-1]["content"]
+    assert not any("approved round" in text for text in _texts(panel))
+    body = ui.pr_body(panel, state, ui.draft_of(state))
+    assert "declined findings F2" in body and "approved by" not in body
+    assert "declined findings F2" in " ".join(ui._notes(panel, state, project, []))
 
 
 # ── Attachments go with the task ────────────────────────────────────
@@ -3934,3 +3958,436 @@ async def test_image_loss_between_build_and_review_blocks_reviewer(
     assert not reviewer.requests
     assert "shot.png" in panel._saved_loop.image_warning
     assert "Reattach images" in _buttons(panel)
+
+
+# ── After approval: the reviewed work into Git ──────────────────────
+
+DRAFT = _say(
+    "Thanks.\nCOMMIT SUBJECT: Limit upload retries to five\n"
+    "COMMIT BODY:\nRetries never stopped.\n"
+    "PR TITLE: Limit upload retries\nPR BODY:\nA limit of five."
+)
+
+
+def _approved_builder(*draft):
+    return _Model(
+        "claude_oauth", [_write(1, "src/upload.py", "retries = 5\n"), _say("Done."), *draft]
+    )
+
+
+def _confirming(monkeypatch, seen: list):
+    from polyglot_ai.ui.panels import chat_loop_ship
+
+    def confirm(panel, route, steps, files, notes, draft, *, branch="", pr_body="", existing=False):
+        seen.append({"route": route, "steps": steps, "files": files, "notes": notes})
+        return chat_loop_ship.Plan(
+            message=draft.message, branch=branch, pr_title=draft.pr_title, pr_body=pr_body
+        )
+
+    monkeypatch.setattr(chat_loop_ship, "confirm", confirm)
+
+
+@pytest.mark.asyncio
+async def test_approval_is_reported_and_the_builder_drafts_the_commit(qtbot, project):
+    builder = _approved_builder(DRAFT)
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+
+    state = await _run(panel)
+
+    assert state.stop == Stop.APPROVED
+    # The builder was told, in its own conversation, and asked for the message.
+    told = builder.requests[-1]["messages"][-1]["content"]
+    assert "approved them" in told and "Don't change any files" in told
+    assert not panel._workflow_read_only
+    assert state.draft["subject"] == "Limit upload retries to five" and state.draft["by_builder"]
+    assert set(state.approved) == {"src/upload.py"}
+    shown = "\n".join(_texts(panel))
+    assert "**Approved** · GPT-5.6 Sol (ChatGPT) approved round 1." in shown
+    assert "Review loop: Approved by GPT-5.6 Sol (ChatGPT)** (converged)" in shown
+    assert "Round 1 of 3 · 0 findings fixed" in shown and "nothing committed yet" in shown
+    # The message goes to the report, not as the builder's usage in the build.
+    assert [u["phase"] for u in state.usage][-1] == "commit message"
+
+
+@pytest.mark.asyncio
+async def test_without_a_draft_the_app_writes_the_message(qtbot, project):
+    panel = _panel(
+        qtbot, project, _approved_builder(), _Model("openai_oauth", [_verdict("approve")])
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED
+    assert state.draft["subject"] == "Add a retry limit" and not state.draft["by_builder"]
+
+
+@pytest.mark.asyncio
+async def test_commit_takes_the_reviewed_files_and_offers_the_release(qtbot, project, monkeypatch):
+    (project / "RELEASING.md").write_bytes(b"Bump, tag, push.\n")
+    (project / "notes.txt").write_bytes(b"mine\n")
+    seen: list = []
+    _confirming(monkeypatch, seen)
+    panel = _panel(
+        qtbot, project, _approved_builder(DRAFT), _Model("openai_oauth", [_verdict("approve")])
+    )
+    state = await _run(panel)
+    await _until(lambda: "Commit" in _buttons(panel), timeout=5.0)
+    assert "**Ready to commit** · 1 file the loop changed" in "\n".join(_texts(panel))
+
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: "Release…" in _buttons(panel), timeout=5.0)
+
+    assert seen[0]["route"] == "commit" and seen[0]["files"] == ["src/upload.py"]
+    assert any("Left out: 2 other uncommitted files" in n for n in seen[0]["notes"])
+    assert _git(project, "log", "-1", "--format=%s").strip() == "Limit upload retries to five"
+    assert _git(project, "show", "--name-only", "--format=", "HEAD").strip() == "src/upload.py"
+    assert state.shipped["commit"] == _git(project, "rev-parse", "HEAD").strip()
+    assert any(t.startswith("**Committed** · `") for t in _texts(panel))
+
+    sent = []
+    monkeypatch.setattr(panel, "_start_stream_task", lambda: sent.append(True))
+    _buttons(panel)["Release…"].click()
+    await _until(lambda: bool(sent))
+    asked = panel._current_conversation.messages[-1]
+    assert sent and "as RELEASING.md describes" in asked.content
+    assert panel._model_picker.current_id() == BUILDER and panel._agent_mode
+    assert state.shipped["release"] == "RELEASING.md"
+
+
+@pytest.mark.asyncio
+async def test_a_file_changed_after_approval_is_not_committed(qtbot, project, monkeypatch):
+    _confirming(monkeypatch, [])
+    panel = _panel(
+        qtbot, project, _approved_builder(DRAFT), _Model("openai_oauth", [_verdict("approve")])
+    )
+    state = await _run(panel)
+    await _until(lambda: "Commit" in _buttons(panel), timeout=5.0)
+    (project / "src" / "upload.py").write_bytes(b"retries = 6\n")
+
+    _buttons(panel)["Commit"].click()
+    await _until(
+        lambda: any("changed since the review: src/upload.py" in t for t in _texts(panel)),
+        timeout=5000,
+    )
+    assert _git(project, "log", "--format=%s").strip() == "init"
+    assert not state.shipped
+
+
+@pytest.mark.asyncio
+async def test_with_a_remote_the_default_branch_asks_how_the_project_works(
+    qtbot, project, tmp_path, monkeypatch
+):
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", bare.as_posix())
+    branch = _git(project, "branch", "--show-current").strip()
+    _git(project, "remote", "add", "origin", bare.as_posix())
+    _git(project, "push", "-q", "-u", "origin", branch)
+    _git(project, "remote", "set-head", "origin", branch)
+    seen: list = []
+    _confirming(monkeypatch, seen)
+    panel = _panel(
+        qtbot, project, _approved_builder(DRAFT), _Model("openai_oauth", [_verdict("approve")])
+    )
+    saved = {}
+    panel._save_setting = saved.__setitem__
+    state = await _run(panel)
+    team = "Through pull requests: a team"
+    await _until(lambda: team in _buttons(panel), timeout=5.0)
+
+    _buttons(panel)[team].click()
+    await _until(lambda: "New branch and PR" in _buttons(panel), timeout=5.0)
+    from polyglot_ai.ui.panels import chat_loop_ship
+
+    assert saved[chat_loop_ship.mode_key(panel)] == "team"
+    from PyQt6.QtWidgets import QWidget
+
+    card = panel.findChildren(QWidget, "reviewLoopActions")[-1]
+    assert [b.text() for b in card.findChildren(QPushButton)] == ["New branch and PR", "Commit"]
+
+    # Without gh the branch is pushed and the compare link is given instead.
+    import dataclasses
+
+    read = chat_loop_ship.ship.read_facts
+    monkeypatch.setattr(
+        chat_loop_ship.ship, "read_facts", lambda root: dataclasses.replace(read(root), gh=False)
+    )
+    await chat_loop_ship.show_card(panel, state, "team")
+    _buttons(panel)["New branch and PR"].click()
+    await _until(lambda: state.shipped.get("pushed"), timeout=10.0)
+    await _until(lambda: any("Pull request not opened" in t for t in _texts(panel)), timeout=5.0)
+    assert seen[0]["route"] == "branch_pr" and state.shipped["branch"] == "loop/add-a-retry-limit"
+    assert _git(bare, "log", "-1", "--format=%s", "loop/add-a-retry-limit").strip() == (
+        "Limit upload retries to five"
+    )
+    # main itself is untouched, here and on the remote.
+    assert _git(project, "log", "-1", "--format=%s", branch).strip() == "init"
+
+
+def test_the_setup_sets_how_this_project_takes_approved_work(qtbot, project):
+    from polyglot_ai.ui.panels import chat_loop_ship
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    saved = panel._settings_for_test
+    panel._save_setting = saved.__setitem__
+    setup = chat_review_loop.LoopSetup(panel)
+    qtbot.addWidget(setup)
+    assert setup.ship_mode.currentData() == ""
+    setup.ship_mode.setCurrentIndex(setup.ship_mode.findData("team"))
+    assert chat_loop_ship.project_mode(panel) == "team"
+    setup.ship_mode.setCurrentIndex(setup.ship_mode.findData(""))
+    assert chat_loop_ship.project_mode(panel) is None
+    # Another project is asked for itself.
+    saved[chat_loop_ship.mode_key(panel)] = "solo"
+    other = project.parent / "other"
+    other.mkdir()
+    panel._get_project_root = lambda: other
+    assert chat_loop_ship.project_mode(panel) is None
+
+
+async def _ready_to_ship(qtbot, project, monkeypatch, *, remote=False):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+    from dataclasses import replace
+
+    if remote:
+        bare = project.parent / "remote.git"
+        _git(project.parent, "init", "-q", "--bare", str(bare))
+        branch = _git(project, "branch", "--show-current").strip()
+        _git(project, "remote", "add", "origin", str(bare))
+        _git(project, "push", "-qu", "origin", branch)
+        _git(project, "remote", "set-head", "origin", branch)
+    read = ui.ship.read_facts
+    monkeypatch.setattr(ui.ship, "read_facts", lambda root: replace(read(root), gh=False))
+    panel = _panel(
+        qtbot, project, _approved_builder(DRAFT), _Model("openai_oauth", [_verdict("approve")])
+    )
+    panel._save_setting = panel._settings_for_test.__setitem__
+    ui.set_project_mode(panel, "solo")
+    seen = []
+    _confirming(monkeypatch, seen)
+    state = await _run(panel)
+    await _until(lambda: "Commit" in _buttons(panel))
+    return panel, state, seen
+
+
+@pytest.mark.asyncio
+async def test_shipping_cannot_follow_another_project(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    other = project.parent / "other"
+    shutil.copytree(project, other)
+    panel._get_project_root = lambda: other
+    before = _texts(panel)
+    await ui.show_card(panel, state)
+    assert _texts(panel) == before
+    _buttons(panel)["Commit"].click()
+    assert not seen and not state.shipped and not panel._shipping
+    assert _git(other, "log", "-1", "--format=%s").strip() == "init"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["branch", "head", "remote", "project-during-confirm"])
+async def test_changed_checkout_blocks_the_confirmed_action(qtbot, project, monkeypatch, change):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    confirm = ui.confirm
+
+    def switch(*args, **kwargs):
+        plan = confirm(*args, **kwargs)
+        if change == "branch":
+            _git(project, "switch", "-qc", "elsewhere")
+        elif change == "head":
+            _git(project, "commit", "--allow-empty", "-qm", "later")
+        elif change == "remote":
+            _git(project, "remote", "set-url", "origin", str(project.parent / "other.git"))
+        else:
+            panel._get_project_root = lambda: project.parent
+        return plan
+
+    monkeypatch.setattr(ui, "confirm", switch)
+    _buttons(panel)["Commit and push"].click()
+    await _until(lambda: not panel._shipping)
+    assert seen and not state.shipped and not panel._workflow_running
+    assert _git(project, "log", "-1", "--format=%s").strip() == (
+        "later" if change == "head" else "init"
+    )
+
+
+@pytest.mark.asyncio
+async def test_git_reservation_prevents_concurrent_chat_or_commit(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    facts = ui.ship.read_facts(project)
+    _buttons(panel)["Commit"].click()
+    assert panel._shipping and panel._workflow_running
+    assert not ui.start(panel, state, ui.ship.COMMIT, facts, None)
+    panel._input.setPlainText("do the next task")
+    panel._on_send()
+    assert panel._input.toPlainText() == "do the next task"
+    assert not start_loop(panel, "another loop")
+    assert not panel._new_conversation()
+    assert panel._saved_loop is state
+    await _until(lambda: not panel._shipping)
+    assert len(seen) == 1 and state.shipped["commit"] and not panel._workflow_running
+
+
+@pytest.mark.asyncio
+async def test_no_push_if_the_commit_contains_different_bytes(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    original = ui.ship.commit
+
+    def changed(root, paths, message, **kwargs):
+        (root / "src/upload.py").write_text("modified during commit")
+        return original(root, paths, message)
+
+    monkeypatch.setattr(ui.ship, "commit", changed)
+    _buttons(panel)["Commit and push"].click()
+    await _until(lambda: not panel._shipping)
+    assert state.shipped["commit"] and not state.shipped.get("pushed")
+    assert "differs from the reviewed changes" in " ".join(_texts(panel))
+    assert (
+        _git(
+            project.parent / "remote.git", "log", "-1", "--format=%s", state.shipped["branch"]
+        ).strip()
+        == "init"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_protected_recovery_only_pushes_the_original_object(
+    qtbot, project, monkeypatch, changed
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    push = ui.ship.push
+    sent = []
+
+    def protect(root, remote, branch, **kwargs):
+        if not branch.startswith("loop/"):
+            raise ui.ship.ShipError("protected", protected=True)
+        sent.append(kwargs["sha"])
+        push(root, remote, branch, **kwargs)
+
+    monkeypatch.setattr(ui.ship, "push", protect)
+    _buttons(panel)["Commit and push"].click()
+    await _until(lambda: "Open a PR" in _buttons(panel) and not panel._shipping)
+    original = state.shipped["commit"]
+    if changed:
+        _git(project, "commit", "--allow-empty", "-qm", "unrelated")
+    _buttons(panel)["Open a PR"].click()
+    await _until(lambda: not panel._shipping)
+    if changed:
+        assert not sent and not state.shipped.get("pushed")
+        assert not _git(project, "branch", "--list", "loop/*").strip()
+    else:
+        assert sent == [original]
+        assert (
+            _git(project.parent / "remote.git", "rev-parse", state.shipped["branch"]).strip()
+            == original
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["feature", "head", "branch", "project"])
+async def test_release_bound_to_original_default_branch_and_commit(
+    qtbot, project, monkeypatch, change
+):
+    (project / "RELEASING.md").write_text("Release steps")
+    if change == "feature":
+        _git(project, "switch", "-qc", "feature")
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert state.shipped.get("commit")
+    if change == "feature":
+        assert "Release…" not in _buttons(panel)
+        return
+    sent = []
+    monkeypatch.setattr(panel, "_start_stream_task", lambda: sent.append(True))
+    if change == "head":
+        _git(project, "commit", "--allow-empty", "-qm", "unrelated")
+    elif change == "branch":
+        _git(project, "switch", "-qc", "another")
+    else:
+        panel._get_project_root = lambda: project.parent
+    _buttons(panel)["Release…"].click()
+    await _until(lambda: not panel._shipping)
+    assert not sent and not state.shipped.get("release")
+
+
+def test_fallback_pull_request_excludes_private_context_and_old_drafts(qtbot, project):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    state = LoopState(
+        config=chat_review_loop.LoopConfig(),
+        task="Private request\n\n--- internal.txt ---\n```\nconfidential notes\n```",
+    )
+    state.requirements = [{"text": "confidential requirement", "status": "unverified"}]
+    state.checks = [{"command": "private command", "passed": False, "output": "confidential log"}]
+    state.draft = ui.ship.Draft("subject", pr_body=state.task, by_builder=False).to_dict()
+    for draft in (
+        ui.draft_of(state),
+        ui.ship.Draft("subject"),
+        ui.ship.Draft.from_dict(state.draft),
+    ):
+        body = ui.pr_body(panel, state, draft)
+        assert "## Review" in body
+        assert (
+            "Private request" not in body
+            and "internal.txt" not in body
+            and "confidential" not in body
+        )
+
+
+@pytest.mark.asyncio
+async def test_change_of_project_during_verification_stops_before_commit(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    original = ui.ship.stale
+    roots = [project]
+    panel._get_project_root = lambda: roots[0]
+
+    def switched(*args):
+        result = original(*args)
+        roots[0] = project.parent
+        return result
+
+    monkeypatch.setattr(ui.ship, "stale", switched)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert not state.shipped and not panel._workflow_running
+    assert _git(project, "log", "-1", "--format=%s").strip() == "init"
+
+
+@pytest.mark.asyncio
+async def test_project_switch_during_push_prevents_pr_in_another_repository(
+    qtbot, project, monkeypatch
+):
+    from dataclasses import replace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    roots = [project]
+    panel._get_project_root = lambda: roots[0]
+    facts = replace(ui.ship.read_facts(project), gh=True)
+    pushed, prs = [], []
+
+    def switched(root, remote, branch, **kwargs):
+        pushed.append(root)
+        roots[0] = project.parent
+
+    monkeypatch.setattr(ui.ship, "push", switched)
+    monkeypatch.setattr(ui.ship, "create_pr", lambda *args: prs.append(args))
+    assert ui.start(panel, state, ui.ship.BRANCH_PR, facts, None)
+    await _until(lambda: not panel._shipping)
+    assert state.shipped["pushed"] and pushed == [project.resolve()] and not prs
+    assert not state.shipped.get("pr")

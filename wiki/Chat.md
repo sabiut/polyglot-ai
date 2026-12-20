@@ -1149,7 +1149,7 @@ Reattaching alone sends nothing to either model.
 | Result | What to do |
 |---|---|
 | **Audit finished: choose what to fix** | Tick the findings you want fixed and click **Fix selected**; see [Reviewing a project you already have](#reviewing-a-project-you-already-have). Nothing has been changed. |
-| **Approved by the reviewer** | The reviewer explicitly approved, no blocking finding remains, and required checks passed. Inspect the result with **View changes**. |
+| **Approved by *reviewer*** | The reviewer explicitly approved, no blocking finding remains, and required checks passed. Inspect the result with **View changes**, then commit it from the card below the report; see [After approval](#after-approval). |
 | **The models disagree** | Read both arguments and choose which one to accept. A ruling alone cannot approve the task. |
 | **Going in circles** | A fixed issue returned or the blocking count stalled twice. Inspect the findings before starting another task. |
 | **Round limit** | Use **One more round** if available. A capped run has not converged. |
@@ -1161,6 +1161,36 @@ Reattaching alone sends nothing to either model.
 The report leads with the outcome: why the loop stopped, what was done, your request part by part, the findings in a table, the checks and what the review could not verify. A finding counts as **Fixed** only once the reviewer has agreed; until then it is listed as open, and from 0.18.38 the report says which findings the builder reports fixed and the reviewer hasn't checked yet. The changed files, models, rounds, depth and token use come after. **Copy report** copies all of it. API costs are estimates when pricing and usage are available. Subscription limits still apply. Retries and tool calls may incur additional charges.
 
 If you have moved to another window, a desktop notification tells you when the loop needs you, is approved or stops, and when a command is waiting for your approval; see [Settings → Notifications](Settings-and-Shortcuts).
+
+### After approval
+
+*(from 0.18.42)* After approval the report shows the round, findings fixed, checks, files changed and commit status. The builder drafts a commit message and pull request description with read-only tools. If the builder cannot provide a description, the app uses counts and review results. The fallback PR description leaves out your prompt, attachments, finding titles and check logs. Review the draft before sharing it.
+
+For **Approved for selected scope**, the chat, confirmation and PR review section identify the declined findings the reviewer still wants changed. The builder receives the same scope when drafting.
+
+Below the report, **Ready to commit** shows the branch and offers what fits it:
+
+| Where you are | First choice | Also offered |
+|---|---|---|
+| A feature branch | **Commit and open PR**: commit, push, open a pull request into the default branch | **Commit** |
+| A feature branch with an open pull request | **Commit and push to PR #*n*** | **Commit** |
+| The default branch, working alone | **Commit and push** | **Commit**, **New branch and PR** |
+| The default branch, working through pull requests | **New branch and PR**: a new `loop/…` branch with the changes, pushed, with a pull request | **Commit** (local only) |
+| No remote | **Commit** | |
+
+The first time a loop is approved on a project's default branch, the chat asks how the project takes changes: **Straight to main: I work alone** or **Through pull requests: a team**. It remembers the answer for that project. Change it under **Loop → After approval**. If the remote refuses a push because the branch is protected, the project switches to pull requests, and **Open a PR** puts the commit you just made on a new branch, pushes it and opens the pull request. Your local branch keeps the commit. Recovery requires that exact commit to remain checked out on the original branch. If HEAD moves, the app stops before creating or pushing a recovery branch.
+
+Every choice opens a confirmation first. It lists the steps and the files, and lets you edit the message, the branch name and the pull request text. The app writes a **Review** section into the pull request: who built and reviewed it, the rounds, the findings fixed, withdrawn and not sent back, the checks, and what the review couldn't verify.
+
+- **Use the original project and conversation.** While Git is working, wait for it to finish before starting another task. The app checks the checkout, branch, HEAD and remote against the confirmation. If they change, check the repository and confirm the new action separately.
+- **Only the selected files go into the commit.** The commit takes the files the loop changed and nothing else. Staged changes to other files stay staged. The confirmation counts other uncommitted files. A file the reviewer couldn't read (one that looks like a secret) is never committed by the loop.
+- **Changed files and symlinks.** A changed file or a path that now goes through a symbolic link stops the commit. Start a new review or inspect the changes in **Source Control**.
+- **Before publication**, the app checks the local commit’s parent, changed paths, file types and contents. If a hook or Git conversion changes the result, the local commit remains for inspection. The app stops before pushing or offering a release. A push sends the verified commit by its exact ID.
+- **A file that already had uncommitted changes when the loop started** is flagged: the commit includes those earlier edits, which the reviewer saw only as context. Turn on **Review from the last commit** to have them reviewed too.
+- **If a pre-commit hook refuses the commit,** its output is shown and nothing is committed. Fix what it reports and choose again. If the fix changes the loop's files, they need another review first.
+- **Pull requests use the GitHub CLI (`gh`).** Without it, or if it fails, the branch is still pushed and the chat gives the link to open the pull request yourself, on GitHub or GitLab.
+- **Nothing is rewritten.** The chat never amends, rebases, merges or force-pushes, and adds no co-author lines. A push that the remote refuses because it has newer commits leaves the commit local: pull, then push.
+- **Release.** After a commit on the default branch, if the project documents its release (`RELEASING.md`, a `docs/release…` page, a release section in `CONTRIBUTING.md`, `CLAUDE.md` or `AGENTS.md`, or a `release` target in a Makefile or justfile), **Release…** asks the builder to follow it in Agent mode. The original project must still have that exact commit checked out on the default branch when you click. Every push, tag and publish still asks for your approval. The loop doesn't review the release steps.
 
 Reopen the original conversation and project to continue after a restart. A loop waiting for your reply takes it only in its own project: after you switch to another project, your messages there are ordinary messages (or a new loop, with the loop on). Private snapshots live under the app's data directory. Finished loops remove them. Starting or resuming a loop cleans up interrupted stores older than seven days. Reports remain in the chat database. The app restores the previous model and Agent setting when the loop stops.
 
