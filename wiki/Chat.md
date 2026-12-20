@@ -1108,6 +1108,36 @@ The audit counts as round 1. A three-round loop therefore shows "of 4"
 and still allows three reviews of changes. Your selection replaces the
 usual requirements checklist. An audit with no findings ends without edits.
 
+### Screenshots and files
+
+From 0.18.39 you can paste or drop files into the chat before sending
+a task with **Loop**, `/loop` or `/audit`. You can also attach files
+when answering a paused loop. If the loop refuses an attachment, the
+draft and files stay in the input so you can correct them and retry.
+
+- Both models read **text files** as part of your task or answer.
+  The app checks the original name and project path against secret
+  filenames, ignore rules and chat exclusions. It also scans the copy
+  for secrets.
+- An **image** goes to the builder with your message, and to the
+  reviewer in every round, so it can check the result against it. The
+  task ends with **Attached:** and the file names.
+- A model that can't take images gets only the file name. That includes
+  everything on the **Claude** and **Google account** sign-ins, which run
+  through a command-line tool that takes text, and models not marked
+  **Vision**. When that is the case, the chat says which of the two
+  can't see the image: describe what matters in words too, or choose
+  models marked Vision in **Loop**.
+- A loop accepts up to **8 images totaling 24 MiB** across the task and
+  all replies. Each PNG, JPEG, WebP or GIF must be at most 10 MiB and
+  24 megapixels.
+
+On restart, the app checks the saved copies and restores each image
+to its original message. If a copy is missing or damaged, the report
+lists the affected files. Attach those original images in the order
+shown, click **Reattach images**, then resume or answer the loop.
+Reattaching alone sends nothing to either model.
+
 ### When it stops
 
 | Result | What to do |
@@ -1117,7 +1147,7 @@ usual requirements checklist. An audit with no findings ends without edits.
 | **The models disagree** | Read both arguments and choose which one to accept. A ruling alone cannot approve the task. |
 | **Going in circles** | A fixed issue returned or the blocking count stalled twice. Inspect the findings before starting another task. |
 | **Round limit** | Use **One more round** if available. A capped run has not converged. |
-| **The builder needs an answer** | Send a text reply in this chat. The report says what the builder needs: a decision, a blocker, work it couldn't finish or checks that still fail. A question, rejected tool or unresolved fix keeps the same task and baseline. So does a first build that changed no files: the builder was blocked or thinks nothing is needed, and its last message says which. Your reply goes to the builder and the loop carries on. |
+| **The builder needs an answer** | Send a reply in this chat; from 0.18.39 it can carry a screenshot or a file, see [Screenshots and files](#screenshots-and-files). The report says what the builder needs: a decision, a blocker, work it couldn't finish or checks that still fail. A question, rejected tool or unresolved fix keeps the same task and baseline. So does a first build that changed no files: the builder was blocked or thinks nothing is needed, and its last message says which. Your reply goes to the builder and the loop carries on. |
 | **Stopped**, **request failed** or **provider limit** | Use the button under the report, named for what happens next: **Start review** sends the changes to the reviewer, **Start audit** runs an interrupted audit again, **Continue build** or **Continue fix** hands back to the builder. The line above it says which model that is. A partial or inconsistent verdict cannot approve or consume a round. Nor can a review that asks for changes but shows no evidence for any of its findings: the report names them, and **Start review** asks again. |
 | **Review invalidated by edits** | Inspect concurrent changes, then choose **Review updated files** to include them. |
 | **Nothing to review** | After a fix round, no difference remains from the baseline: the builder undid its own changes. |

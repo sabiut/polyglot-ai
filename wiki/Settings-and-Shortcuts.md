@@ -99,14 +99,29 @@ and Source Control are always shown.
   - **Approval needed** shows the operation type by default, such as
     **Run command**. Open the approval card in chat to see the details.
     If the command uses a custom working directory, the card shows it.
-  - **Allow commands from the notification** is off by default. From
-    0.18.38, enabling it on Linux lets you approve these exact test
-    commands from a desktop notification in the project root only.
+  - **Allow commands from the notification** lets you approve these
+    exact test commands from a desktop notification on Linux, in the
+    project root only. Starting with 0.18.39, the default changes from
+    off to on. An existing saved choice takes precedence. A stored null
+    or other invalid value leaves approval disabled. Untick this option
+    to keep every command off the notification.
     The supported commands are `make test`, `npm test`, `cargo test`,
     `go test ./...`, `pytest`, `pytest -q`, `python -m pytest` and
     `python -m pytest -q`. Extra arguments and custom working directories
     require approval in the app.
-  - **Allow** approves one request. Tests can execute project code, so
+  - **Also allow in this project** adds commands for the open project,
+    one per line, such as `npm run e2e`. Re-enter any commands from the
+    old global list separately in each project where you trust them.
+    The field is disabled until you open a project and turn on
+    **Allow commands from the notification**.
+    Commands must match exactly and run at the project root. Use one
+    ordinary space between words. Saving skips lines over 200 characters
+    and lines with tabs, repeated internal spaces (even inside quotes)
+    or hidden characters. Only add commands you understand and trust.
+  - From 0.18.39 the notification reads like a question:
+    **django · Approval needed**, *Allow the AI to run make test?*, and an
+    **Allow once** button.
+  - **Allow once** approves one request. Tests can execute project code, so
     only approve them in projects you trust. The command may be visible
     on a shared screen or lock screen. To inspect or reject a request,
     open the app. Tray messages and desktop services that don't advertise

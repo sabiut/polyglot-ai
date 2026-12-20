@@ -479,11 +479,20 @@ test by starting an Agent task and switching to another application.
 
 ### The approval notification has no Allow button
 
-From 0.18.38, **Settings → AI → Notifications → Allow commands from the
-notification** is off by default. When enabled, **Allow** is available
-on Linux for [specific test commands](Settings-and-Shortcuts.md#ai)
-run at the project root. Other commands, extra arguments, custom working
+**Allow** is offered on Linux only for [specific test
+commands](Settings-and-Shortcuts.md#ai) run at the project root, such as
+`make test` or `pytest`. Other commands, extra arguments, custom working
 directories and non-shell actions require an in-app decision.
+
+To get the button for another command, such as your project's test
+command, add it exactly as the AI runs it under **Settings → AI →
+Notifications → Also allow in this project**. Open the project first.
+The previous global list no longer applies. Check for repeated spaces,
+tabs or hidden characters if a command disappears after saving.
+
+Check **Settings → AI → Notifications → Allow commands from the
+notification**. It is on by default from 0.18.39; in 0.18.38 it was off
+until you ticked it.
 
 The notification service must support buttons. You may need to expand
 the notification to see them. Tray messages, including those used on
@@ -491,6 +500,32 @@ macOS and Windows, only open the app. If the service cannot confirm
 button support, the notification leaves out the command.
 
 Open the approval card in chat to inspect the request or reject it.
+
+### Settings fields look cut off
+
+Before 0.18.39 the **AI** page of Settings didn't scroll. Once it had
+more rows than fit the window, every field was drawn shorter than its
+text: the model name was cut at the bottom and the System Prompt box
+showed half a line. From 0.18.39, every Settings page scrolls and MCP
+cards switch to a single column in narrow windows. Scrolling over a
+dropdown or number field moves the page until you click the field or
+focus it with **Tab**.
+
+### "The review loop takes text only"
+
+Before 0.18.39 a loop refused attachments, and said so every time you
+pressed Enter. From 0.18.39 screenshots and files go with the task or
+your answer; see [Chat → Screenshots and files](Chat#screenshots-and-files).
+If the chat then says a model **can't see images**, that model gets
+only the file name: describe what the screenshot shows, or choose a
+builder and reviewer marked Vision in **Loop**.
+
+### "Visual evidence unavailable"
+
+The review loop paused because it could no longer verify a saved image.
+Attach the original files in the order the report lists them, then click
+**Reattach images**. Resume the loop or send your answer when ready.
+If you only have a different screenshot, start a new loop with it.
 
 ### Typing `/` doesn't show the list of commands
 
