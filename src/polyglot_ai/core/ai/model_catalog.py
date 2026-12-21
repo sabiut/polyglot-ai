@@ -76,10 +76,84 @@ _MODELS: tuple[ModelInfo, ...] = (
     ),
     # ── Anthropic ──
     ModelInfo(
+        "claude-opus-5-6",
+        "anthropic",
+        "Claude Opus 5.6",
+        "Latest Claude flagship",
+        4.0,
+        20.0,
+        reasoning=True,
+    ),
+    ModelInfo(
+        "claude-fable-5-2",
+        "anthropic",
+        "Claude Fable 5.2",
+        "For the toughest problems — costs more",
+        8.0,
+        40.0,
+        reasoning=True,
+    ),
+    ModelInfo(
+        "claude-sonnet-5-6",
+        "anthropic",
+        "Claude Sonnet 5.6",
+        "Best balance of speed and intelligence",
+        2.0,
+        10.0,
+        reasoning=True,
+    ),
+    # Priced for prompts up to 100,000 tokens; longer ones cost five times this.
+    ModelInfo(
+        "claude-haiku-5-5",
+        "anthropic",
+        "Claude Haiku 5.5",
+        "Fastest and cheapest Claude",
+        0.1,
+        0.5,
+        reasoning=True,
+        fast=True,
+    ),
+    ModelInfo(
+        "claude-opus-5-5",
+        "anthropic",
+        "Claude Opus 5.5",
+        "Previous flagship — still strong",
+        4.0,
+        20.0,
+        reasoning=True,
+    ),
+    ModelInfo(
+        "claude-sonnet-5-5",
+        "anthropic",
+        "Claude Sonnet 5.5",
+        "Previous Sonnet",
+        2.0,
+        10.0,
+        reasoning=True,
+    ),
+    ModelInfo(
+        "claude-fable-5-1",
+        "anthropic",
+        "Claude Fable 5.1",
+        "Previous Fable",
+        10.0,
+        50.0,
+        reasoning=True,
+    ),
+    ModelInfo(
+        "claude-opus-5",
+        "anthropic",
+        "Claude Opus 5",
+        "Older flagship",
+        5.0,
+        25.0,
+        reasoning=True,
+    ),
+    ModelInfo(
         "claude-opus-4-8",
         "anthropic",
         "Claude Opus 4.8",
-        "Latest Claude flagship",
+        "Older flagship",
         5.0,
         25.0,
         reasoning=True,
@@ -88,35 +162,45 @@ _MODELS: tuple[ModelInfo, ...] = (
         "claude-sonnet-5",
         "anthropic",
         "Claude Sonnet 5",
-        "Near-Opus quality at Sonnet cost",
-        3.0,
-        15.0,
+        "Older Sonnet",
+        2.0,
+        10.0,
+        reasoning=True,
+    ),
+    ModelInfo(
+        "claude-fable-5",
+        "anthropic",
+        "Claude Fable 5",
+        "Older Fable",
+        10.0,
+        50.0,
         reasoning=True,
     ),
     ModelInfo(
         "claude-opus-4-7",
         "anthropic",
         "Claude Opus 4.7",
-        "Previous flagship — still strong",
-        18.0,
-        90.0,
+        "Older flagship",
+        5.0,
+        25.0,
         reasoning=True,
     ),
     ModelInfo(
         "claude-sonnet-4-6",
         "anthropic",
         "Claude Sonnet 4.6",
-        "Most efficient for everyday tasks",
+        "Older Sonnet",
         3.0,
         15.0,
+        reasoning=True,
     ),
     ModelInfo(
         "claude-opus-4-6",
         "anthropic",
         "Claude Opus 4.6",
         "Older flagship",
-        15.0,
-        75.0,
+        5.0,
+        25.0,
         reasoning=True,
     ),
     # ── Google ──
@@ -368,9 +452,27 @@ def cost_per_million(model: str) -> tuple[float, float] | None:
     return (known.input_cost, known.output_cost) if known else None
 
 
+HAIKU_LONG_CONTEXT_THRESHOLD = 100_000
+
+
 def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
-    """Estimated spend in USD; unknown models use ``FALLBACK_COST``."""
+    """Estimated USD for one request, including any long-context rate."""
+    long = tokens_in > HAIKU_LONG_CONTEXT_THRESHOLD
+    return estimate_total_cost(
+        model, tokens_in, tokens_out, tokens_in if long else 0, tokens_out if long else 0
+    )
+
+
+def estimate_total_cost(
+    model: str, tokens_in: int, tokens_out: int, long_in: int, long_out: int
+) -> float:
+    """Price totals with the subset from requests above the Haiku threshold."""
     cost_in, cost_out = cost_per_million(model) or FALLBACK_COST
+    known = base_of(model)
+    if known and known.id == "claude-haiku-5-5":
+        # Both directions of the entire long request are billed at 5x.
+        tokens_in += 4 * long_in
+        tokens_out += 4 * long_out
     return (tokens_in / 1_000_000) * cost_in + (tokens_out / 1_000_000) * cost_out
 
 

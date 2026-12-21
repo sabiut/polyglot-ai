@@ -117,7 +117,7 @@ model's name, id or provider. For equally close matches, the picker prefers a su
 Use a full ID such as `openai:gpt-5.5` to specify the API key.
 
 ```
-/model sonnet        → Claude Sonnet 5
+/model sonnet        → Claude Sonnet 5.6
 /model opus 4.8      → Claude Opus 4.8
 /model o4-mini       → o4-mini
 /model nope          → "Model 'nope' not found"
@@ -1278,7 +1278,11 @@ file with:
 
 ## Usage tracking
 
-Every completion writes token counts and cost to the usage database. See
+The dashboard estimates costs from recorded token counts. Haiku 5.5 API
+requests with up to 100,000 input tokens cost $0.10 per million input tokens
+and $0.50 per million output tokens. Above that threshold, the entire request
+costs $0.50 per million input tokens and $2.50 per million output tokens.
+Separate requests stay separate when calculating the rate. See
 **[Settings → Usage dashboard](Settings-and-Shortcuts#usage-dashboard)** to
 see spend per day, per provider, per model.
 

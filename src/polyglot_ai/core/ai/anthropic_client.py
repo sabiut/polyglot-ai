@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import AsyncGenerator
 
 from anthropic import AsyncAnthropic, BadRequestError
@@ -17,24 +18,24 @@ logger = logging.getLogger(__name__)
 DEFAULT_MODELS = model_catalog.default_models("anthropic")
 
 
+# ``claude-opus-5-6``, ``claude-sonnet-5``, ``claude-haiku-4-5-20251001``:
+# the line, the major version, and a minor one when there is one (a date
+# is too long to be mistaken for it).
+_MODEL_VERSION = re.compile(r"^claude-[a-z]+-(\d{1,2})(?:-(\d{1,2}))?(?=-|$)")
+
+
 def _supports_thinking(model: str) -> bool:
     """True for Claude models that support adaptive extended thinking.
 
-    Opus 4.6+ and Sonnet 4.6+ (and their successors) take
-    ``thinking={"type": "adaptive"}``. Older 4.0/3.x models and the
-    o-series don't, so we leave thinking off for them and send the
-    request unchanged.
+    Every line has taken ``thinking={"type": "adaptive"}`` since version
+    4.6, so a newer model is recognised by its version alone. Older
+    Claude models and other providers' don't take it: we leave thinking
+    off for them and send the request unchanged.
     """
-    m = model.lower()
-    if m.startswith("claude-opus-4-"):
-        # 4-6 and up; 4-0/4-1/4-5 predate adaptive thinking.
-        return any(m.startswith(f"claude-opus-4-{n}") for n in (6, 7, 8, 9))
-    if m.startswith("claude-sonnet-"):
-        # sonnet-5 and sonnet-4-6+.
-        return m.startswith("claude-sonnet-5") or any(
-            m.startswith(f"claude-sonnet-4-{n}") for n in (6, 7, 8, 9)
-        )
-    return False
+    match = _MODEL_VERSION.match(model.lower())
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2) or 0)) >= (4, 6)
 
 
 def _parse_data_url(url: str) -> tuple[str, str] | None:

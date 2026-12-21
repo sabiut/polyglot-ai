@@ -25,6 +25,20 @@ class TestTable:
             assert model.name and model.desc
             assert model.input_cost > 0 and model.output_cost >= model.input_cost
 
+    @pytest.mark.parametrize(
+        ("model", "price"),
+        [
+            ("claude-opus-5-6", "$4 / $20"),
+            ("claude-fable-5-2", "$8 / $40"),
+            ("claude-sonnet-5-6", "$2 / $10"),
+            ("claude-haiku-5-5", "$0.10 / $0.50"),
+        ],
+    )
+    def test_the_current_claude_models_are_listed(self, model, price):
+        assert catalog.price_label(model) == price
+        caps = catalog.capabilities(f"anthropic:{model}")
+        assert caps["vision"] and caps["tools"] and caps["reasoning"]
+
 
 class TestLookup:
     def test_accepts_bare_and_provider_qualified_ids(self):
@@ -205,3 +219,11 @@ class TestLearnedModels:
             "claude-sonnet-4-6"
         )
         assert catalog.cheapest(["mystery-1"]) is None
+
+
+@pytest.mark.parametrize("model", ["claude-haiku-5-5", "anthropic:claude-haiku-5-5-20261201"])
+def test_haiku_prices_the_whole_request_by_input_length(model):
+    assert catalog.estimate_cost(model, 100_000, 10_000) == pytest.approx(0.015)
+    assert catalog.estimate_cost(model, 100_001, 10_000) == pytest.approx(0.0750005)
+    assert catalog.estimate_cost(model, 200_000, 10_000) == pytest.approx(0.125)
+    assert catalog.estimate_cost("claude-sonnet-5-6", 200_000, 10_000) == pytest.approx(0.5)

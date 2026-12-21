@@ -47,6 +47,7 @@ class TestIsTemperatureDeprecatedError:
 def cli(monkeypatch, tmp_path):
     """Claude Code is installed and signed in with a subscription."""
     monkeypatch.setattr(oauth, "_DISABLED", tmp_path / "disabled")
+    monkeypatch.setattr(oauth, "_SETTLE_TIMEOUT", 0.05)
     monkeypatch.setattr(oauth.shutil, "which", lambda name: "/bin/claude")
     status = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}
     monkeypatch.setattr(
@@ -387,6 +388,14 @@ _CLI_MODELS = [
 ]
 
 
+_NEW_MODEL = {
+    "value": "opus",
+    "resolvedModel": "claude-opus-9",
+    "displayName": "Opus 9",
+    "description": "For complex work",
+}
+
+
 def _handshake(models=_CLI_MODELS, plan="Claude Max") -> dict:
     return {
         "type": "control_response",
@@ -417,21 +426,22 @@ def test_an_answer_without_usable_models_gives_none(answer):
 
 
 async def test_the_model_list_is_the_accounts_own(cli, monkeypatch):
-    process = _Process([{"type": "system", "subtype": "init"}, _handshake()], hang=True)
+    listed = _handshake([*_CLI_MODELS, _NEW_MODEL])
+    process = _Process([{"type": "system", "subtype": "init"}, listed], hang=True)
     spawn = _spawn(monkeypatch, process)
     client = ClaudeOAuthClient(EventBus())
 
     models = await client.list_models()
 
-    assert models == ["claude-opus-5-5", "claude-haiku-5-5", "claude-opus-4-8"]
+    assert models == ["claude-opus-5-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-opus-9"]
     assert client.models_verified
     assert client.account_label == "Claude Max"
     # Current models are put forward; older ones are kept but folded away.
     assert client.is_featured("claude-opus-5-5") is True
     assert client.is_featured("claude-opus-4-8") is False
     # A model the built-in table has never heard of gets a proper name.
-    assert model_catalog.display_name("claude_oauth:claude-haiku-5-5") == "Claude Haiku 5.5"
-    assert model_catalog.description("claude-haiku-5-5") == "Fastest for quick answers"
+    assert model_catalog.display_name("claude_oauth:claude-opus-9") == "Claude Opus 9"
+    assert model_catalog.description("claude-opus-9") == "For complex work"
 
     # Only the handshake was sent: no prompt, so nothing is used from the plan.
     sent = json.loads(process.stdin.data)
@@ -440,6 +450,42 @@ async def test_the_model_list_is_the_accounts_own(cli, monkeypatch):
     assert args[args.index("--input-format") + 1] == "stream-json"
     assert "--model" not in args
     assert process.killed  # not left running once the answer is in
+
+
+async def test_a_model_released_since_the_clis_saved_list_is_found(cli, monkeypatch):
+    """The first answer comes from disk; the CLI updates that before it exits."""
+    first = _Process([_handshake()])
+    second = _Process([_handshake([_NEW_MODEL, *_CLI_MODELS])], hang=True)
+    spawn = AsyncMock(side_effect=[first, second])
+    monkeypatch.setattr(oauth.asyncio, "create_subprocess_exec", spawn)
+
+    models = await ClaudeOAuthClient(EventBus()).list_models()
+
+    assert "claude-opus-9" in models
+    assert not first.killed  # stopping it here is what kept the old list
+    assert second.killed
+
+
+async def test_a_cli_that_never_exits_is_stopped_and_its_answer_used(cli, monkeypatch):
+    process = _Process([_handshake()], hang=True)
+    spawn = _spawn(monkeypatch, process)
+
+    models = await ClaudeOAuthClient(EventBus()).list_models()
+
+    assert models[0] == "claude-opus-5-5"
+    assert process.killed
+    assert spawn.await_count == 1
+
+
+@pytest.mark.parametrize("second", [OSError("gone"), _Process])
+async def test_the_first_answer_stands_when_the_second_fails(cli, monkeypatch, second):
+    again = second if isinstance(second, OSError) else second([], returncode=1)
+    spawn = AsyncMock(side_effect=[_Process([_handshake()]), again])
+    monkeypatch.setattr(oauth.asyncio, "create_subprocess_exec", spawn)
+    client = ClaudeOAuthClient(EventBus())
+
+    assert (await client.list_models())[0] == "claude-opus-5-5"
+    assert client.models_verified
 
 
 async def test_an_old_cli_falls_back_to_the_built_in_list(cli, monkeypatch):
@@ -511,7 +557,7 @@ async def test_another_plan_does_not_inherit_what_the_last_one_was_refused(cli, 
 
 async def test_another_account_gets_its_own_model_list(cli, monkeypatch):
     cli["email"] = "first@example.com"
-    spawn = _spawn(monkeypatch, _Process([_handshake()]))
+    spawn = _spawn(monkeypatch, _Process([_handshake()], hang=True))
     client = ClaudeOAuthClient(EventBus())
     await client.list_models()
     await client.list_models()
@@ -519,14 +565,14 @@ async def test_another_account_gets_its_own_model_list(cli, monkeypatch):
 
     cli["email"] = "second@example.com"
     await client.refresh()
-    spawn.return_value = _Process([_handshake()])
+    spawn.return_value = _Process([_handshake()], hang=True)
     await client.list_models()
 
     assert spawn.await_count == 2
 
 
 async def test_the_same_account_keeps_its_cached_list(cli, monkeypatch):
-    spawn = _spawn(monkeypatch, _Process([_handshake()]))
+    spawn = _spawn(monkeypatch, _Process([_handshake()], hang=True))
     client = ClaudeOAuthClient(EventBus())
     await client.list_models()
 
@@ -1025,3 +1071,89 @@ async def test_text_from_a_cli_that_left_without_a_result_is_not_a_reply(cli, mo
     chunks = await _chat(ClaudeOAuthClient(EventBus()))
 
     assert _finishes(chunks) == [FINISH_ERROR]
+
+
+@pytest.mark.parametrize("during_first", [True, False])
+async def test_account_change_discards_inflight_model_metadata(cli, monkeypatch, during_first):
+    cli["email"] = "first@example.com"
+    client = ClaudeOAuthClient(EventBus())
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    old = _handshake([_NEW_MODEL], "Old plan")["response"]["response"]
+    new = _handshake(plan="New plan")["response"]["response"]
+    learned = []
+    monkeypatch.setattr(model_catalog, "learn", lambda model, **kw: learned.append(model))
+
+    async def discover(path, *, settle):
+        if cli["email"] == "second@example.com":
+            return new, False
+        if settle == during_first:
+            waiting.set()
+            await resume.wait()
+        return old, settle
+
+    lookup = AsyncMock(side_effect=discover)
+    monkeypatch.setattr(client, "_ask_for_models", lookup)
+    pending = asyncio.create_task(client.list_models())
+    await asyncio.wait_for(waiting.wait(), 1)
+    cli["email"] = "second@example.com"
+    await client.refresh()
+    current = await client.list_models()
+    resume.set()
+    assert await pending == current
+    assert lookup.await_count == (2 if during_first else 3)
+    assert client.account_label == "New plan"
+    assert client.is_featured("claude-opus-5-5") is True
+    assert "claude-opus-9" not in learned
+    assert client.models_verified
+
+
+async def test_silent_recheck_is_bounded_and_first_answer_stays_verified(cli, monkeypatch):
+    monkeypatch.setattr(oauth, "_RECHECK_TIMEOUT", 0.05)
+    stalled = _Process([], hang=True)
+    spawn = AsyncMock(side_effect=[_Process([_handshake()]), stalled])
+    monkeypatch.setattr(oauth.asyncio, "create_subprocess_exec", spawn)
+    client = ClaudeOAuthClient(EventBus())
+    models = await asyncio.wait_for(client.list_models(), 1)
+    assert stalled.killed
+    assert models[0] == "claude-opus-5-5"
+    assert client.models_verified and client.account_label == "Claude Max"
+
+
+async def test_cancel_during_recheck_stops_cli_without_publishing(cli, monkeypatch):
+    stalled = _Process([], hang=True)
+    started = asyncio.Event()
+
+    async def spawn(*args, **kwargs):
+        if not first.killed and first.returncode is None:
+            return first
+        started.set()
+        return stalled
+
+    first = _Process([_handshake()])
+    monkeypatch.setattr(oauth.asyncio, "create_subprocess_exec", spawn)
+    client = ClaudeOAuthClient(EventBus())
+    task = asyncio.create_task(client.list_models())
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stalled.killed
+    assert not client.models_verified
+
+
+async def test_logout_during_status_check_cannot_restore_old_account(cli, monkeypatch):
+    client = ClaudeOAuthClient(EventBus())
+    pending = asyncio.get_running_loop().create_future()
+    started = asyncio.Event()
+
+    async def delayed_status(fn):
+        started.set()
+        return await pending
+
+    monkeypatch.setattr(oauth.asyncio, "to_thread", delayed_status)
+    task = asyncio.create_task(client.refresh())
+    await started.wait()
+    client.logout()
+    pending.set_result(cli)
+    assert await task is False
+    assert client.account_label == ""

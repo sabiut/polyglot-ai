@@ -43,7 +43,7 @@ class TestRows:
 
     def test_row_carries_description_price_and_capabilities(self):
         (row,) = [r for r in build_rows(_api("claude-opus-4-8")) if r.kind == "model"]
-        assert row.detail == "Latest Claude flagship"
+        assert row.detail == "Older flagship"
         assert row.price == "$5 / $25"
         assert row.chips == ("Vision", "Reasoning")
         assert row.warning == ""
@@ -73,7 +73,7 @@ class TestRows:
         assert tags == [
             ("Claude Opus 4.8", "Subscription", "Included"),
             ("Claude Opus 4.8", "API key", "$5 / $25"),
-            ("Claude Opus 4.6", "", "$15 / $75"),  # only offered once: no tag
+            ("Claude Opus 4.6", "", "$5 / $25"),  # only offered once: no tag
         ]
 
 
@@ -294,14 +294,14 @@ class TestPopup:
     def test_typing_filters_and_enter_selects(self, picker, qtbot):
         picker.open_popup()
         popup = picker.popup
-        popup.search.setText("sonnet 5")
-        assert _titles(popup.list.rows()) == ["Claude Sonnet 5"]
+        popup.search.setText("sonnet 5.6")
+        assert _titles(popup.list.rows()) == ["Claude Sonnet 5.6"]
         with qtbot.waitSignal(picker.model_picked) as picked:
             _press(popup.search, Qt.Key.Key_Return)
-        assert picked.args == ["anthropic:claude-sonnet-5"]
-        assert picker.current_id() == "anthropic:claude-sonnet-5"
+        assert picked.args == ["anthropic:claude-sonnet-5-6"]
+        assert picker.current_id() == "anthropic:claude-sonnet-5-6"
         assert not popup.isVisible()
-        assert picker.recent() == ["anthropic:claude-sonnet-5"]
+        assert picker.recent() == ["anthropic:claude-sonnet-5-6"]
 
     def test_arrow_keys_skip_headers(self, picker):
         picker.open_popup()
@@ -399,8 +399,8 @@ class TestProviderCuratedLists:
         # As Claude Code reports them: current models, then older ones.
         # None of the current ones is in the hand-edited catalogue.
         return [
-            ModelOption("claude_oauth", "Claude (Subscription)", "claude-opus-5-5", True),
-            ModelOption("claude_oauth", "Claude (Subscription)", "claude-haiku-5-5", True),
+            ModelOption("claude_oauth", "Claude (Subscription)", "claude-opus-9", True),
+            ModelOption("claude_oauth", "Claude (Subscription)", "claude-haiku-9", True),
             ModelOption("claude_oauth", "Claude (Subscription)", "claude-opus-4-8", False),
             ModelOption("claude_oauth", "Claude (Subscription)", "claude-opus-4-7", False),
             ModelOption("claude_oauth", "Claude (Subscription)", "claude-sonnet-4-6", False),
@@ -411,8 +411,8 @@ class TestProviderCuratedLists:
 
         assert [(r.kind, r.full_id or r.title) for r in rows] == [
             ("header", "Claude (Subscription)"),
-            ("model", "claude_oauth:claude-opus-5-5"),
-            ("model", "claude_oauth:claude-haiku-5-5"),
+            ("model", "claude_oauth:claude-opus-9"),
+            ("model", "claude_oauth:claude-haiku-9"),
             ("more", "Show 3 more models"),
         ]
 
@@ -428,11 +428,11 @@ class TestProviderCuratedLists:
     def test_names_come_from_what_the_provider_reported(self):
         from polyglot_ai.core.ai import model_catalog
 
-        model_catalog.learn("claude-opus-5-5", name="Claude Opus 5.5", desc="For complex work")
+        model_catalog.learn("claude-opus-9", name="Claude Opus 9", desc="For complex work")
 
         row = next(r for r in build_rows(self._claude()) if r.kind == "model")
 
-        assert (row.title, row.detail) == ("Claude Opus 5.5", "For complex work")
+        assert (row.title, row.detail) == ("Claude Opus 9", "For complex work")
 
     def test_a_provider_without_an_opinion_is_sorted_by_the_catalogue(self):
         options = [
@@ -526,3 +526,20 @@ class TestGoogleSignIn:
         rows = build_rows(self._options()[:1], unconfigured=["openai", "anthropic", "deepseek"])
 
         assert "Google" not in [r.title for r in rows if r.kind == "setup"]
+
+
+def test_slash_model_uses_picker_order_for_family_names():
+    options = _api("claude-sonnet-4-6", "claude-sonnet-5", "claude-sonnet-5-6")
+    assert find(options, "sonnet") == "anthropic:claude-sonnet-5-6"
+    assert find(options, "claude-sonnet-5") == "anthropic:claude-sonnet-5"
+    assert find(options, "anthropic:claude-sonnet-4-6") == "anthropic:claude-sonnet-4-6"
+
+
+def test_slash_model_respects_subscription_featured_order():
+    options = _api("claude-sonnet-5-6") + [
+        ModelOption("claude_oauth", "Claude", "claude-sonnet-4-6", featured=False),
+        ModelOption("claude_oauth", "Claude", "claude-sonnet-5", featured=True),
+        ModelOption("claude_oauth", "Claude", "claude-sonnet-5-6", featured=True),
+    ]
+    assert find(options, "sonnet") == "claude_oauth:claude-sonnet-5"
+    assert find(options, "claude-sonnet-4-6") == "claude_oauth:claude-sonnet-4-6"

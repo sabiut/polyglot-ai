@@ -246,6 +246,13 @@ class TestThinkingSupport:
     @pytest.mark.parametrize(
         "model",
         [
+            "claude-opus-5-6",
+            "claude-opus-5",
+            "claude-fable-5-2",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+            "claude-opus-6",  # not released: recognised by its version
+            "claude-opus-4-8-20260115",
             "claude-opus-4-8",
             "claude-opus-4-7",
             "claude-opus-4-6",
@@ -260,6 +267,9 @@ class TestThinkingSupport:
         "model",
         [
             "claude-opus-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-20250514",
+            "claude-3-5-sonnet-20241022",
             "claude-opus-4-1",
             "claude-opus-4-0",
             "claude-sonnet-4-5",

@@ -50,6 +50,9 @@ DEFAULT_MODELS = model_catalog.default_models("anthropic")
 # Give up when the CLI has printed nothing for this long.
 _IDLE_TIMEOUT = 180
 _DISCOVERY_TIMEOUT = 30
+# How long the CLI gets to exit by itself once it has listed its models.
+_SETTLE_TIMEOUT = 5
+_RECHECK_TIMEOUT = 3  # Extra wall time for the optional second handshake.
 # One line of the CLI's output can carry the whole reply.
 _LINE_LIMIT = 32 * 1024 * 1024
 
@@ -493,7 +496,13 @@ class ClaudeOAuthClient(AIProvider):
 
     def reload_tokens(self) -> None:
         """Ask Claude Code whether a subscription is signed in. Blocks."""
-        status = {} if _DISABLED.exists() else _status()
+        self._apply_status(self._read_status())
+
+    @staticmethod
+    def _read_status() -> dict:
+        return {} if _DISABLED.exists() else _status()
+
+    def _apply_status(self, status: dict) -> None:
         self.is_authenticated = bool(status)
         self._subscription_type = status.get("subscriptionType")
         # Signing in to Claude Code as someone else, or moving to another
@@ -511,7 +520,12 @@ class ClaudeOAuthClient(AIProvider):
 
     async def refresh(self) -> bool:
         """The same check, off the calling thread. Returns ``is_authenticated``."""
-        await asyncio.to_thread(self.reload_tokens)
+        generation = self._model_cache.generation
+        status = await asyncio.to_thread(self._read_status)
+        # Publish on the same event loop as discovery. A newer sign-in or
+        # logout may already have invalidated the status we just read.
+        if generation == self._model_cache.generation:
+            self._apply_status(status)
         return self.is_authenticated
 
     @property
@@ -546,10 +560,13 @@ class ClaudeOAuthClient(AIProvider):
             return []
         return await self._model_cache.get(self._fetch_models)
 
-    async def _fetch_models(self) -> list[str]:
-        cli = shutil.which("claude")
-        if not cli:
-            raise CliError("Claude Code CLI not found")
+    @staticmethod
+    async def _ask_for_models(cli: str, *, settle: bool) -> tuple[dict, bool]:
+        """``(the CLI's answer, whether it then exited by itself)``.
+
+        With ``settle`` the CLI is given a moment to finish after it has
+        answered; otherwise it is stopped as soon as the answer is in.
+        """
         request = {
             "type": "control_request",
             "request_id": "models",
@@ -575,6 +592,48 @@ class ClaudeOAuthClient(AIProvider):
                 if isinstance(inner, dict):
                     response = inner
                     break
+            if not response or not settle:
+                return response, False
+
+            async def _finish() -> None:
+                async for _event in events:
+                    pass
+
+            try:
+                await asyncio.wait_for(_finish(), timeout=_SETTLE_TIMEOUT)
+            except asyncio.TimeoutError:
+                return response, False
+        return response, True
+
+    async def _fetch_models(self) -> list[str]:
+        cli = shutil.which("claude")
+        if not cli:
+            raise CliError("Claude Code CLI not found")
+        # The CLI answers from a list it keeps on disk. When that is out
+        # of date it still answers from it, and downloads the new one
+        # before it exits. So it is left to exit, then asked once more:
+        # stopping it at its first answer would keep the old list, and
+        # hide newly released models, for good.
+        generation = self._model_cache.generation
+        response, finished = await self._ask_for_models(cli, settle=True)
+        if generation != self._model_cache.generation:
+            return []
+        if finished:
+            try:
+                again, _ = await asyncio.wait_for(
+                    self._ask_for_models(cli, settle=False), timeout=_RECHECK_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                logger.debug("Claude model recheck timed out, using the first response")
+            except Exception:
+                logger.warning("Claude Code did not list its models again", exc_info=True)
+            else:
+                if _account_models(again):
+                    response = again
+        # ModelListCache guards its list, but the plan, featured flags and
+        # shared catalogue must also belong to the current account.
+        if generation != self._model_cache.generation:
+            return []
         models = _account_models(response)
         if not models:
             raise CliError("Claude Code did not list any models. Update Claude Code.")
@@ -618,6 +677,7 @@ class ClaudeOAuthClient(AIProvider):
         self.is_authenticated = False
         self._subscription_type = None
         self._account = ""
+        self._featured = {}
         self._credentials_changed()
         self._model_cache.clear()
         return "Disconnected from Polyglot AI"
