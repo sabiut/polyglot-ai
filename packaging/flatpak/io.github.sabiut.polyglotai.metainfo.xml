@@ -23,6 +23,20 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.43" date="2026-12-22">
+      <description>
+        <p>New Claude models appear as they are released. With a Claude
+        subscription, the list could stay out of date, so Opus 5.6 and
+        Sonnet 5.6 were missing. The app now lets Claude Code finish
+        updating its list, then reads it again.</p>
+        <p>With an Anthropic API key, the current Claude models can be
+        sent images and show their reasoning. Typing /model sonnet now
+        finds the current Sonnet.</p>
+        <p>Cost estimates use the current prices for Claude models,
+        including the higher Haiku 5.5 rate for requests over 100,000
+        input tokens.</p>
+      </description>
+    </release>
     <release version="0.18.42" date="2026-12-20">
       <description>
         <p>From review to commit. When the reviewer approves, the chat
