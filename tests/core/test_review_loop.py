@@ -1579,3 +1579,13 @@ def test_repeating_an_open_finding_rejects_the_builder_claim():
     _apply(state, findings=[_finding()])
     assert not state.ledger["F1"].builder_fixed
     assert "The builder reports" not in report(state, {})
+
+
+def test_report_prices_haiku_requests_before_summing():
+    state = _state()
+    state.builder_id = "anthropic:claude-haiku-5-5"
+    state.usage = [
+        {"phase": "build", "model": state.builder_id, "in": tin, "out": 10000}
+        for tin in (60000, 60000, 200000)
+    ]
+    assert "estimated $0.1470" in report(state, {})

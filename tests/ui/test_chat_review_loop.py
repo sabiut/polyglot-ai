@@ -4391,3 +4391,17 @@ async def test_project_switch_during_push_prevents_pr_in_another_repository(
     await _until(lambda: not panel._shipping)
     assert state.shipped["pushed"] and pushed == [project.resolve()] and not prs
     assert not state.shipped.get("pr")
+
+
+async def test_builder_keeps_each_request_for_tiered_costs(qtbot, project):
+    write = _write(1, "src/upload.py", "x = 4\n")
+    done = _say("Done.")
+    for reply in (write, done):
+        reply[0].usage = {"prompt_tokens": 60000, "completion_tokens": 500}
+    builder = _Model("claude_oauth", [write, done])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    state = await _run(_panel(qtbot, project, builder, reviewer))
+    assert [(u["in"], u["out"]) for u in state.usage if u["phase"] == "build"] == [
+        (60000, 500),
+        (60000, 500),
+    ]

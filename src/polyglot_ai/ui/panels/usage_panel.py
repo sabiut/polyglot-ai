@@ -213,9 +213,12 @@ class UsagePanel(QWidget):
         # Per-model aggregates
         rows = await self._db.fetchall(
             """SELECT model, SUM(tokens_in) as total_in, SUM(tokens_out) as total_out,
+                      SUM(CASE WHEN tokens_in > ?1 THEN tokens_in ELSE 0 END) AS long_in,
+                      SUM(CASE WHEN tokens_in > ?1 THEN tokens_out ELSE 0 END) AS long_out,
                       COUNT(*) as msg_count
                FROM messages WHERE tokens_in IS NOT NULL
-               GROUP BY model ORDER BY total_in DESC"""
+               GROUP BY model ORDER BY total_in DESC""",
+            (model_catalog.HAIKU_LONG_CONTEXT_THRESHOLD,),
         )
 
         self._table.setRowCount(len(rows))
@@ -230,7 +233,9 @@ class UsagePanel(QWidget):
             msg_count = row["msg_count"] or 0
 
             # Calculate cost
-            cost = model_catalog.estimate_cost(model, t_in, t_out)
+            cost = model_catalog.estimate_total_cost(
+                model, t_in, t_out, row["long_in"] or 0, row["long_out"] or 0
+            )
 
             self._table.setItem(i, 0, QTableWidgetItem(model))
             self._table.setItem(i, 1, QTableWidgetItem(f"{t_in:,}"))

@@ -205,6 +205,7 @@ async def test_tokens_are_counted():
     )
     result = await _review(provider)
     assert (result.tokens_in, result.tokens_out) == (250, 50)
+    assert result.requests == [(100, 10), (150, 40)]
 
 
 @pytest.mark.asyncio

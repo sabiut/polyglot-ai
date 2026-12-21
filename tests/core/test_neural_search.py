@@ -1,6 +1,10 @@
 """Deep search integration without network or model downloads."""
 
+import hashlib
+import os
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -147,20 +151,91 @@ def test_bad_download_is_never_installed(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
+def _minilm_sources():
+    """Look only for public model files, leaving the app's isolated data dir alone."""
+    from polyglot_ai.constants import DATA_DIR
+
+    override = os.environ.get("POLYGLOT_TEST_MINILM_DIR")
+    if override:
+        yield Path(override).expanduser()
+        return
+    yield DATA_DIR / "models" / "minilm"
+    # HOME may be a temporary directory for the entire pytest process.
+    if os.name == "posix":
+        import pwd
+
+        try:
+            home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except (KeyError, OSError):
+            return
+        base = "Library/Application Support" if sys.platform == "darwin" else ".local/share"
+        yield home / base / "polyglot-ai/models/minilm"
+
+
+def _stage_minilm(destination):
+    from polyglot_ai.core import embeddings
+
+    artifacts = {
+        "model_quint8_avx2.onnx": embeddings._MODEL,
+        "tokenizer.json": embeddings._TOKENIZER,
+    }
+    for folder in dict.fromkeys(_minilm_sources()):
+        try:
+            files = {name: (folder / name).read_bytes() for name in artifacts}
+        except OSError:
+            continue
+        if all(
+            hashlib.sha256(files[name]).hexdigest() == digest for name, digest in artifacts.items()
+        ):
+            destination.mkdir()
+            for name, data in files.items():
+                (destination / name).write_bytes(data)
+            return destination
+    if os.environ.get("POLYGLOT_TEST_MINILM_DIR"):
+        pytest.fail("POLYGLOT_TEST_MINILM_DIR must contain both verified MiniLM files")
+    pytest.skip(
+        "No verified local MiniLM files found. Set POLYGLOT_TEST_MINILM_DIR to supply them."
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX account home lookup")
+def test_isolated_home_stages_verified_model_only(tmp_path, monkeypatch):
+    import pwd
+    from types import SimpleNamespace
+    from polyglot_ai import constants
+    from polyglot_ai.core import embeddings
+
+    monkeypatch.delenv("POLYGLOT_TEST_MINILM_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated"))
+    monkeypatch.setattr(constants, "DATA_DIR", tmp_path / "isolated/data")
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path)))
+    base = "Library/Application Support" if sys.platform == "darwin" else ".local/share"
+    source = tmp_path / base / "polyglot-ai/models/minilm"
+    source.mkdir(parents=True)
+    (source / "model_quint8_avx2.onnx").write_bytes(b"weights")
+    (source / "tokenizer.json").write_bytes(b"tokens")
+    (source / "index.sqlite").write_bytes(b"private")
+    monkeypatch.setattr(embeddings, "_MODEL", hashlib.sha256(b"weights").hexdigest())
+    monkeypatch.setattr(embeddings, "_TOKENIZER", hashlib.sha256(b"tokens").hexdigest())
+
+    staged = _stage_minilm(tmp_path / "staged")
+    assert {p.name for p in staged.iterdir()} == {"model_quint8_avx2.onnx", "tokenizer.json"}
+    assert (staged / "model_quint8_avx2.onnx").read_bytes() == b"weights"
+    assert not constants.DATA_DIR.exists()
+
+
+def test_explicit_minilm_directory_rejects_corrupt_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("POLYGLOT_TEST_MINILM_DIR", str(tmp_path))
+    (tmp_path / "model_quint8_avx2.onnx").write_bytes(b"bad")
+    (tmp_path / "tokenizer.json").write_bytes(b"bad")
+    with pytest.raises(pytest.fail.Exception, match="verified MiniLM"):
+        _stage_minilm(tmp_path / "staged")
+    assert not (tmp_path / "staged").exists()
+
+
 def test_local_minilm_semantic_smoke(tmp_path):
     """Exercise real weights only if already installed. Never fetch during tests."""
-    from polyglot_ai.constants import DATA_DIR
-    from polyglot_ai.core import embeddings
-    import hashlib
-
-    folder = DATA_DIR / "models" / "minilm"
-    for name, digest in (
-        ("model_quint8_avx2.onnx", embeddings._MODEL),
-        ("tokenizer.json", embeddings._TOKENIZER),
-    ):
-        path = folder / name
-        if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            pytest.skip("Local MiniLM artifacts absent")
+    folder = _stage_minilm(tmp_path / "minilm")
     root = tmp_path / "project"
     root.mkdir()
     (root / "cart.py").write_text(

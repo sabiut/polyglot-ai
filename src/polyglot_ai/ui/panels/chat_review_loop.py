@@ -1409,14 +1409,7 @@ class ReviewLoop:
             nonlocal recorded
             if not recorded:
                 recorded = True
-                self.state.usage.append(
-                    {
-                        "phase": f"review {state.round}",
-                        "model": state.reviewer_id,
-                        "in": result.tokens_in,
-                        "out": result.tokens_out,
-                    }
-                )
+                self._record_requests(f"review {state.round}", state.reviewer_id, result.requests)
 
         try:
             await run_review(
@@ -1671,14 +1664,7 @@ class ReviewLoop:
             return Stop.FAILED, f"The reviewer's request failed: {str(error)[:300]}"
         finally:
             # Tokens a failed or stopped audit used are still in the report.
-            self.state.usage.append(
-                {
-                    "phase": "audit",
-                    "model": state.reviewer_id,
-                    "in": result.tokens_in,
-                    "out": result.tokens_out,
-                }
-            )
+            self._record_requests("audit", state.reviewer_id, result.requests)
             panel._set_agent_status("Review loop · recording the audit...")
         if await self.tracker.snapshot() != state.pending_tree:
             return self._invalidate_audit()
@@ -1732,11 +1718,17 @@ class ReviewLoop:
     # ── Bookkeeping ──
 
     def _record_usage(self, phase: str, model: str, messages) -> None:
-        tokens_in = sum(m.tokens_in or 0 for m in messages if m.role == "assistant")
-        tokens_out = sum(m.tokens_out or 0 for m in messages if m.role == "assistant")
-        self.state.usage.append(
-            {"phase": phase, "model": model, "in": tokens_in, "out": tokens_out}
-        )
+        requests = [
+            (m.tokens_in or 0, m.tokens_out or 0)
+            for m in messages
+            if m.role == "assistant" and (m.tokens_in or m.tokens_out)
+        ]
+        self._record_requests(phase, model, requests)
+
+    def _record_requests(self, phase: str, model: str, requests: list[tuple[int, int]]) -> None:
+        # Preserve request boundaries for tiered prices, even across resume.
+        for tin, tout in requests or [(0, 0)]:
+            self.state.usage.append({"phase": phase, "model": model, "in": tin, "out": tout})
 
     async def _save(self) -> None:
         panel = self.panel

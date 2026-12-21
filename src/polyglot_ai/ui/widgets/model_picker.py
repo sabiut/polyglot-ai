@@ -154,13 +154,43 @@ def resolve(options: list[ModelOption], model: str | None) -> str | None:
     return by_name[0].full_id
 
 
+def _groups(options: list[ModelOption]):
+    """Provider groups in display order, shared with /model."""
+    groups: dict[str, list[ModelOption]] = {}
+    for option in options:
+        groups.setdefault(option.provider, []).append(option)
+
+    for provider, group in groups.items():
+        if any(o.featured is not None for o in group):
+            # The provider listed these for this account, best first,
+            # and said which are current. That beats the catalogue,
+            # which is edited by hand and may not know the newest.
+            main = [o for o in group if o.featured is not False]
+            extra = [o for o in group if o.featured is False]
+        else:
+            order = {
+                model_id: i
+                for i, model_id in enumerate(catalog.sort_models([o.model_id for o in group]))
+            }
+            group = sorted(group, key=lambda o: order[o.model_id])
+            main = [o for o in group if catalog.get(o.model_id) is not None]
+            extra = [o for o in group if catalog.get(o.model_id) is None]
+        if not main:
+            # A provider the catalogue knows nothing about: nothing to
+            # prefer, so nothing to fold away.
+            main, extra = group, []
+
+        yield provider, main, extra
+
+
 def find(options: list[ModelOption], query: str) -> str | None:
     """Best match for what someone typed after ``/model``."""
     query = (query or "").strip().lower()
     if not query:
         return None
     ranked = []
-    for index, option in enumerate(options):
+    ordered = (o for _, main, extra in _groups(options) for o in main + extra)
+    for index, option in enumerate(ordered):
         name = catalog.display_name(option.model_id).lower()
         model_id = option.model_id.lower()
         # ``full_id`` is in the haystack so a provider-qualified id
@@ -235,10 +265,6 @@ def build_rows(
             *row.chips,
         )
 
-    groups: dict[str, list[ModelOption]] = {}
-    for option in options:
-        groups.setdefault(option.provider, []).append(option)
-
     rows: list[Row] = []
 
     by_id = {option.full_id: option for option in options}
@@ -248,26 +274,7 @@ def build_rows(
             rows.append(Row(kind="header", title="Recent"))
             rows.extend(model_row(option) for option in recents)
 
-    for provider, group in groups.items():
-        if any(o.featured is not None for o in group):
-            # The provider listed these for this account, best first,
-            # and said which are current. That beats the catalogue,
-            # which is edited by hand and may not know the newest.
-            main = [o for o in group if o.featured is not False]
-            extra = [o for o in group if o.featured is False]
-        else:
-            order = {
-                model_id: i
-                for i, model_id in enumerate(catalog.sort_models([o.model_id for o in group]))
-            }
-            group = sorted(group, key=lambda o: order[o.model_id])
-            main = [o for o in group if catalog.get(o.model_id) is not None]
-            extra = [o for o in group if catalog.get(o.model_id) is None]
-        if not main:
-            # A provider the catalogue knows nothing about: nothing to
-            # prefer, so nothing to fold away.
-            main, extra = group, []
-
+    for provider, main, extra in _groups(options):
         section: list[Row] = []
         if query:
             for option in main + extra:
@@ -292,7 +299,7 @@ def build_rows(
                         )
                     )
         if section:
-            rows.append(Row(kind="header", title=group[0].provider_label))
+            rows.append(Row(kind="header", title=main[0].provider_label))
             rows.extend(section)
 
     setup: list[Row] = []

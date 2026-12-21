@@ -105,8 +105,15 @@ class ReviewRound:
     text: str
     #: (tool name, arguments, first line of the result) per call, for the review card.
     tool_log: list[tuple[str, str, str]] = field(default_factory=list)
-    tokens_in: int = 0
-    tokens_out: int = 0
+    requests: list[tuple[int, int]] = field(default_factory=list)
+
+    @property
+    def tokens_in(self) -> int:
+        return sum(tin for tin, _ in self.requests)
+
+    @property
+    def tokens_out(self) -> int:
+        return sum(tout for _, tout in self.requests)
 
 
 def tool_definitions(all_tools: list[dict], *, related_files: bool = False) -> list[dict]:
@@ -170,8 +177,10 @@ async def run_review(
         )
         if ensure_active:
             ensure_active()
-        result.tokens_in += usage.get("prompt_tokens") or 0
-        result.tokens_out += usage.get("completion_tokens") or 0
+        tin = usage.get("prompt_tokens") or 0
+        tout = usage.get("completion_tokens") or 0
+        if tin or tout:
+            result.requests.append((tin, tout))
         if calls and rounds < max_tool_rounds:
             rounds += 1
             messages.append(

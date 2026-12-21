@@ -1815,7 +1815,10 @@ def report(state: LoopState, names: dict[str, str]) -> str:
         if model_catalog.is_subscription(model_catalog.provider_of(model)):
             label = "subscription"
         elif (tin or tout) and model_catalog.cost_per_million(model):
-            label = f"estimated ${model_catalog.estimate_cost(model, tin, tout):.4f}"
+            cost = sum(
+                model_catalog.estimate_cost(model, u.get("in", 0), u.get("out", 0)) for u in usage
+            )
+            label = f"estimated ${cost:.4f}"
         tokens = f"{tin:,} in, {tout:,} out" if tin or tout else "usage unavailable"
         if model:
             lines.append(f"`{model}` · {tokens} · {label}")
