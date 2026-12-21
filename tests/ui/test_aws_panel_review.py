@@ -358,6 +358,9 @@ class TestServicesArriveOneAtATime:
             lambda: f"({total - 1} of {total} services)" in panel._status_label.text()
         )
         yield panel
+        # Drop the rest of the refresh. Finished during a later test, it
+        # read the open row's details again through that test's ``aws``.
+        panel._overview_request += 1
         self.gate.set()
 
     def test_one_slow_service_holds_up_only_itself(self, loading):
@@ -372,9 +375,10 @@ class TestServicesArriveOneAtATime:
         assert "RDS databases" not in panel._empty_note.text()
 
         self.gate.set()
-        assert _pump_until(lambda: "RDS databases" in panel._empty_note.text())
+        # The totals come last, after the slow service's own piece is shown.
+        assert _pump_until(lambda: "1 resources in 1 services" in panel._status_label.text())
+        assert "RDS databases" in panel._empty_note.text()
         assert "Loading 1 more service…" not in _rows(panel)
-        assert "1 resources in 1 services" in panel._status_label.text()
 
     def test_a_piece_of_a_refresh_that_was_replaced_is_dropped(self, qapp, monkeypatch):
         """The first region's slow service answers after the second region's listing."""
