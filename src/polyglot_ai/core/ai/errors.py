@@ -223,6 +223,7 @@ _NETWORK = (
     "connection refused",
     "connection reset",
     "connection dropped",
+    "connection lost",
     "unable to connect",
     "network is unreachable",
     "name resolution",

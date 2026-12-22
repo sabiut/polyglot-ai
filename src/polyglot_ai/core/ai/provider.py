@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import logging
 import time
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator, Awaitable, Callable
 
 from polyglot_ai.constants import (
-    EVT_AI_ERROR,
     EVT_AI_MODELS_CHANGED,
     EVT_AI_STREAM_CHUNK,
     EVT_AI_STREAM_DONE,
@@ -18,6 +19,7 @@ from polyglot_ai.core.ai.errors import EXPECTED_KINDS, SIGN_IN_KINDS, ErrorKind,
 from polyglot_ai.core.ai.errors import classify as classify_error
 from polyglot_ai.core.ai.health import ProviderHealth
 from polyglot_ai.core.ai.models import FINISH_ERROR, StreamChunk
+from polyglot_ai.core.ai.stream_guard import WORKING_LIMIT
 from polyglot_ai.core.bridge import EventBus
 
 logger = logging.getLogger(__name__)
@@ -145,7 +147,12 @@ class AIProvider(ABC):
         max_tokens: int = 4096,
         system_prompt: str | None = None,
     ) -> AsyncGenerator[StreamChunk, None]:
-        """Stream a chat completion, yielding StreamChunk objects."""
+        """Stream a chat completion, yielding StreamChunk objects.
+
+        Decorate it with ``stream_guard.guarded``, which keeps it from
+        hanging. Whatever the model does that is not passed on (hidden
+        reasoning, say) is reported as a chunk with ``activity``.
+        """
 
     @abstractmethod
     async def test_connection(self) -> tuple[bool, str]:
@@ -309,7 +316,8 @@ class AIProvider(ABC):
         result = report(True, None)
         for candidate in candidates:
             try:
-                await self._probe_chat(candidate)
+                async with asyncio.timeout(WORKING_LIMIT):
+                    await self._probe_chat(candidate)
             except NotImplementedError:
                 break
             except Exception as exc:
@@ -341,7 +349,10 @@ class AIProvider(ABC):
         )
 
     def _report_error(self, error: ProviderError, *, model: str = "") -> StreamChunk:
-        """Announce a failure and return the chunk that shows it in the chat.
+        """The chunk that shows a failure in the chat.
+
+        ``stream_guard`` announces it (``EVT_AI_ERROR``) if it stands: a
+        reply that is asked again and then arrives has not failed.
 
         A model the account turned out not to have is taken off the
         picker here, so it isn't offered again.
@@ -352,15 +363,15 @@ class AIProvider(ABC):
             )
             if refused:
                 self._event_bus.emit(EVT_AI_MODELS_CHANGED, provider=self.name)
-        self._event_bus.emit(EVT_AI_ERROR, error=error.summary)
         return StreamChunk(
             delta_content=error.to_markdown(),
             finish_reason=FINISH_ERROR,
             error_kind=error.kind.value,
+            error_summary=error.summary,
         )
 
     def _handle_stream_error(self, exc: BaseException | str, *, model: str = "") -> StreamChunk:
-        """Log an error, emit EVT_AI_ERROR, and return an error StreamChunk."""
+        """Log an error and return an error StreamChunk."""
         error = self._classify(exc, model=model)
         if error.kind in EXPECTED_KINDS or isinstance(exc, str):
             # Bad key, no credit, rate limit, network blip: expected

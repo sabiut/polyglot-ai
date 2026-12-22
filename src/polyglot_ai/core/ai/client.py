@@ -7,6 +7,7 @@ from typing import AsyncGenerator
 
 from openai import AsyncOpenAI
 
+from polyglot_ai.core.ai.stream_guard import guarded
 from polyglot_ai.constants import EVT_AI_ERROR, EVT_AI_STREAM_CHUNK
 from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.models import FINISH_ERROR, StreamChunk, plain_finish
@@ -80,6 +81,7 @@ class OpenAIClient(AIProvider):
 
         return await self._model_cache.get(_fetch)
 
+    @guarded
     async def stream_chat(
         self,
         messages: list[dict],

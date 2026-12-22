@@ -8,6 +8,7 @@ from typing import AsyncGenerator
 
 from anthropic import AsyncAnthropic, BadRequestError
 
+from polyglot_ai.core.ai.stream_guard import guarded
 from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.models import StreamChunk, plain_finish
 from polyglot_ai.core.ai.provider import AIProvider, ModelListCache
@@ -148,6 +149,7 @@ class AnthropicClient(AIProvider):
 
         return await self._model_cache.get(_fetch)
 
+    @guarded
     async def stream_chat(
         self,
         messages: list[dict],

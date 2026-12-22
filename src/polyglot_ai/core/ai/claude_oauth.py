@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -39,6 +40,7 @@ from polyglot_ai.core.ai import claude_tool_bridge as bridge
 from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.models import StreamChunk
 from polyglot_ai.core.ai.provider import PROBE_PROMPT, AIProvider, ModelListCache
+from polyglot_ai.core.ai.stream_guard import ReplyCutOff, guarded, request_progress
 from polyglot_ai.core.bridge import EventBus
 
 logger = logging.getLogger(__name__)
@@ -47,8 +49,6 @@ _DISABLED = DATA_DIR / "claude-disconnected"
 # older Claude Code). The CLI's own answer is used whenever it gives one.
 DEFAULT_MODELS = model_catalog.default_models("anthropic")
 
-# Give up when the CLI has printed nothing for this long.
-_IDLE_TIMEOUT = 180
 _DISCOVERY_TIMEOUT = 30
 # How long the CLI gets to exit by itself once it has listed its models.
 _SETTLE_TIMEOUT = 5
@@ -97,12 +97,21 @@ _WITH_TOOLS_INTRO = (
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,48}")
 # Where ``_ask`` notes, beside the usage, why the model's reply ended.
 _ENDED = "stop_reason"
+_BROKE_OFF = "The connection dropped while Claude was asking for tools. None of them were run."
 # The endings that mean the reply is not all there, in the app's words.
 _CUT_SHORT = {
     "max_tokens": "length",
     "model_context_window_exceeded": "length",
     "refusal": "content_filter",
 }
+
+
+@dataclass(frozen=True)
+class _Doing:
+    """A sign of the model that isn't text: what it does, and what to say of it."""
+
+    activity: str
+    text: str = ""
 
 
 class CliError(Exception):
@@ -397,12 +406,14 @@ async def _cli_events(
         # a full stderr while we wait for its stdout.
         feeder = asyncio.ensure_future(_feed(proc.stdin, data)) if ready is None else None
         errors = asyncio.ensure_future(proc.stderr.read())
-        timeout = _IDLE_TIMEOUT if idle_timeout is None else idle_timeout
+        # Discovery sets its own deadline. Chat and health probes are already
+        # bounded by their callers, including the retry before the first word.
+        handshake_timeout = min(idle_timeout, 30) if idle_timeout is not None else 30
         try:
             await asyncio.sleep(0)
             while True:
                 line = await asyncio.wait_for(
-                    proc.stdout.readline(), timeout=timeout if feeder else min(timeout, 30)
+                    proc.stdout.readline(), timeout=idle_timeout if feeder else handshake_timeout
                 )
                 if not line:
                     break
@@ -416,7 +427,7 @@ async def _cli_events(
                         feeder = asyncio.ensure_future(_feed(proc.stdin, data))
                         await asyncio.sleep(0)
                     yield event
-            returncode = await asyncio.wait_for(proc.wait(), timeout=timeout)
+            returncode = await asyncio.wait_for(proc.wait(), timeout=idle_timeout)
             stderr = (await errors).decode(errors="replace").strip()
             yield {"type": "exit", "returncode": returncode, "stderr": stderr}
         finally:
@@ -692,7 +703,7 @@ class ClaudeOAuthClient(AIProvider):
         tools: list[dict] | None = None,
         names: dict[str, str] | None = None,
         system_prompt: str | None = None,
-    ) -> AsyncGenerator[str | list | dict, None]:
+    ) -> AsyncGenerator[str | list | dict | _Doing, None]:
         """Yield the reply's text as it arrives, then a ``usage`` dict.
 
         With ``tools`` (as :func:`_exposed_tools` gives them, with their
@@ -704,6 +715,11 @@ class ClaudeOAuthClient(AIProvider):
 
         Raises :class:`CliError` when Claude Code reports a failure or
         gives no answer, and ``ValueError`` when it isn't usable at all.
+        :class:`ReplyCutOff` is for a reply that broke off while the model
+        was asking for tools. The CLI starts on each request as soon as
+        it is written, so after such a reply it went through them one by
+        one, a minute's failure each, and looked busy all the while. What
+        it prints about that is no sign of the model, and yields nothing.
         """
         cli = shutil.which("claude")
         # Checked before every request, not remembered: if Claude Code
@@ -725,6 +741,7 @@ class ClaudeOAuthClient(AIProvider):
         asked_usage: dict | None = None
         # Why the model's last message ended ("end_turn", "max_tokens").
         ended = ""
+        shown = ""
         with contextlib.ExitStack() as cleanup:
             mode: tuple[str, ...] = _CHAT_ONLY
             folder = env = None
@@ -763,7 +780,12 @@ class ClaudeOAuthClient(AIProvider):
                         delta = inner.get("delta")
                         delta = delta if isinstance(delta, dict) else {}
                         if what == "message_start":
-                            asked = {}
+                            if asked:
+                                # A new message with a request left half
+                                # written: whatever it says, it was told
+                                # that request failed.
+                                raise ReplyCutOff(_BROKE_OFF)
+                            yield _Doing("thinking")
                         elif what == "content_block_start":
                             block = inner.get("content_block")
                             # Only a tool Polyglot AI offered. Anything else
@@ -781,6 +803,10 @@ class ClaudeOAuthClient(AIProvider):
                                         "arguments": "",
                                     },
                                 }
+                                yield _Doing("asking")
+                            else:
+                                writes = isinstance(block, dict) and block.get("type") == "text"
+                                yield _Doing("writing" if writes else "thinking")
                         elif what == "content_block_delta":
                             if delta.get("type") == "text_delta" and delta.get("text"):
                                 streamed = True
@@ -792,6 +818,11 @@ class ClaudeOAuthClient(AIProvider):
                             ):
                                 call = asked[inner.get("index")]["function"]
                                 call["arguments"] += str(delta["partial_json"])
+                                text = request_progress(call["name"], call["arguments"])
+                                yield _Doing("asking", text if text != shown else "")
+                                shown = text
+                            elif delta.get("thinking") or delta.get("signature"):
+                                yield _Doing("thinking")
                         elif what == "message_delta" and not asked:
                             ended = str(delta.get("stop_reason") or ended)
                         elif what == "message_delta":
@@ -803,6 +834,16 @@ class ClaudeOAuthClient(AIProvider):
                                 asked_usage = usage if isinstance(usage, dict) else {}
                                 complete = list(asked.values())
                                 break
+                            if delta.get("stop_reason") in _CUT_SHORT:
+                                # Asking again would only end the same way.
+                                raise CliError(
+                                    "Claude's reply was cut short before it finished asking for "
+                                    f"tools ({delta['stop_reason']}). None of them were run. "
+                                    "Try asking for the work in smaller steps."
+                                )
+                        elif what == "message_stop" and asked:
+                            # Over, and never said to be complete.
+                            raise ReplyCutOff(_BROKE_OFF)
                     elif kind == "result":
                         result = event
                     elif kind == "exit":
@@ -812,6 +853,10 @@ class ClaudeOAuthClient(AIProvider):
             yield complete
             yield asked_usage
             return
+        if asked and not result.get("is_error"):
+            # Whatever the CLI made of it, the model had not finished
+            # asking: neither an answer nor a request to run.
+            raise ReplyCutOff(f"{_BROKE_OFF} {str(finished.get('stderr') or '')[:300]}".strip())
         answer = result.get("result")
         answer = answer if isinstance(answer, str) else ""
         # No result at all is a CLI that stopped part-way, whatever it
@@ -850,6 +895,7 @@ class ClaudeOAuthClient(AIProvider):
             async for _piece in reply:
                 pass
 
+    @guarded
     async def stream_chat(
         self,
         messages: list[dict],
@@ -875,6 +921,8 @@ class ClaudeOAuthClient(AIProvider):
                     elif isinstance(piece, list):
                         asked = True
                         yield StreamChunk(tool_calls=piece)
+                    elif isinstance(piece, _Doing):
+                        yield StreamChunk(activity=piece.activity, progress=piece.text or None)
                     else:
                         yield self._emit_text_delta(piece)
             tokens_in = _tokens_in(usage)

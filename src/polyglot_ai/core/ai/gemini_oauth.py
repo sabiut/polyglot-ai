@@ -50,6 +50,8 @@ from typing import AsyncGenerator
 from polyglot_ai.constants import DATA_DIR
 from polyglot_ai.core.ai import agy_sandbox, model_catalog
 from polyglot_ai.core.ai.claude_oauth import CliError, _cli_events, _exposed_tools, _turns
+from polyglot_ai.core.ai.errors import ErrorKind
+from polyglot_ai.core.ai.stream_guard import ReplyCutOff, guarded
 from polyglot_ai.core.ai.tool_listing import SERVER_NAME, ToolListing
 from polyglot_ai.core.ai.models import StreamChunk
 from polyglot_ai.core.ai.provider import PROBE_PROMPT, AIProvider, ModelListCache
@@ -1373,6 +1375,14 @@ class GeminiOAuthClient(AIProvider):
                         # once the requests are read, gives no such event).
                         # A bad ending is a failed run whatever the model
                         # had asked for by then.
+                        if asked and result is None:
+                            # Why, if it said: a used-up plan is not asked
+                            # again, a lost connection is.
+                            why = str(event.get("stderr") or "").strip()[:300]
+                            raise ReplyCutOff(
+                                "The connection dropped: Antigravity stopped while the model "
+                                f"was asking for tools. None of them were run. {why}".strip()
+                            )
                         if result is None or event.get("returncode") != 0:
                             raise _failure(
                                 event.get("stderr") or "",
@@ -1395,6 +1405,7 @@ class GeminiOAuthClient(AIProvider):
                             if call:
                                 call["index"] = len(asked)
                                 asked.append(call)
+                                yield StreamChunk(activity="asking")
                                 collect_until = time.monotonic() + _MORE_CALLS_WITHIN
                         elif asked:
                             if result is not None:
@@ -1439,9 +1450,9 @@ class GeminiOAuthClient(AIProvider):
                         if usage:
                             yield usage
         if interrupted_batch:
-            raise CliError(
-                "Antigravity interrupted the tool request. No tools were sent to the chat. "
-                "Please try again."
+            raise ReplyCutOff(
+                "The connection dropped: Antigravity interrupted the tool request. "
+                "No tools were sent to the chat."
             )
         if asked:
             yield asked
@@ -1480,6 +1491,7 @@ class GeminiOAuthClient(AIProvider):
         if not said:
             raise CliError("Antigravity finished without writing a reply.")
 
+    @guarded(whole_calls=True)
     async def stream_chat(
         self,
         messages: list[dict],
@@ -1509,6 +1521,8 @@ class GeminiOAuthClient(AIProvider):
                     elif isinstance(piece, list):
                         asked = True
                         yield StreamChunk(tool_calls=piece)
+                    elif isinstance(piece, StreamChunk):
+                        yield piece
                     else:
                         yield self._emit_text_delta(piece)
             if tools and self._wanted == use:
@@ -1522,5 +1536,10 @@ class GeminiOAuthClient(AIProvider):
                 self._start_ahead(model, tools)
             yield StreamChunk(finish_reason="tool_calls" if asked else "stop", usage=usage)
             self._emit_stream_done()
-        except (ValueError, OSError, asyncio.TimeoutError, CliError) as exc:
-            yield self._handle_stream_error(exc, model=model)
+        except (ValueError, OSError, asyncio.TimeoutError, CliError, ReplyCutOff) as exc:
+            failed = self._handle_stream_error(exc, model=model)
+            if isinstance(exc, ToolRan):
+                # Whatever it says, never one to ask again: that could
+                # do what the tool did a second time.
+                failed.error_kind = ErrorKind.UNKNOWN.value
+            yield failed

@@ -326,8 +326,10 @@ async def _finishes(chunks) -> list[str]:
             tools=[{"function": {"name": "get_weather", "parameters": {}}}],
         )
     ]
-    assert any(c.tool_calls for c in out)
-    return [c.finish_reason for c in out if c.finish_reason]
+    finishes = [c.finish_reason for c in out if c.finish_reason]
+    # A request whose reply never ended is not passed on at all.
+    assert any(c.tool_calls for c in out) == (finishes != ["error"])
+    return finishes
 
 
 @pytest.mark.asyncio
@@ -339,8 +341,8 @@ async def _finishes(chunks) -> list[str]:
         ("MAX_TOKENS", ["length"]),
         ("SAFETY", ["content_filter"]),
         ("MALFORMED_FUNCTION_CALL", ["content_filter"]),
-        (None, []),
-        ("FINISH_REASON_UNSPECIFIED", []),
+        (None, ["error"]),
+        ("FINISH_REASON_UNSPECIFIED", ["error"]),
     ],
 )
 async def test_a_function_call_is_marked_runnable_only_when_gemini_ended_whole(ended, finish):

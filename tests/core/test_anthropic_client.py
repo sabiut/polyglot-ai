@@ -148,6 +148,7 @@ async def test_single_tool_call_split_across_deltas_assembles_cleanly():
         _tool_delta(0, '{"pa'),
         _tool_delta(0, 'th": "a.py"'),
         _tool_delta(0, ', "content": "x"}'),
+        SimpleNamespace(type="message_delta", delta=SimpleNamespace(stop_reason="tool_use")),
     ]
     client, _ = _make_client(events)
 
@@ -185,6 +186,7 @@ async def test_two_sequential_tool_calls_get_distinct_indices():
         _tool_delta(1, '{"path":"a"}'),
         _tool_start(2, "toolu_B", "read_file"),
         _tool_delta(2, '{"path":"b"}'),
+        SimpleNamespace(type="message_delta", delta=SimpleNamespace(stop_reason="tool_use")),
     ]
     client, _ = _make_client(events)
 

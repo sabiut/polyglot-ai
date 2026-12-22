@@ -178,8 +178,7 @@ async def test_a_provider_without_a_chat_check_reports_the_sign_in_only():
 
 def test_a_chat_failure_for_a_missing_model_hides_it_and_says_so():
     provider = _Provider()
-    seen: dict[str, list] = {"errors": [], "changes": []}
-    provider._event_bus.subscribe(EVT_AI_ERROR, lambda error: seen["errors"].append(error))
+    seen: dict[str, list] = {"changes": []}
     provider._event_bus.subscribe(
         EVT_AI_MODELS_CHANGED, lambda provider: seen["changes"].append(provider)
     )
@@ -188,7 +187,9 @@ def test_a_chat_failure_for_a_missing_model_hides_it_and_says_so():
 
     assert "`big` isn't available on this Acme account." in chunk.delta_content
     assert model_availability.store().hidden("anthropic") == ["big"]
-    assert seen == {"errors": ["Acme: model not available"], "changes": ["anthropic"]}
+    # Announced by ``stream_guard`` if the failure stands.
+    assert chunk.error_summary == "Acme: model not available"
+    assert seen == {"changes": ["anthropic"]}
 
 
 def test_other_chat_failures_hide_nothing():

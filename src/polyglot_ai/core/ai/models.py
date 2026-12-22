@@ -198,3 +198,12 @@ class StreamChunk:
     #: ``"usage_limit"``. Lets a caller tell a used-up allowance from a
     #: dropped connection without reading the message.
     error_kind: str | None = None
+    #: What the model is doing where nothing shows in the chat, such as
+    #: "Writing src/app.py...". For the status line only.
+    progress: str | None = None
+    #: What the model is doing when the provider passes nothing of it on:
+    #: "thinking", "writing" or "asking" (for a tool). Read by
+    #: ``stream_guard``, which times the model by it.
+    activity: str | None = None
+    #: On a failed reply: the failure in a few words, for a notification.
+    error_summary: str | None = None

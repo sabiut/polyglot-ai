@@ -10,6 +10,7 @@ from typing import AsyncGenerator
 from google import genai
 from google.genai import types
 
+from polyglot_ai.core.ai.stream_guard import guarded
 from polyglot_ai.core.ai import model_catalog
 from polyglot_ai.core.ai.models import StreamChunk
 from polyglot_ai.core.ai.provider import AIProvider, ModelListCache
@@ -145,6 +146,7 @@ class GoogleClient(AIProvider):
 
         return await self._model_cache.get(_fetch)
 
+    @guarded(whole_calls=True)
     async def stream_chat(
         self,
         messages: list[dict],

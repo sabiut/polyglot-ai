@@ -328,15 +328,35 @@ async def test_stopping_the_reply_stops_the_cli(cli, monkeypatch):
     assert process.killed
 
 
-async def test_a_silent_cli_times_out(cli, monkeypatch):
-    monkeypatch.setattr(oauth, "_IDLE_TIMEOUT", 0.05)
-    process = _Process([_INIT], hang=True)
-    _spawn(monkeypatch, process)
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_a_silent_cli_retries_once_before_the_first_word(cli, monkeypatch, recovers):
+    from polyglot_ai.core.ai import stream_guard
 
+    monkeypatch.setattr(stream_guard, "THINKING_LIMIT", 0.1)
+    first = _Process([_INIT], hang=True)
+    second = _Process([_INIT, _result("Ready")]) if recovers else _Process([_INIT], hang=True)
+    spawn = AsyncMock(side_effect=[first, second])
+    monkeypatch.setattr(oauth.asyncio, "create_subprocess_exec", spawn)
+    # A short guard alone could mask a competing, longer CLI read timeout.
+    waits = []
+    original = asyncio.wait_for
+
+    async def record_wait(awaitable, timeout):
+        waits.append(timeout)
+        return await original(awaitable, timeout)
+
+    monkeypatch.setattr(oauth.asyncio, "wait_for", record_wait)
     chunks = await _chat(ClaudeOAuthClient(EventBus()))
 
-    assert "took too long to answer" in chunks[-1].delta_content
-    assert process.killed
+    assert spawn.call_count == 2 and first.killed
+    assert waits and all(timeout is None for timeout in waits)
+    assert sum("Asking again" in (c.progress or "") for c in chunks) == 1
+    if recovers:
+        assert chunks[-1].finish_reason == "stop"
+        assert "".join(c.delta_content or "" for c in chunks) == "Ready"
+    else:
+        assert chunks[-1].error_kind == "timeout"
+        assert second.killed
 
 
 async def test_images_are_refused_before_the_cli_is_started(cli, monkeypatch):
@@ -1162,3 +1182,55 @@ async def test_logout_during_status_check_cannot_restore_old_account(cli, monkey
     pending.set_result(cli)
     assert await task is False
     assert client.account_label == ""
+
+
+# ── A reply that breaks off while the model asks for tools ───────────
+# (the rest of it, for every provider, is in ``test_stream_guard``)
+
+_HALF = _asks_for(0, "half", "mcp__app__file_read", '{"path": "REA')[:2]
+_STOPS = _event({"type": "message_stop"})
+
+
+async def _broken(monkeypatch, *events, **how):
+    """The reply to ``events``, and how often the CLI was started."""
+    started = []
+
+    async def spawn(*args, **kwargs):
+        started.append(_Process([_INIT, _MESSAGE_STARTS, *events], **how))
+        return started[-1]
+
+    monkeypatch.setattr(oauth.asyncio, "create_subprocess_exec", spawn)
+    chunks = await _chat(ClaudeOAuthClient(EventBus()), tools=_APP_TOOLS)
+    return chunks, len(started)
+
+
+@pytest.mark.parametrize(
+    ("after", "how"),
+    [
+        ([], {"returncode": 1, "stderr": b"socket hang up"}),
+        ([], {}),
+        ([_result("All done!")], {}),
+        ([_STOPS], {"hang": True}),
+        # The CLI told the model its request failed, and it carried on.
+        ([_MESSAGE_STARTS, _delta("All done!"), _message_ends("end_turn"), _result("x")], {}),
+    ],
+    ids=["exit 1", "exit 0", "a successful result", "message over", "another message"],
+)
+async def test_a_half_written_request_is_never_an_answer(cli, monkeypatch, after, how):
+    chunks, started = await _broken(monkeypatch, *_HALF, *after, **how)
+
+    assert started == 2
+    assert chunks[-1].finish_reason == "error"
+    assert "All done!" not in "".join(c.delta_content or "" for c in chunks)
+    assert _calls(chunks) == []
+
+
+async def test_a_used_up_plan_during_a_request_is_not_asked_again(cli, monkeypatch):
+    limit = _result("You've hit your usage limit", is_error=True, status=429)
+    chunks, started = await _broken(monkeypatch, *_HALF, limit)
+    assert started == 1 and chunks[-1].error_kind == "usage_limit"
+
+
+async def test_a_request_too_long_for_the_reply_is_not_asked_again(cli, monkeypatch):
+    chunks, started = await _broken(monkeypatch, *_HALF, _message_ends("max_tokens"), hang=True)
+    assert started == 1 and "smaller steps" in chunks[-1].delta_content

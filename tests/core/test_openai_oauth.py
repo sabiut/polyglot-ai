@@ -646,7 +646,8 @@ async def _tool_reply(backend, *ending):
             [{"role": "user", "content": "hi"}], model="gpt-6.3-astra", tools=tools
         )
     ]
-    assert any(c.tool_calls for c in chunks)
+    # Passed on only once the reply has ended, one way or another.
+    assert any(c.tool_calls for c in chunks) == (chunks[-1].finish_reason != "error")
     taken = ToolCallAccumulator()
     for chunk in chunks:
         taken.take(chunk)
@@ -669,7 +670,7 @@ async def test_a_finished_call_is_not_runnable_before_the_response_is(backend):
 
     assert not any(c.finish_reason == "tool_calls" for c in chunks)
     assert taken.finished_calls() == []
-    assert "without saying it was complete" in taken.unfinished
+    assert "dropped before the reply was complete" in chunks[-1].delta_content
 
 
 async def test_a_tool_request_in_a_response_cut_short_is_not_runnable(backend):

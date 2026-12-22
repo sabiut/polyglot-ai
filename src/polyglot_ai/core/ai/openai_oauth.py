@@ -17,6 +17,7 @@ from typing import AsyncGenerator
 
 import httpx
 
+from polyglot_ai.core.ai.stream_guard import guarded
 from polyglot_ai.core.security import sanitize_error
 from polyglot_ai.constants import (
     EVT_AI_STREAM_CHUNK,
@@ -451,6 +452,7 @@ class OpenAIOAuthClient(AIProvider):
             return True
         return None
 
+    @guarded
     async def stream_chat(
         self,
         messages: list[dict],
@@ -620,6 +622,9 @@ class OpenAIOAuthClient(AIProvider):
         last_error: BaseException | None = None
 
         for attempt in range(max_retries):
+            # Whether the model produced anything, and whether the
+            # backend said the response was finished.
+            answered = completed = False
             try:
                 timeout_cfg = httpx.Timeout(connect=45, read=180, write=30, pool=30)
                 async with httpx.AsyncClient(timeout=timeout_cfg) as client:
@@ -687,10 +692,6 @@ class OpenAIOAuthClient(AIProvider):
                         # breaks JSON parsing on the tool call.
                         call_id_args_emitted: set[str] = set()
                         next_tool_idx = 0
-                        # Whether the model produced anything, and whether
-                        # the backend said the response was finished.
-                        answered = False
-                        completed = False
 
                         async for line in resp.aiter_lines():
                             if not line or line.startswith("event:"):
@@ -735,6 +736,15 @@ class OpenAIOAuthClient(AIProvider):
                                     event_type,
                                     list(data.keys())[:10],
                                 )
+                            item = data.get("item")
+                            if event_type.startswith("response.reasoning") or (
+                                event_type == "response.output_item.added"
+                                and isinstance(item, dict)
+                                and item.get("type") not in ("function_call", "message")
+                            ):
+                                # Not shown, but the model is at work.
+                                yield StreamChunk(activity="thinking")
+
                             if event_type == "response.output_text.delta":
                                 delta = data.get("delta", "")
                                 if delta:
@@ -958,6 +968,15 @@ class OpenAIOAuthClient(AIProvider):
             ) as e:
                 last_failure = "connection"
                 last_error = e
+                if completed:
+                    return  # all of it had arrived
+                if answered:
+                    # Part of the reply is with the chat already. Sending
+                    # it again from here wrote the text twice and joined
+                    # the two halves of a tool request; ``stream_guard``
+                    # knows what can be asked again.
+                    yield self._handle_stream_error(e, model=model)
+                    return
                 if attempt < max_retries - 1:
                     wait = 3 * (attempt + 1)
                     logger.warning(

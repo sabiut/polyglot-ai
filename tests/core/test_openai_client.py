@@ -402,7 +402,8 @@ async def _tool_reply_finishes(ending) -> list[str]:
         chunks.append(_chunk(finish_reason=ending))
     client, _ = _make_client(chunks)
     out = [c async for c in client.stream_chat(messages=[], model="gpt-5.4")]
-    assert any(c.tool_calls for c in out)
+    # A request whose reply never ended is not passed on at all.
+    assert any(c.tool_calls for c in out) == (ending is not None)
     return [c.finish_reason for c in out if c.finish_reason]
 
 
@@ -417,8 +418,8 @@ async def _tool_reply_finishes(ending) -> list[str]:
         # Cut short: passed on as it is, so the calls are not run.
         ("length", ["length"]),
         ("content_filter", ["content_filter"]),
-        # The stream just ended: no completion signal is made up.
-        (None, []),
+        # The stream just ended: asked again, then reported.
+        (None, ["error"]),
     ],
 )
 async def test_only_a_reply_the_server_called_whole_ends_as_a_tool_request(ending, finish):
