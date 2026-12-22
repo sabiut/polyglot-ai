@@ -7,6 +7,7 @@ import logging
 import os
 import shlex
 import signal
+from collections.abc import Callable
 from pathlib import Path
 
 from polyglot_ai.constants import (
@@ -23,6 +24,60 @@ logger = logging.getLogger(__name__)
 # real work to child processes; killing only the one we spawned left
 # those running after Stop or a timeout, still writing to the project.
 _OWN_GROUP: dict = {"start_new_session": True} if os.name == "posix" else {}
+
+
+class SandboxBlocked(str):
+    """A policy refusal from the execution boundary. Child output is always plain text."""
+
+
+def env_command(
+    parts: list[str], *, reject_assignment: Callable[[str], bool] | None = None
+) -> list[str] | None:
+    """Unwrap env without executing it. Unknown syntax cannot establish a check.
+
+    Verification supplies a predicate for variables that steer test coverage.
+    Directory overrides cannot be credited to the caller's working directory.
+    """
+    at = 0
+    while at < len(parts):
+        wrapped = "=" not in parts[at] and Path(parts[at]).name == "env"
+        if wrapped:
+            if reject_assignment is not None and parts[at] not in (
+                "env",
+                "/bin/env",
+                "/usr/bin/env",
+            ):
+                return None
+            at += 1
+            while at < len(parts) and parts[at].startswith("-"):
+                option, sep, value = parts[at].partition("=")
+                at += 1
+                if option in ("--", "-") and not sep:
+                    break
+                if option in ("-i", "--ignore-environment") and not sep:
+                    continue
+                if option not in ("-u", "--unset", "-C", "--chdir") or (
+                    sep and option in ("-u", "-C")
+                ):
+                    return None
+                if not sep:
+                    if at == len(parts):
+                        return None
+                    value = parts[at]
+                    at += 1
+                if reject_assignment is not None and (
+                    option in ("-C", "--chdir") or "=" in value or reject_assignment(value)
+                ):
+                    return None
+        elif reject_assignment is None:
+            break
+        while at < len(parts) and "=" in parts[at]:
+            if reject_assignment is not None and reject_assignment(parts[at]):
+                return None
+            at += 1
+        if at == len(parts) or Path(parts[at]).name != "env":
+            break
+    return parts[at:]
 
 
 class Sandbox:
@@ -127,6 +182,18 @@ class Sandbox:
             if base_cmd not in ALLOWED_COMMANDS:
                 return False, f"Command '{base_cmd}' is not in the allowlist"
 
+        # The rules below are about the program that runs. Behind "env A=1"
+        # they missed "python3 -c", and refused the "docker compose exec"
+        # they allow without it. The allowlist above still judges the
+        # command as written: variables can change what a safe one does.
+        words = parts
+        parts = env_command(parts)
+        if parts is None:
+            return False, "This 'env' option is not allowed: it hides the command it runs"
+        if not parts:
+            return True, "Allowed"
+        base_cmd = Path(parts[0]).name
+
         # Block interpreter inline-execution flags that allow arbitrary code
         _INTERPRETER_EXEC_FLAGS = {
             "python": {"-c", "--command"},
@@ -174,7 +241,7 @@ class Sandbox:
             "nerdctl",
             "kubectl",
         }
-        for part in parts[1:]:
+        for part in words[1:]:
             if part == "exec" and container_exec:
                 container_exec = False
                 continue
@@ -339,7 +406,7 @@ class Sandbox:
         reconstructed = " ".join(_shlex.quote(a) for a in argv)
         allowed, reason = self.validate_command(reconstructed, user_approved=user_approved)
         if not allowed:
-            return f"Command blocked: {reason}", 1
+            return SandboxBlocked(f"Command blocked: {reason}"), 1
 
         cwd = self._root
         if workdir:
@@ -393,7 +460,7 @@ class Sandbox:
         # Enforce policy at execution boundary
         allowed, reason = self.validate_command(command, user_approved=user_approved)
         if not allowed:
-            return f"Command blocked: {reason}", 1
+            return SandboxBlocked(f"Command blocked: {reason}"), 1
 
         cwd = self._root
         if workdir:

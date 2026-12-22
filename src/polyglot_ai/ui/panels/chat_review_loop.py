@@ -51,6 +51,7 @@ from PyQt6.QtWidgets import (
 )
 
 from polyglot_ai.core.ai import model_resolver
+from polyglot_ai.core.sandbox import SandboxBlocked, env_command
 from polyglot_ai.core.review import loop_verification as verification
 from polyglot_ai.core.review.loop import (
     CHECKS_LEFT_TEXT,
@@ -912,6 +913,64 @@ def ask_to_send(panel: "ChatPanel", names: str, *, from_commit: bool = False) ->
     return box.exec() == QMessageBox.StandardButton.Yes
 
 
+def _recover_legacy_checks(state: LoopState, messages) -> None:
+    """Repair the old env/Compose refusal only with corroborating command identity.
+
+    Before env was unwrapped, the sandbox always rejected the literal exec token
+    in these commands. Never infer a refusal just from a tool's printed text.
+    """
+    if not state.paused_for_checks:
+        return
+    diagnostic = "Command blocked: Dangerous flag 'exec' is not allowed [exit code: 1]"
+    candidates = {
+        c["identity"]: c
+        for c in state.checks
+        if "sandbox_blocked" not in c
+        and c.get("identity")
+        and not c.get("passed")
+        and c.get("exit") == 1
+        and c.get("output") == diagnostic
+        and not c.get("changed_files")
+        and c.get("tree") == state.last_tree
+    }
+    if not candidates:
+        return
+    recovered = False
+    for message in messages:
+        if message.role != "assistant":
+            continue
+        for call in message.tool_calls or ():
+            command = check_command(call)
+            if not command:
+                continue
+            directory = str(json.loads(call.arguments).get("workdir") or ".")
+            check = candidates.get(_check_identity(directory, command))
+            if not check:
+                continue
+            words = shlex.split(command)
+            if words[0] != "env":
+                continue
+            program = _without_variables(words)
+            if not program or _container_command(program)[0] != "exec":
+                continue
+            check.update(sandbox_blocked=True, runner_missing=False)
+            recovered = True
+    if not recovered:
+        return
+    state.checks = combine_checks(state.checks)
+    if state.needs_checks():
+        state.stop_detail = "Checks still outstanding. " + checks_summary(state)
+        return
+    # Recheck the live snapshot on explicit resume, never approve on opening a chat.
+    state.pending_tree = state.last_tree
+    state.phase_started = state.waiting_for_user = False
+    state.stopped_in = Phase.REVIEW.value
+    state.finish(
+        Stop.STOPPED,
+        "The alternative check passed. Confirm the reviewed files are unchanged to finish.",
+    )
+
+
 async def restore(panel: "ChatPanel", conv_id: int) -> None:
     """A reopened conversation shows its loop's report, with Resume if it can go on."""
     conversation = panel._current_conversation
@@ -939,6 +998,8 @@ async def restore(panel: "ChatPanel", conv_id: int) -> None:
             )
         logger.warning("review loop: ignoring an unreadable saved loop")
         return
+    if conversation and matches_project(panel, state):
+        _recover_legacy_checks(state, conversation.messages)
     _bind_images(panel, state)
     panel._saved_loop = state
     if state.stop is None and state.phase != Phase.DONE.value:
@@ -2201,10 +2262,9 @@ def _covers(new: dict, old: dict) -> bool:
 
 def _replaces(new: dict, old: dict) -> bool:
     """Whether a later pass settles ``old``, which didn't pass."""
-    if old.get("runner_missing"):
-        # It never ran, so there is no failure to hide, and running it again
-        # can't help. Tools missing here often live in the project's
-        # container, reached from another folder.
+    if old.get("runner_missing") or old.get("sandbox_blocked"):
+        # A missing tool or sandbox refusal gives no test result. A project
+        # can provide another way to run the check, such as a container.
         return bool(old.get("kind")) and new.get("kind") == old["kind"]
     return old.get("kind") != "test" and _covers(new, old)
 
@@ -2216,11 +2276,15 @@ def combine_checks(checks: list[dict]) -> list[dict]:
         key = check.get("identity") or check["command"]
         previous = latest.get(key)
         if (
-            check.get("runner_missing")
+            (check.get("runner_missing") or check.get("sandbox_blocked"))
             and previous
-            and not (previous.get("runner_missing") or previous.get("passed"))
+            and not (
+                previous.get("runner_missing")
+                or previous.get("sandbox_blocked")
+                or previous.get("passed")
+            )
         ):
-            # A missing executable on retry cannot erase a real test failure.
+            # A retry that never started cannot erase a real test failure.
             continue
         latest.pop(key, None)
         latest[key] = check
@@ -2396,12 +2460,7 @@ def _steers_check(assignment: str) -> bool:
 
 def _without_variables(argv: list[str]) -> list[str] | None:
     """``argv`` after ``env`` and ``NAME=value``; None if one of them steers the check."""
-    words = argv[1:] if argv[0] == "env" else argv
-    while words and re.match(r"[A-Za-z_]\w*=", words[0]):
-        if _steers_check(words[0]):
-            return None
-        words = words[1:]
-    return words or None
+    return env_command(argv, reject_assignment=_steers_check) or None
 
 
 def _is_check_script(path: str) -> bool:
@@ -2750,6 +2809,47 @@ def _verification_mode(command):
     return ""
 
 
+def _short_command(command: str) -> str:
+    """Format parsed tokens only. Never split a quoted or escaped value for display."""
+    from polyglot_ai.core.security import redact_secrets_in_content
+
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return "(unreadable command)"
+    plain = _without_variables(words)
+    if not plain:
+        return "(unrecognized command)"
+    prefix = words[: len(words) - len(plain)]
+
+    # Keep the short, familiar CI flag. Hide other environment values even
+    # when the variable name gives no hint that the value is sensitive.
+    def mask(word):
+        name, sep, value = word.partition("=")
+        if sep and re.fullmatch(r"[A-Za-z_]\w*", name):
+            return (
+                word
+                if name == "CI" and value in {"0", "1", "true", "false"}
+                else name + "=[REDACTED]"
+            )
+        if name in ("--env", "-e") and sep:
+            return name + "=[REDACTED]"
+        return word
+
+    safe = [mask(word) for word in words]
+    if prefix and len(shlex.join(prefix)) > 40:
+        label = "env … " + shlex.join(safe[len(prefix) :])
+    elif safe != words:
+        label = shlex.join(safe)
+    else:
+        label = command
+    return redact_secrets_in_content(label)
+
+
+def _check_identity(directory, command):
+    return hashlib.sha256(json.dumps([directory, command]).encode()).hexdigest()
+
+
 def check_command(call):
     if not call or call.function_name != "shell_exec":
         return ""
@@ -2797,13 +2897,14 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
         failed = (
             not output
             or bool(code and int(code[1]))
+            or isinstance(output, SandboxBlocked)
             or output.startswith(("Error", "Command blocked", "Blocked", "User rejected"))
         )
         # Store only redacted labels and fingerprints in the check report.
         # Deduplicate by their full values, never by the shortened display label.
         directory = str(json.loads(call.arguments).get("workdir") or ".")
-        identity = hashlib.sha256(json.dumps([directory, command]).encode()).hexdigest()
-        label = redact_secrets_in_content(command)
+        identity = _check_identity(directory, command)
+        label = _short_command(command)
         if len(label) > 200:
             label = label[:119] + "…" + label[-80:]
         if directory != ".":
@@ -2837,6 +2938,7 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
                 "exit": int(code[1]) if code else "unknown" if failed else 0,
                 "passed": passed and (trees is None or call.id in trees),
                 "changed_files": not failed and trees is not None and call.id not in trees,
+                "sandbox_blocked": isinstance(output, SandboxBlocked),
                 "runner_missing": failed and _runner_missing(command, output),
             }
         )
@@ -2844,7 +2946,7 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
 
 
 def _runner_missing(command: str, output: str) -> bool:
-    """Recognize launcher errors only, never errors inside a running suite."""
+    """Recognize a check that never ran, never errors inside a running suite."""
     import shlex
 
     args = shlex.split(command)
@@ -3314,6 +3416,11 @@ def next_step(state: LoopState) -> tuple[str, str]:
     builder = model_catalog.display_name(state.builder_id)
     reviewer = model_catalog.display_name(state.reviewer_id)
     phase = state.stopped_in or Phase.REVIEW.value
+    if state.awaiting_snapshot_confirmation:
+        return (
+            "Confirm reviewed files",
+            "The app checks the project snapshot before finishing the approval.",
+        )
     if phase == Phase.REVIEW.value and state.audit and state.round == 0:
         return (
             "Start audit",

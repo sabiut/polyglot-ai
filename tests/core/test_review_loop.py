@@ -1592,3 +1592,48 @@ def test_report_prices_haiku_requests_before_summing():
         for tin in (60000, 60000, 200000)
     ]
     assert "estimated $0.1470" in report(state, {})
+
+
+def test_report_says_when_only_the_checks_hold_up_an_approval():
+    from polyglot_ai.core.review.loop import RoundRecord
+
+    state = LoopState(LoopConfig(), "task", last_tree="final", round=1)
+    state.rounds = [RoundRecord(1, "approve", 0, 0, 0)]
+    state.checks = [dict(command="pytest", kind="test", tree="final", passed=False)]
+    state.finish(Stop.NEEDS_YOU, "", checks_pause=True)
+    text = report(state, {})
+    assert "approved it after 1 review round. Its checks are still outstanding." in text
+    assert "not approved yet" not in text
+    state.pending_tree = "edited since"
+    assert "has not approved yet" in report(state, {})
+    state.pending_tree = ""
+    state.rounds = [RoundRecord(1, "request_changes", 0, 0, 0)]
+    assert "has not approved yet" in report(state, {})
+
+
+@pytest.mark.parametrize("audit", [False, True])
+def test_pause_after_edits_does_not_inherit_the_previous_approval(audit):
+    from polyglot_ai.core.review.loop import RoundRecord, Finding
+
+    state = LoopState(LoopConfig(), "task", audit=audit, last_tree="reviewed", round=2)
+    state.rounds = [
+        RoundRecord(1, "changes_requested", 1, 0, 1),
+        RoundRecord(2, "approve", 0, 1, 0),
+    ]
+    state.ledger["F1"] = Finding(
+        id="F1",
+        file="file.py",
+        line=1,
+        title="Fix",
+        body="Issue",
+        severity="low",
+        status="fixed",
+        chosen=True,
+    )
+    state.pause_tree = "reviewed"
+    state.finish(Stop.NEEDS_YOU)
+    assert "Its checks are still outstanding" in report(state, {})
+    state.pause_tree = "edited"
+    restored = LoopState.from_json(state.to_json())
+    assert "has not approved yet" in report(restored, {})
+    assert "Its checks are still outstanding" not in report(restored, {})

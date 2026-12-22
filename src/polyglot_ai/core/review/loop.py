@@ -382,7 +382,20 @@ class LoopState:
             and self.waiting_for_user
             and self.fix_reason == "checks"
             and self.only_checks_left
+            and self.pending_tree in ("", self.last_tree)
             and self.pause_tree == self.last_tree
+        )
+
+    @property
+    def awaiting_snapshot_confirmation(self) -> bool:
+        """An interrupted approval with the checks settled on the reviewed snapshot."""
+        return (
+            self.stop == Stop.STOPPED
+            and self.stopped_in == Phase.REVIEW.value
+            and self.only_checks_left
+            and self.pending_tree == self.last_tree
+            and self.pause_tree in ("", self.last_tree)
+            and not self.needs_checks()
         )
 
     @property
@@ -503,6 +516,13 @@ class LoopState:
                 setattr(state, name, _checked(name, data[name], getattr(state, name)))
         if any(not -1 <= image["answer"] < len(state.answers) for image in state.images):
             raise ValueError("A saved review loop has invalid images.")
+        # Some older builds inferred "never ran" from an untrusted output line.
+        # Only a verified historical refusal can restore that classification.
+        for check in state.checks:
+            if "sandbox_blocked" not in check and check.get("output", "").lstrip().startswith(
+                "Command blocked:"
+            ):
+                check["runner_missing"] = False
         # Older reports saved the reviewer's empty-diff placeholder as a file list.
         if state.files == "(no changes)":
             state.files = ""
@@ -569,7 +589,14 @@ def _valid_check(item):
         and (item.get("tree") is None or isinstance(item["tree"], str))
         and all(
             isinstance(item.get(k, False), bool)
-            for k in ("passed", "runner_missing", "changed_files", "earlier", "empty_suite")
+            for k in (
+                "passed",
+                "runner_missing",
+                "changed_files",
+                "earlier",
+                "empty_suite",
+                "sandbox_blocked",
+            )
         )
         and type(item.get("exit", "")) in (int, str)
     )
@@ -1021,9 +1048,14 @@ def not_started(check: dict) -> str | None:
     "failed" read as failing tests when the command didn't even start:
     no ``pytest``, no ``python``, no ``.venv``.
     """
+    output = str(check.get("output", ""))
+    if check.get("sandbox_blocked"):
+        reason = re.sub(
+            r"\s*\[exit code: -?\d+\]\s*$", "", output.removeprefix("Command blocked: ")
+        )
+        return f"Polyglot AI blocked it: {reason}"
     if not check.get("runner_missing"):
         return None
-    output = str(check.get("output", ""))
     missing = re.search(r"No such file or directory: ['\"]([^'\"]+)['\"]", output)
     if missing:
         return f"{missing[1]} not found"
@@ -1659,6 +1691,12 @@ def fix_message(state: LoopState, reviewer_name: str, why: str) -> str:
                 " A check that changed project files has to be run again until it changes "
                 "nothing. Run those first, then the others."
             )
+        if any(c.get("sandbox_blocked") for c in state.checks):
+            text += (
+                " A check the app blocked never ran, and running it again won't help. If the "
+                "project has another ordinary way to run the same check, use that. Otherwise "
+                "say it couldn't be run."
+            )
         if not state.project_checks:
             text += (
                 " The app recognises known test, lint, type-check and build commands, and the "
@@ -1782,11 +1820,30 @@ def rule_on_dispute(state: LoopState, builder_is_right: bool) -> None:
 # ── The report ──────────────────────────────────────────────────────
 
 
+_UNCHECKED = "Its checks are still outstanding."
+
+
+def _approved_but_unchecked(state: LoopState) -> bool:
+    """The reviewer is done with these exact files; only the checks hold them up."""
+    return (
+        state.only_checks_left
+        and not state.scoped_approval
+        and state.pending_tree in ("", state.last_tree)
+        and state.pause_tree in ("", state.last_tree)
+        and state.stop != Stop.CHANGED
+        and state.needs_checks()
+    )
+
+
 def _outcome(state: LoopState, names: dict[str, str]) -> str:
     """One sentence on who did what and how it ended."""
     builder = names.get(state.builder_id, state.builder_id)
     reviewer = names.get(state.reviewer_id, state.reviewer_id)
     rounds = f"{state.round} review round{'s' if state.round != 1 else ''}"
+    if state.awaiting_snapshot_confirmation:
+        if state.scoped_approval:
+            return "The selected scope passed on the saved version. The current files still need confirmation."
+        return f"{reviewer} approved the saved version. The current files still need confirmation."
     if state.verification_only:
         return (
             f"{builder} ran verification. {reviewer} reviewed the results."
@@ -1813,11 +1870,15 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
             )
         if state.converged:
             return audited + fixing + f"fixed {it} and {reviewer} approved the {fixes}."
+        if _approved_but_unchecked(state):
+            return audited + fixing + f"fixed {it}. {reviewer} approved the {fixes}. {_UNCHECKED}"
         return audited + fixing + f"is fixing {it} and {reviewer} has not approved yet."
     if state.converged:
         return f"{builder} built it. {reviewer} reviewed it and approved after {rounds}."
     if not state.round:
         return f"{builder} is building. {reviewer} has not reviewed anything yet."
+    if _approved_but_unchecked(state):
+        return f"{builder} built it. {reviewer} approved it after {rounds}. {_UNCHECKED}"
     return f"{builder} built it. {reviewer} has reviewed it in {rounds} and has not approved yet."
 
 

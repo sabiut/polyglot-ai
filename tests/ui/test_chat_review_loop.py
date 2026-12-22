@@ -30,7 +30,7 @@ from polyglot_ai.core.bridge import EventBus
 from polyglot_ai.core.file_ops import FileOperations
 from polyglot_ai.core.review.loop import LoopState, Phase, Stop
 from polyglot_ai.core.review.loop_changes import ChangeTracker, TrackingError
-from polyglot_ai.core.sandbox import Sandbox
+from polyglot_ai.core.sandbox import Sandbox, SandboxBlocked
 from polyglot_ai.ui.panels import chat_review_loop
 from polyglot_ai.ui.panels.chat_message import ChatMessage
 from polyglot_ai.ui.panels.chat_panel import ChatPanel
@@ -5843,3 +5843,284 @@ async def test_unhealthy_stack_needs_another_health_check(qtbot, project, monkey
     state = await _run(panel, "Build a Next.js frontend")
     assert len(probes) == 2 and state.checks_ok()
     assert state.stop == (Stop.APPROVED if recovers else Stop.NEEDS_YOU), state.stop_detail
+
+
+_E2E = (
+    "env COMPOSE_PROJECT_NAME=taskboard-e2e POSTGRES_PASSWORD=throwaway-value-1 "
+    "DJANGO_SECRET_KEY=throwaway-value-2 FRONTEND_PORT=3002 docker compose "
+)
+_BLOCKED = SandboxBlocked("Command blocked: Dangerous flag 'exec' is not allowed\n[exit code: 1]")
+
+
+@pytest.mark.parametrize(
+    ("first", "output", "then", "settled"),
+    [
+        ("exec -T backend python manage.py test", _BLOCKED, "run --rm backend pytest", True),
+        # Lint can't stand in for tests that never ran.
+        ("exec -T backend python manage.py test", _BLOCKED, "run --rm backend ruff check .", False),
+        ("exec -T backend pytest", "1 failed\n[exit code: 1]", "run --rm backend pytest", False),
+        ("exec -T backend pytest", "User rejected this tool call.", "run backend pytest", False),
+        # What a suite prints about blocked commands is its own failure.
+        ("exec -T backend pytest", "test_a\n" + _BLOCKED, "run --rm backend pytest", False),
+    ],
+)
+def test_a_check_the_app_blocked_never_ran(first, output, then, settled):
+    from polyglot_ai.core.review.loop import LoopConfig, checks_summary, fix_message
+
+    state = LoopState(LoopConfig(), "task", last_tree="final")
+    state.checks = checks_run(_command_result(_E2E + first, output), {"check": "final"})
+    blocked = isinstance(output, SandboxBlocked)
+    assert ("Polyglot AI blocked it: Dangerous flag" in checks_summary(state)) is blocked
+    assert ("running it again won't help" in fix_message(state, "GPT", "checks")) is blocked
+    later = checks_run(_command_result(_E2E + then, "8 passed"), {"check": "final"})
+    state.checks = chat_review_loop.combine_checks([*state.checks, *later])
+    assert state.checks_ok() is settled
+
+
+@pytest.mark.parametrize(
+    ("command", "label"),
+    [
+        (_E2E + "exec -T backend pytest", "env … docker compose exec -T backend pytest"),
+        ("CI=1 pytest -q", "CI=1 pytest -q"),
+        (
+            "A='two words here' B=\"and some more\" LONG=value-value-value pytest -k 'a b'",
+            "env … pytest -k 'a b'",
+        ),
+        ("pytest tests/" + "a" * 60 + ".py", "pytest tests/" + "a" * 60 + ".py"),
+    ],
+)
+def test_check_names_drop_a_long_run_of_variables(command, label):
+    (check,) = checks_run(_command_result(command, "1 passed"), {"check": "final"})
+    assert check["command"] == label and "throwaway" not in json.dumps(check)
+
+
+@pytest.mark.asyncio
+async def test_blocked_test_then_another_way_is_approved(qtbot, project, monkeypatch):
+    blocked, allowed = _E2E + "exec -T backend pytest", _E2E + "run --rm backend pytest"
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, blocked),
+            _say("The app blocked the tests."),
+            _run_command(3, allowed),
+            _say("They pass."),
+        ],
+        [_verdict("approve")],
+        lambda command: _BLOCKED if command == blocked else "8 passed",
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert len(reviewer.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_only_real_sandbox_refusals_can_be_replaced(project):
+    from polyglot_ai.core.ai.tools.shell_tools import shell_exec
+    from polyglot_ai.core.review.loop import LoopConfig, not_started
+
+    output = await shell_exec(Sandbox(project), {"command": "pytest -k exec"})
+    assert isinstance(output, SandboxBlocked)
+    later = checks_run(_command_result("pytest tests/ui", "4 passed"), {"check": "final"})
+    for result, blocked in [
+        (output, True),
+        (str(output), False),
+        ("Command blocked: API rejected operation\n[exit code: 1]", False),
+    ]:
+        state = LoopState(LoopConfig(), "task", last_tree="final")
+        state.checks = checks_run(_command_result("pytest -k exec", result), {"check": "final"})
+        state = LoopState.from_json(state.to_json())
+        (check,) = state.checks
+        assert check["sandbox_blocked"] is blocked and not check["runner_missing"]
+        assert bool(not_started(check)) is blocked
+        state.checks = chat_review_loop.combine_checks([check, *later])
+        assert state.checks_ok() is blocked
+
+
+def test_blocked_retry_cannot_erase_previous_test_failure():
+    calls = [
+        ("pytest", "1 failed\n[exit code: 1]"),
+        ("pytest", _BLOCKED),
+        ("pytest tests/ui", "4 passed"),
+    ]
+    checks = [checks_run(_command_result(cmd, out), {"check": "final"})[0] for cmd, out in calls]
+    kept = chat_review_loop.combine_checks(checks)
+    assert kept == [checks[0], checks[2]]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "env -i CI=1",
+        "/usr/bin/env -u HOME CI=1",
+        "env --unset=HOME",
+        "env --ignore-environment -- CI=1",
+        "env A=1 env B=2",
+    ],
+)
+def test_env_check_parsing_agrees_with_sandbox(project, prefix):
+    cmd = prefix + " docker compose exec -T backend python -m pytest tests/e2e"
+    assert Sandbox(project).validate_command(cmd, user_approved=True)[0]
+    assert not Sandbox(project).validate_command(cmd)[0]
+    (check,) = checks_run(_command_result(cmd, "3 passed"), {"check": "final"})
+    assert check["kind"] == "test" and check["observations"] == ["functional"]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "env -u PATH",
+        "env --unset=PYTEST_ADDOPTS",
+        "env -i PYTHONPATH=other",
+        "/usr/bin/env -u HOME MAKEFLAGS=-n",
+        "env -C other",
+        "env --chdir=other",
+        "env -S",
+        "env --split-string=x",
+        "env -i env NODE_OPTIONS=x",
+        "env -u",
+    ],
+)
+def test_unsafe_or_ambiguous_env_scopes_do_not_earn_credit(prefix):
+    assert not chat_review_loop.is_check(prefix + " pytest")
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        r"PASSWORD=firstpart\ secondpart",
+        r'API_KEY="firstpart\" secondpart"',
+        "X='firstpart secondpart'",
+        "token='abc'",
+        "A=firstpart\\ secondpart",
+    ],
+)
+@pytest.mark.parametrize("prefix", ["env ", "env COMPOSE_PROJECT_NAME=long-taskboard-project-123 "])
+def test_assignment_fragments_never_enter_reports(assignment, prefix):
+    from polyglot_ai.core.review.loop import LoopConfig, report, checks_text
+
+    state = LoopState(LoopConfig(), "task", last_tree="final")
+    cmd = prefix + assignment + " pytest -k 'a b'"
+    state.checks = checks_run(_command_result(cmd, "1 passed"), {"check": "final"})
+    (check,) = state.checks
+    assert check["command"].endswith("pytest -k 'a b'")
+    saved = state.to_json() + report(state, {}) + checks_text(state)
+    assert all(part not in saved for part in ("firstpart", "secondpart", "'abc'"))
+    different = checks_run(
+        _command_result(prefix + "PASSWORD=other pytest -k 'a b'", "1 passed"), {"check": "final"}
+    )
+    assert different[0]["identity"] != check["identity"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edited", [False, True])
+async def test_reopen_legacy_env_pause_rechecks_snapshot_without_waiver(
+    qtbot, project, tmp_path, monkeypatch, edited
+):
+    from polyglot_ai.core.database import Database
+
+    blocked = _E2E + "exec -T backend python manage.py test"
+    allowed = _E2E + "run --rm --build -T backend python manage.py test"
+    db = Database(tmp_path / "legacy.db")
+    await db.init()
+    try:
+        panel, builder, reviewer = _checks_panel(
+            qtbot,
+            project,
+            monkeypatch,
+            [
+                _run_command(2, blocked),
+                _run_command(3, allowed),
+                _say("Done."),
+                _say("No further checks."),
+            ],
+            [_verdict("approve")],
+            lambda cmd: str(_BLOCKED) if cmd == blocked else "Ran 7 tests\nOK",
+        )
+        panel._db = db
+        monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+        state = await _run(panel)
+        assert state.paused_for_checks
+        conv = panel._current_conversation
+        raw = json.loads(state.to_json())
+        for c in raw["checks"]:
+            c.pop("sandbox_blocked")
+        raw["checks"][0]["command"] = "env … docker compose exec -T backend python manage.py test"
+        await db.set_review_loop(conv.id, json.dumps(raw))
+        other = _panel(qtbot, project, builder, reviewer)
+        other._db = db
+        await other._load_conversation(conv.id)
+        restored = other._saved_loop
+        assert "approved the saved version" in "\n".join(_texts(other))
+        assert "not approved yet" not in "\n".join(_texts(other))
+        assert restored.checks_ok() and not restored.converged
+        assert len(restored.checks) == 1 and not restored.waived
+        assert "Approve anyway" not in _buttons(other)
+        if edited:
+            (project / "src/upload.py").write_text("new work\n")
+        _buttons(other)["Confirm reviewed files"].click()
+        await asyncio.wait_for(other._workflow_task, timeout=20)
+        saved = LoopState.from_json(await db.get_review_loop(conv.id))
+        assert saved.stop == (Stop.CHANGED if edited else Stop.APPROVED)
+        assert not saved.waived and len(reviewer.requests) == 1
+        if edited:
+            assert "approved it after" not in "\n".join(_texts(other))
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["identity", "diagnostic", "new", "tree", "no_call", "ordinary"]
+)
+def test_legacy_repair_requires_corroborating_evidence(mismatch):
+    from polyglot_ai.core.review.loop import LoopConfig, RoundRecord
+
+    cmd = "pytest" if mismatch == "ordinary" else _E2E + "exec backend pytest"
+    messages = _command_result(cmd, str(_BLOCKED))
+    (failed,) = checks_run(messages, {"check": "final"})
+    if mismatch != "new":
+        failed.pop("sandbox_blocked")
+    if mismatch == "identity":
+        failed["identity"] = "0" * 64
+    if mismatch == "diagnostic":
+        failed["output"] = "Command blocked: API rejected operation [exit code: 1]"
+    if mismatch == "tree":
+        failed["tree"] = "other"
+    (later,) = checks_run(_command_result("pytest tests/ui", "4 passed"), {"check": "final"})
+    state = LoopState(
+        LoopConfig(),
+        "task",
+        round=1,
+        rounds=[RoundRecord(1, "approve", 0, 0, 0)],
+        last_tree="final",
+        pause_tree="final",
+        waiting_for_user=True,
+        fix_reason="checks",
+        checks=[failed, later],
+    )
+    state.finish(Stop.NEEDS_YOU, checks_pause=True)
+    assert state.paused_for_checks
+    chat_review_loop._recover_legacy_checks(state, [] if mismatch == "no_call" else messages)
+    assert state.paused_for_checks and not state.checks_ok() and len(state.checks) == 2
+
+
+@pytest.mark.parametrize("command", ["PATH=/tmp/env pytest", "./env pytest", "/tmp/env pytest"])
+def test_assignment_or_project_executable_is_not_a_system_env_wrapper(command):
+    assert not chat_review_loop.is_check(command)
+
+
+def test_legacy_output_only_runner_flag_cannot_erase_a_test():
+    from polyglot_ai.core.review.loop import LoopConfig
+
+    (first,) = checks_run(
+        _command_result("pytest tests/backend", str(_BLOCKED)), {"check": "final"}
+    )
+    first.pop("sandbox_blocked")
+    first["runner_missing"] = True
+    state = LoopState(LoopConfig(), "task", last_tree="final", checks=[first])
+    restored = LoopState.from_json(state.to_json())
+    other = checks_run(_command_result("pytest tests/ui", "1 passed"), {"check": "final"})
+    restored.checks = chat_review_loop.combine_checks([*restored.checks, *other])
+    assert not restored.checks_ok() and len(restored.checks) == 2

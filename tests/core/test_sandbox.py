@@ -128,6 +128,43 @@ def test_git_config_read_allowed(sandbox):
     assert ok
 
 
+# ── commands behind env ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env A=1 docker compose exec -T backend python manage.py test",
+        "/usr/bin/env -i A=1 docker compose exec -T backend pytest",
+        "env -u HOME B=2 docker compose run --rm backend pytest",
+        "env A=1 pytest -q",
+        "env",
+    ],
+)
+def test_env_does_not_change_what_approval_allows(sandbox, command):
+    assert sandbox.validate_command(command, user_approved=True)[0]
+    assert not sandbox.validate_command(command)[0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env A=1 python3 -c 'print(1)'",
+        "env env A=1 python3 -c 'print(1)'",
+        "env -u HOME node -e 1",
+        "env -S 'python3 -c 1'",
+        "env --split-string='python3 -c 1'",
+        "env npm exec thing",
+        "env A=1 git -c core.pager=x log",
+        "env A=1 find . -exec rm",
+        "env A=1 docker compose exec backend exec",
+        "env A=1 rm -rf x",
+    ],
+)
+def test_env_does_not_hide_a_blocked_command(sandbox, command):
+    assert not sandbox.validate_command(command, user_approved=True)[0]
+
+
 # ── interpreter exec flag blocking ──────────────────────────────────
 
 

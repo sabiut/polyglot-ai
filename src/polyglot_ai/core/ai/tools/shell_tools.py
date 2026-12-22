@@ -107,7 +107,10 @@ async def shell_exec(sandbox, args: dict) -> str:
     kwargs: dict = {"user_approved": True}
     if timeout is not None:
         kwargs["timeout"] = timeout
+    from polyglot_ai.core.sandbox import SandboxBlocked
+
     output, returncode = await sandbox.exec_command(command, workdir, **kwargs)
+    blocked = isinstance(output, SandboxBlocked)
     # Allowlisted commands like ``cat``, ``grep -r``, ``git log -p`` and
     # ``printenv`` routinely surface secrets from file contents, env
     # vars, or history. Redact before the output reaches the LLM
@@ -132,7 +135,7 @@ async def shell_exec(sandbox, args: dict) -> str:
     result = output if output else "(no output)"
     if returncode != 0:
         result += f"\n[exit code: {returncode}]"
-    return result
+    return SandboxBlocked(result) if blocked else result
 
 
 def _extract_real_url(ddg_url: str) -> str:
