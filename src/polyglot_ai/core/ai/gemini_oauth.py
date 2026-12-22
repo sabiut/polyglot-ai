@@ -1333,7 +1333,7 @@ class GeminiOAuthClient(AIProvider):
             run = _Run(cli, model, tools, self._signed_in_as())
 
         said = False
-        result: dict | None = None
+        exit_deadline: float | None = None
         timing = _Timing(model, len(data), bool(tools))
         if ahead:
             timing.started_ahead = time.monotonic() - run.began
@@ -1351,25 +1351,24 @@ class GeminiOAuthClient(AIProvider):
             async with contextlib.aclosing(events):
                 while True:
                     try:
-                        if asked and result is None:
-                            # Progress updates must not keep the CLI alive indefinitely.
+                        remaining = None
+                        if exit_deadline is not None:
+                            # One budget for the entire exit, including progress
+                            # events and the final wait for the process.
+                            remaining = exit_deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise asyncio.TimeoutError
+                        elif asked:
                             remaining = collect_until - time.monotonic()
                             if remaining <= 0:
                                 break
-                            event = await asyncio.wait_for(events.__anext__(), remaining)
-                        else:
-                            # Nothing asked for yet, or the CLI has given
-                            # its result and is leaving by itself: then
-                            # how it leaves is waited for and checked.
-                            event = await asyncio.wait_for(
-                                events.__anext__(), None if result is None else _EXIT_TIMEOUT
-                            )
+                        event = await asyncio.wait_for(events.__anext__(), remaining)
                     except StopAsyncIteration:
                         break
                     except asyncio.TimeoutError:
                         # Only the short collection window may expire normally.
                         # After a result, timing out means the CLI failed to exit.
-                        if asked and result is None:
+                        if asked and exit_deadline is None:
                             break
                         raise
                     timing.heard(event)
@@ -1378,7 +1377,7 @@ class GeminiOAuthClient(AIProvider):
                         # once the requests are read, gives no such event).
                         # A bad ending is a failed run whatever the model
                         # had asked for by then.
-                        if asked and result is None:
+                        if asked and exit_deadline is None:
                             # Why, if it said: a used-up plan is not asked
                             # again, a lost connection is.
                             why = str(event.get("stderr") or "").strip()[:300]
@@ -1386,12 +1385,12 @@ class GeminiOAuthClient(AIProvider):
                                 "The connection dropped: Antigravity stopped while the model "
                                 f"was asking for tools. None of them were run. {why}".strip()
                             )
-                        if result is None or event.get("returncode") != 0:
+                        if exit_deadline is None or event.get("returncode") != 0:
                             raise _failure(
                                 event.get("stderr") or "",
                                 "Antigravity ended without answering. Try `agy update`.",
                             )
-                        continue
+                        break
                     kind = event.get("event")
                     body = event.get(kind) if isinstance(kind, str) else None
                     if not isinstance(body, dict):
@@ -1402,7 +1401,7 @@ class GeminiOAuthClient(AIProvider):
                         step = body.get("step_type")
                         if step == "tool":
                             self._check_tool_step(body)
-                            if result is not None:
+                            if exit_deadline is not None:
                                 continue
                             call = _asked_for(body, names)
                             if call:
@@ -1411,7 +1410,7 @@ class GeminiOAuthClient(AIProvider):
                                 yield StreamChunk(activity="asking")
                                 collect_until = time.monotonic() + _MORE_CALLS_WITHIN
                         elif asked:
-                            if result is not None:
+                            if exit_deadline is not None:
                                 continue  # nothing matters now but the exit
                             if step in ("error_message", "retry"):
                                 # Never dispatch this batch, even if the CLI
@@ -1428,7 +1427,8 @@ class GeminiOAuthClient(AIProvider):
                                 said = said or bool(str(body["text_delta"]).strip())
                                 yield str(body["text_delta"])
                     elif kind == "result":
-                        result = body
+                        if exit_deadline is None:
+                            exit_deadline = time.monotonic() + _EXIT_TIMEOUT
                         status = str(body.get("status") or "")
                         if status != "SUCCESS":
                             # Checked before anything else: a run that

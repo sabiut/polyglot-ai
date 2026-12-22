@@ -778,7 +778,10 @@ async def test_a_silent_cli_is_killed_and_asked_again_once(cli, monkeypatch, rec
     chunks = await _chat(GeminiOAuthClient(EventBus()))
 
     assert spawn.call_count == 2 and first.killed
-    assert None in waits and set(waits) <= {None, 30, agy._EXIT_TIMEOUT}
+    assert None in waits and 30 in waits
+    exit_waits = [wait for wait in waits if wait not in (None, 30)]
+    assert bool(exit_waits) == recovers
+    assert all(0 < wait <= agy._EXIT_TIMEOUT for wait in exit_waits)
     if recovers:
         assert _said(chunks) == "Ready" and chunks[-1].finish_reason == "stop"
     else:
@@ -1802,6 +1805,72 @@ async def test_stopping_the_cli_once_the_requests_are_read_is_not_a_failure(cli,
     assert _calls(chunks) == [("git_status", "{}")]
     assert chunks[-1].finish_reason == "tool_calls"
     assert process.killed
+
+
+@pytest.mark.parametrize(
+    ("with_tools", "updates", "on_time"),
+    [
+        pytest.param(False, 6, False, id="continuous progress"),
+        pytest.param(True, 6, False, id="pending tools"),
+        pytest.param(True, 2, True, id="normal exit"),
+    ],
+)
+async def test_exit_deadline_runs_from_first_result(cli, monkeypatch, with_tools, updates, on_time):
+    from types import SimpleNamespace
+
+    _starts_the_cli()
+    now = 0.0
+    monkeypatch.setattr(agy, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(agy, "_EXIT_TIMEOUT", 180)
+    waits = []
+    wait_for = asyncio.wait_for
+
+    async def record_wait(awaitable, timeout):
+        if timeout is not None and timeout > 30:
+            waits.append(timeout)
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(agy.asyncio, "wait_for", record_wait)
+
+    def make_process():
+        events = [_init()]
+        if with_tools:
+            events.append(_asks("git_status"))
+        events.append(_result("Done."))
+        events.extend([_step("progress")] * updates)
+        if with_tools:
+            # Even a repeated result must not start a fresh exit window.
+            events.insert(4, _result("Done."))
+        process = _Process(events)
+        read = process.stdout.readline
+
+        async def readline():
+            nonlocal now
+            line = await read()
+            if b'"progress"' in line:
+                now += 40
+            return line
+
+        process.stdout.readline = readline
+        return process
+
+    # A timed-out tool batch can be retried once, each run with its own deadline.
+    processes = [make_process(), make_process()]
+    starts = _spawn_each(monkeypatch, *processes)
+    chunks = await _chat(GeminiOAuthClient(EventBus()), tools=_APP_TOOLS if with_tools else None)
+
+    # Each update costs 40 seconds. The duplicate result at t=40 costs
+    # no time and must leave the same 140 seconds for the next read.
+    expected = [180, 140, 140, 100] if with_tools else [180, 140, 100]
+    assert waits[: len(expected)] == expected
+    if on_time:
+        assert len(starts) == 1 and not processes[0].killed
+        assert chunks[-1].finish_reason == "tool_calls"
+        assert _calls(chunks) == [("git_status", "{}")]
+    else:
+        assert starts and all(p.killed for p in processes[: len(starts)])
+        assert chunks[-1].error_kind == "timeout"
+        assert not any(c.tool_calls for c in chunks)
 
 
 async def test_exit_timeout_after_success_discards_pending_tools(cli, monkeypatch):
