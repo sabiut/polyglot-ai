@@ -905,6 +905,167 @@ async def test_only_checks_against_final_files_count(
     assert state.stop == expected
 
 
+def _checks_panel(qtbot, project, monkeypatch, steps, reviews, shell, **config):
+    """A loop that requires checks; ``shell(command)`` stands in for the terminal."""
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "q\n"), *steps])
+    reviewer = _Model("openai_oauth", reviews)
+    panel = _panel(qtbot, project, builder, reviewer, require_checks=True, **config)
+    execute = panel._tool_registry.execute
+
+    async def tool(name, args):
+        if name == "shell_exec":
+            return shell(json.loads(args)["command"])
+        return await execute(name, args)
+
+    monkeypatch.setattr(panel._tool_registry, "execute", tool)
+    return panel, builder, reviewer
+
+
+@pytest.mark.asyncio
+async def test_approved_code_is_not_reviewed_again_for_its_checks(qtbot, project, monkeypatch):
+    """Six more reviews of the same files, while only the checks were missing."""
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), _run_command(2, "pytest"), _say("They pass.")],
+        [_verdict("approve")],
+        lambda command: "3 passed",
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and state.round == 1
+    assert len(reviewer.requests) == 1
+    assert state.approved and state.checks_ok()
+
+
+@pytest.mark.asyncio
+async def test_code_changed_for_the_checks_is_reviewed(qtbot, project, monkeypatch):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _say("Done."),
+            _write(2, "src/upload.py", "fixed\n"),
+            _run_command(3, "pytest"),
+            _say("Fixed."),
+        ],
+        [_verdict("approve"), _verdict("approve")],
+        lambda command: "3 passed",
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and state.round == 2
+    assert len(reviewer.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_missing_checks_pause_for_you_and_can_be_waived(qtbot, project, monkeypatch):
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), _say("There are no tests here.")],
+        [_verdict("approve")],
+        lambda command: "",
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user and state.round == 1
+    assert "recognised no test" in state.stop_detail
+    assert "the reviewer approved, but the checks" in "\n".join(_texts(panel))
+    assert LoopState.from_json(state.to_json()).paused_for_checks
+    asked = len(builder.requests)
+
+    _buttons(panel)["Approve anyway"].click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+
+    assert state.stop == Stop.APPROVED and len(reviewer.requests) == 1
+    assert len(builder.requests) == asked + 1  # only the commit message
+    shown = "\n".join(_texts(panel))
+    assert "accepted by you without its checks passing" in shown
+    assert "checks passed" not in shown
+
+
+@pytest.mark.asyncio
+async def test_waiving_covers_only_the_files_that_were_approved(qtbot, project, monkeypatch):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), _say("No tests here."), _say("Still none.")],
+        [_verdict("approve"), _verdict("approve")],
+        lambda command: "",
+    )
+    state = await _run(panel)
+    (project / "src" / "upload.py").write_text("edited since\n", encoding="utf-8")
+
+    _buttons(panel)["Approve anyway"].click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+
+    assert len(reviewer.requests) == 2
+    assert state.stop == Stop.NEEDS_YOU and not state.waived
+
+
+@pytest.mark.asyncio
+async def test_a_reply_while_paused_for_checks_is_shown_to_the_reviewer(
+    qtbot, project, monkeypatch
+):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), _say("No tests."), _run_command(2, "pytest"), _say("Ran them.")],
+        [_verdict("approve"), _verdict("approve")],
+        lambda command: "3 passed",
+    )
+    state = await _run(panel)
+    panel._input.setPlainText("Run pytest, and it must also handle zero")
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.stop == Stop.APPROVED and len(reviewer.requests) == 2
+    assert "must also handle zero" in reviewer.requests[1]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_check_is_never_approved_by_itself(qtbot, project, monkeypatch):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), _run_command(2, "pytest"), _say("STATUS: completed")],
+        [_verdict("approve")],
+        lambda command: "1 failed\n[exit code: 1]",
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and len(reviewer.requests) == 1
+    assert "pytest → failed" in state.stop_detail
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_changes_files_says_so_and_counts_once_it_settles(
+    qtbot, project, monkeypatch
+):
+    """``npm run typecheck`` exited 0, wrote generated files and was called "failed"."""
+
+    def typecheck(command):
+        (project / "types.d.ts").write_text("generated\n", encoding="utf-8")
+        return "ok"
+
+    run = "npm run typecheck"
+    panel, builder, _ = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_run_command(2, run), _say("Done."), _run_command(3, run), _say("Again.")],
+        [_verdict("approve")],
+        typecheck,
+    )
+    state = await _run(panel)
+    sent = "\n".join(str(m.get("content")) for m in builder.requests[-2]["messages"])
+    assert "passed, but it changed project files" in sent and "(failed)" not in sent
+    assert "run again until it changes nothing" in sent
+    assert state.stop == Stop.APPROVED and state.round == 1
+
+
 @pytest.mark.asyncio
 async def test_loop_isolates_history_extra_roots_and_copies_report(qtbot, project, tmp_path):
     from PyQt6.QtWidgets import QApplication
@@ -2006,6 +2167,38 @@ async def test_a_reply_is_kept_while_the_folder_is_still_unwritable(qtbot, proje
         ("python manage.py test", True),
         ("npx tsc --noEmit", True),
         ("pytest -q", True),
+        # Commands real loops ran that were reported as "none were run".
+        ("docker compose -p x --env-file .env.example run --rm --build web npm test", True),
+        ("docker run --rm -v /home/me/lab:/repo:ro -w /repo lab/ci-tools:1 ci/lint.sh", True),
+        ("ci/lint.sh", True),
+        ("bash ./scripts/run-unit-tests.sh", True),
+        ("shellcheck ci/lint.sh ci/helm.sh", True),
+        ("yamllint .", True),
+        ("python3 -m yamllint .", True),
+        ("helm lint charts/web -f values.yaml", True),
+        ("terraform validate", True),
+        ("ansible-playbook site.yml --syntax-check", True),
+        ("bash -n ci/lint.sh", True),
+        ("CI=1 npm test", True),
+        ("env CI=1 NODE_ENV=test npm test", True),
+        ("uv run pytest -q", True),
+        # Named for more than checking, outside the project, or steered elsewhere.
+        ("ci/test-and-deploy.sh", False),
+        ("ci/verify.sh", False),
+        ("ci/report.sh", False),
+        ("/tmp/lint.sh", False),
+        ("../lint.sh", False),
+        ("bash -c ci/lint.sh", False),
+        ("test -f ci/lint.sh", False),
+        ("helm install web charts/web", False),
+        ("terraform apply", False),
+        ("ansible-playbook site.yml", False),
+        ("env PATH=/tmp/bin:/usr/bin ci/lint.sh", False),
+        ("PYTEST_ADDOPTS=--co pytest", False),
+        ("MAKEFLAGS=-n make test", False),
+        ("CI=1", False),
+        ("env", False),
+        ("uv run server.py", False),
         # Starting, looking and changing things are not checks.
         ("docker compose up -d", False),
         ("docker compose ps", False),
@@ -2024,6 +2217,14 @@ async def test_a_reply_is_kept_while_the_folder_is_still_unwritable(qtbot, proje
 )
 def test_what_counts_as_a_check(command, counts):
     assert chat_review_loop.is_check(command) is counts
+
+
+@pytest.mark.parametrize("command", ["ci/lint.sh", "helm lint charts/web", "uv run pytest"])
+def test_counting_as_a_check_does_not_let_agent_mode_run_it_unasked(command):
+    from polyglot_ai.core.ai.tools.agent_policy import is_agent_approved
+
+    assert chat_review_loop.is_check(command)
+    assert not is_agent_approved("shell_exec", {"command": command})
 
 
 def test_a_dry_run_inside_a_container_is_still_not_a_check():

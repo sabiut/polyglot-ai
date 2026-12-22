@@ -15,6 +15,8 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pathspec import GitIgnoreSpec
+
 from polyglot_ai.core.security import is_secret_file, redact_secrets_in_content
 
 from polyglot_ai.core.file_safety import check_blocked_file, resolve_project_path
@@ -42,6 +44,31 @@ _DEFAULT_EXCLUDES = (
 )
 #: Never part of a loop's changes: the app's own backups of edited files.
 _BACKUPS = ".polyglot-backups"
+
+
+#: A larger ignore file is not read: nothing written by hand comes close.
+_MAX_IGNORE_FILE = 1_000_000
+
+
+def _ignore_rules(folder: Path) -> GitIgnoreSpec | None:
+    """The rules in ``folder``'s own ``.gitignore``, read as Git reads it (never a link)."""
+    path = folder / ".gitignore"
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > _MAX_IGNORE_FILE:
+            return None
+        return GitIgnoreSpec.from_lines(path.read_text(errors="replace").splitlines())
+    except (OSError, ValueError):
+        return None
+
+
+def _is_ignored(path: Path, rules: list[tuple[Path, GitIgnoreSpec]], *, folder=False) -> bool:
+    """Whether ``rules``, outermost first, leave ``path`` out. The nearest match decides."""
+    for base, spec in reversed(rules):
+        name = path.relative_to(base).as_posix() + ("/" if folder else "")
+        include = spec.check_file(name).include
+        if include is not None:
+            return include
+    return False
 
 
 def _is_backup(name: str) -> bool:
@@ -198,15 +225,31 @@ class ChangeTracker:
         def fail(error):
             raise error
 
+        # No Git to ask, but a ``.gitignore`` still says what is generated.
+        # Without it, files a build or type check writes read as changes to
+        # the project, and the check that wrote them never counted.
+        rules: dict[Path, list[tuple[Path, GitIgnoreSpec]]] = {}
         for folder, dirs, files in os.walk(self.root, onerror=fail):
             start = Path(folder)
             if start != self.root and (".git" in dirs or ".git" in files):
                 dirs.clear()
                 yield from self._git_paths(start)
                 continue
-            dirs[:] = [d for d in dirs if d + "/" not in _DEFAULT_EXCLUDES]
+            own = _ignore_rules(start)
+            here = rules.pop(start, []) + ([(start, own)] if own else [])
+            dirs[:] = [
+                d
+                for d in dirs
+                if d + "/" not in _DEFAULT_EXCLUDES
+                and not _is_ignored(start / d, here, folder=True)
+            ]
+            rules.update((start / d, here) for d in dirs)
             for name in files:
-                if name not in _DEFAULT_EXCLUDES and not name.endswith(".pyc"):
+                if (
+                    name not in _DEFAULT_EXCLUDES
+                    and not name.endswith(".pyc")
+                    and not _is_ignored(start / name, here)
+                ):
                     yield (start / name).relative_to(self.root).as_posix()
 
     def _git_paths(self, root: Path):

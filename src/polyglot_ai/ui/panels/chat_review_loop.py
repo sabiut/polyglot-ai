@@ -52,6 +52,7 @@ from PyQt6.QtWidgets import (
 
 from polyglot_ai.core.ai import model_resolver
 from polyglot_ai.core.review.loop import (
+    CHECKS_LEFT_TEXT,
     DEPTH_ROUNDS,
     DEPTH_TOOL_ROUNDS,
     LIMIT_KINDS,
@@ -68,6 +69,7 @@ from polyglot_ai.core.review.loop import (
     apply_review,
     audit_request,
     audit_system_prompt,
+    checks_summary,
     choose_findings,
     decide_after_review,
     evidence_request,
@@ -560,6 +562,7 @@ def resume_loop(
     more: bool = False,
     answer: str = "",
     refresh: bool = False,
+    waive_checks: bool = False,
     attachments: tuple[str, list] | None = None,
 ) -> bool:
     if (
@@ -574,7 +577,11 @@ def resume_loop(
             "Reopen the original project to resume this loop. Older loops without a project ID must be restarted."
         )
         return False
-    if state.waiting_for_user != bool(answer) or refresh != (state.stop == Stop.CHANGED):
+    if waive_checks and (answer or not state.paused_for_checks):
+        return False
+    if state.waiting_for_user != bool(answer or waive_checks) or refresh != (
+        state.stop == Stop.CHANGED
+    ):
         return False
     problem = unwritable_project(panel._get_project_root())
     if problem:
@@ -615,6 +622,12 @@ def resume_loop(
     elif state.stop == Stop.ROUND_CAP:
         state.config.max_rounds += 1
         state.phase = state.stopped_in or Phase.FIX.value
+    elif waive_checks:
+        # Only for the files you were shown: the loop compares them again,
+        # and anything changed since goes to the reviewer instead.
+        state.checks_waived = state.last_tree
+        state.waiting_for_user = False
+        state.phase, state.phase_started = Phase.REVIEW.value, False
     else:
         state.phase = state.stopped_in or Phase.REVIEW.value
     if state.phase != Phase.DONE.value:
@@ -1097,6 +1110,35 @@ class ReviewLoop:
                 if unchanged:
                     state.finish(Stop.NOTHING)
                     return
+                if tree == state.last_tree and state.only_checks_left:
+                    # Nothing has changed since the reviewer approved it, so
+                    # another review would only repeat that verdict. The
+                    # checks decide, or you do.
+                    if (
+                        not state.config.require_checks
+                        or state.checks_ok()
+                        or state.checks_waived == tree
+                    ):
+                        state.pending_tree = ""
+                        await self._approved(cumulative)
+                        state.finish(Stop.APPROVED)
+                        return
+                    state.pending_tree = ""
+                    state.pause_tree = tree
+                    state.phase, state.fix_reason = Phase.FIX.value, "checks"
+                    state.phase_started = True
+                    state.waiting_for_user = True
+                    state.finish(
+                        Stop.NEEDS_YOU,
+                        f"{model_name(panel, state.reviewer_id)} approved these files, but "
+                        + (
+                            "their checks don't count as passed: " + checks_summary(state)
+                            if state.checks
+                            else "the app recognised no test, lint, type check or build"
+                        )
+                        + ". Reply to have the builder try again, or click **Approve anyway**.",
+                    )
+                    return
                 await self._save()
                 self.ensure_active()
                 outcome = await self._review(changes, cumulative)
@@ -1545,6 +1587,7 @@ class ReviewLoop:
             return "done", Stop.CHANGED
         self.ensure_active()
         apply_review(state, result.reply, changes.paths)
+        state.answers_reviewed = len(state.answers)
         outcome = decide_after_review(state)
         if outcome == ("done", Stop.FAILED):
             self.state.stop_detail = state.stop_detail
@@ -1563,6 +1606,7 @@ class ReviewLoop:
             "disputed_id",
             "stop_detail",
             "requirements",
+            "answers_reviewed",
         ):
             setattr(self.state, field, getattr(state, field))
         add_review_card(panel, review_card(state, result), reviewer)
@@ -2039,12 +2083,29 @@ _CONTAINER_VALUE_OPTIONS = frozenset(
         "--workdir",
         "--index",
         "--name",
+        "-v",
+        "--volume",
+        "--network",
+        "--platform",
     }
 )
 #: The ones that don't. Anything else (``-d``, ``--entrypoint``) and the
 #: command is not read as a check.
 _CONTAINER_FLAGS = frozenset(
-    {"-T", "--no-TTY", "--no-tty", "--rm", "-i", "-t", "-it", "--interactive", "--tty", "--no-deps"}
+    {
+        "-T",
+        "--no-TTY",
+        "--no-tty",
+        "--rm",
+        "-i",
+        "-t",
+        "-it",
+        "--interactive",
+        "--tty",
+        "--no-deps",
+        "--build",
+        "--quiet-pull",
+    }
 )
 _CONTAINER_TOOLS = frozenset({"docker", "podman", "docker-compose", "podman-compose"})
 
@@ -2096,6 +2157,95 @@ def _container_command(argv: list[str]) -> tuple[str, list[str]]:
     return sub, words[at + 1 :]
 
 
+#: Linters and test runners Agent mode still asks about before running,
+#: but whose result says something about the project.
+_CHECK_TOOLS = frozenset(
+    {
+        "yamllint",
+        "shellcheck",
+        "ansible-lint",
+        "hadolint",
+        "actionlint",
+        "tflint",
+        "stylelint",
+        "markdownlint",
+        "bats",
+    }
+)
+_CHECK_SUBCOMMANDS = {
+    "helm": "lint",
+    "terraform": "validate",
+    "tofu": "validate",
+    "golangci-lint": "run",
+}
+#: What runs a tool from the project's own environment (``uv run pytest``).
+_ENVIRONMENT_RUNNERS = {
+    "uv": "run",
+    "poetry": "run",
+    "pipenv": "run",
+    "bundle": "exec",
+    "pnpm": "exec",
+}
+_SHELLS = frozenset({"sh", "bash"})
+#: A script counts by its name, so every word of it has to say what it does:
+#: ``ci/lint.sh`` and ``run-unit-tests.sh``, never ``test-and-deploy.sh``.
+_CHECK_WORDS = frozenset({"lint", "test", "tests", "check", "checks", "typecheck"})
+_PLAIN_WORDS = frozenset({"run", "all", "unit", "integration", "e2e", "ci", "code", "type"})
+#: Variables that change which program runs or what a check covers.
+_STEERING_VARIABLE = re.compile(
+    r"\w*(?:PATH|OPTIONS|OPTS|FLAGS)|ENV|BASH_ENV|LD_\w+|npm_config_\w+", re.IGNORECASE
+)
+
+
+def _without_variables(argv: list[str]) -> list[str] | None:
+    """``argv`` after ``env`` and ``NAME=value``; None if one of them steers the check."""
+    words = argv[1:] if argv[0] == "env" else argv
+    while words and (found := re.match(r"([A-Za-z_]\w*)=", words[0])):
+        if _STEERING_VARIABLE.fullmatch(found[1]):
+            return None
+        words = words[1:]
+    return words or None
+
+
+def _is_check_script(path: str) -> bool:
+    """Whether ``path`` is one of the project's own scripts, named only for checking."""
+    from pathlib import PurePosixPath
+
+    script = PurePosixPath(path)
+    if script.is_absolute() or path.startswith("~") or ".." in script.parts:
+        return False
+    if script.suffix not in ("", ".sh", ".bash"):
+        return False
+    words = set(re.split(r"[-_.]", script.stem.lower()))
+    return bool(words & _CHECK_WORDS) and words <= _CHECK_WORDS | _PLAIN_WORDS
+
+
+def _is_project_check(argv: list[str]) -> bool:
+    """The checks Agent mode asks about first: other linters, and the project's scripts."""
+    from pathlib import PurePosixPath
+
+    from polyglot_ai.core.ai.tools.agent_policy import _points_outside_project
+
+    if any(_points_outside_project(word) for word in argv):
+        return False
+    base, rest = PurePosixPath(argv[0]).name, argv[1:]
+    if base in _CHECK_TOOLS:
+        return bool(rest) or base in ("actionlint", "ansible-lint", "tflint")
+    if base in _CHECK_SUBCOMMANDS:
+        return rest[:1] == [_CHECK_SUBCOMMANDS[base]]
+    if base == "ansible-playbook":
+        return "--syntax-check" in rest
+    if re.fullmatch(r"python[\d.]*", base):
+        return len(rest) >= 3 and rest[:2] == ["-m", "yamllint"]
+    if base in _SHELLS:
+        # ``bash -n x.sh`` only parses it; any other option can change what runs.
+        if rest[:1] == ["-n"]:
+            return len(rest) >= 2 and not rest[1].startswith("-")
+        return bool(rest) and _is_check_script(rest[0])
+    # With a folder, so that ``test -f x`` stays the shell's own test.
+    return "/" in argv[0] and _is_check_script(argv[0])
+
+
 def is_check(command: str) -> bool:
     """Whether ``command`` tests, lints, type-checks or builds the project.
 
@@ -2105,7 +2255,11 @@ def is_check(command: str) -> bool:
     own runner (``python manage.py test``), ``npx`` in front of a known
     tool, and a compose file being validated or built. A project whose
     tools live in its containers could otherwise never show a check, and
-    a loop that requires checks could never be approved.
+    a loop that requires checks could never be approved. For the same
+    reason it reads other linters, a tool run from the project's own
+    environment (``uv run pytest``) and the project's scripts named only
+    for checking (``ci/lint.sh``). It grants nothing: Agent mode still
+    asks before running those.
     """
     import shlex
     from pathlib import PurePosixPath
@@ -2123,6 +2277,11 @@ def is_check(command: str) -> bool:
         for word in argv
     ):
         return False
+    plain = _without_variables(argv)
+    if plain is None:
+        return False
+    if plain != argv:
+        return is_check(shlex.join(plain))
     sub, inner = _container_command(argv)
     if sub == "config":
         # Only validation and normal rendering count, not service or image listings.
@@ -2148,17 +2307,19 @@ def is_check(command: str) -> bool:
             for word in argv[:3]
         )
     base, rest = PurePosixPath(argv[0]).name, argv[1:]
-    if re.fullmatch(r"python[\d.]*", base):
-        return (
-            len(rest) >= 2
-            and PurePosixPath(rest[0]).name == "manage.py"
-            and rest[1] in ("test", "check")
-        )
+    if (
+        re.fullmatch(r"python[\d.]*", base)
+        and len(rest) >= 2
+        and PurePosixPath(rest[0]).name == "manage.py"
+    ):
+        return rest[1] in ("test", "check")
     if base == "npx":
         while rest and rest[0] in ("--no-install", "--yes", "-y", "--no"):
             rest = rest[1:]
         return bool(rest) and (rest[:2] == ["next", "build"] or is_check(shlex.join(rest)))
-    return False
+    if base in _ENVIRONMENT_RUNNERS and rest[:1] == [_ENVIRONMENT_RUNNERS[base]]:
+        return len(rest) >= 2 and is_check(shlex.join(rest[1:]))
+    return _is_project_check(argv)
 
 
 def check_command(call):
@@ -2233,6 +2394,7 @@ def checks_run(messages, trees=None) -> list[dict]:
                 else "lint/type",
                 "exit": int(code[1]) if code else "unknown" if failed else 0,
                 "passed": not failed and (trees is None or call.id in trees),
+                "changed_files": not failed and trees is not None and call.id not in trees,
                 "runner_missing": failed and _runner_missing(command, output),
             }
         )
@@ -2494,7 +2656,9 @@ def end_notification(state: LoopState, reviewer: str = "") -> tuple[str, str, bo
         stop = Stop(state.stop) if state.stop else None
     except ValueError:
         stop = None
-    text = STOP_TEXT.get(stop, "Review loop stopped")
+    text = (
+        CHECKS_LEFT_TEXT if state.paused_for_checks else STOP_TEXT.get(stop, "Review loop stopped")
+    )
     waiting = state.waiting_for_user or stop in (
         Stop.NEEDS_YOU,
         Stop.DISAGREEMENT,
@@ -2586,6 +2750,8 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         label, what_next = next_step(state)
         panel._add_system_message(what_next)
         actions = [(label, lambda: resume_loop(panel, state))]
+    elif state.paused_for_checks:
+        actions = [("Approve anyway", lambda: resume_loop(panel, state, waive_checks=True))]
     from PyQt6.QtWidgets import QApplication
 
     summary = report(state, names)

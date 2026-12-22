@@ -644,3 +644,61 @@ async def test_unreadable_file_edit_invalidates_snapshot(repo, tmp_path, monkeyp
     assert changes.paths == {"locked.txt"}
     assert "unreadable" in changes.for_path("locked.txt")
     assert "private content" not in changes.for_path("locked.txt")
+
+
+# ── A folder without Git still has ignore rules ─────────────────────
+
+
+async def test_generated_files_are_ignored_without_git(tmp_path):
+    root = tmp_path / "app"
+    web = root / "frontend"
+    (web / "logs").mkdir(parents=True)
+    (root / ".gitignore").write_text(".next/\nnext-env.d.ts\n*.log\n/only-root.txt\n")
+    (web / ".gitignore").write_text("!keep.log\n")
+    (web / "page.tsx").write_text("page\n")
+    tracker = await ChangeTracker.open(root, tmp_path / "store")
+    before = await tracker.snapshot()
+
+    (web / ".next" / "types").mkdir(parents=True)
+    (web / ".next" / "types" / "routes.d.ts").write_text("generated\n")
+    (web / "next-env.d.ts").write_text("generated\n")
+    (web / "logs" / "a.log").write_text("noise\n")
+    assert await tracker.snapshot() == before
+
+    (web / "logs" / "keep.log").write_text("wanted\n")
+    (web / "only-root.txt").write_text("not at the root\n")
+    (web / "page.tsx").write_text("changed\n")
+    changes = await tracker.changes(before, await tracker.snapshot())
+    assert changes.paths == {
+        "frontend/logs/keep.log",
+        "frontend/only-root.txt",
+        "frontend/page.tsx",
+    }
+
+
+async def test_ignore_rules_match_gits_own_answer(tmp_path):
+    """The same tree, with and without a repository, lists the same files."""
+    rules = "*.tmp\n!a.tmp\nout/\n!out/kept.txt\ndocs/*.md\n**/cache/\n# note\n\\#odd\n"
+    names = ["a.tmp", "b.tmp", "out/kept.txt", "docs/x.md", "docs/deep/y.md", "s/cache/z", "#odd"]
+    listed = []
+    for kind in ("plain", "git"):
+        root = tmp_path / kind
+        for name in names:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("x\n")
+        (root / ".gitignore").write_text(rules)
+        if kind == "git":
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+        tracker = await ChangeTracker.open(root, tmp_path / f"{kind}-store")
+        listed.append(sorted(tracker._paths()))
+    assert listed[0] == listed[1]
+    assert "a.tmp" in listed[0] and "out/kept.txt" not in listed[0]
+
+
+async def test_an_unusable_ignore_file_hides_nothing(tmp_path):
+    root = tmp_path / "app"
+    root.mkdir()
+    (root / "a.py").write_text("x\n")
+    (root / ".gitignore").mkdir()
+    tracker = await ChangeTracker.open(root, tmp_path / "store")
+    assert list(tracker._paths()) == ["a.py"]

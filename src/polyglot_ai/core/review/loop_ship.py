@@ -815,7 +815,11 @@ def review_section(state, names: dict[str, str], checks: str, *, summary_only: b
                 f"Findings: {len(fixed)} fixed, {len(withdrawn)} withdrawn, {len(parked)} parked.",
                 f"Unverified requirements: {unchecked}.",
                 "",
-                "Checks passed." if state.checks_ok() else "No passing checks recorded.",
+                "Checks passed."
+                if state.checks_ok()
+                else "Accepted by the user without its checks passing."
+                if state.waived
+                else "No passing checks recorded.",
             ]
         )
         return "\n".join(lines)

@@ -180,6 +180,9 @@ STOP_TEXT = {
     Stop.AUDIT: "Audit finished: choose what to fix",
 }
 
+#: In place of "needs an answer", when the reviewer has approved the files.
+CHECKS_LEFT_TEXT = "Paused: the reviewer approved, but the checks don't count as passed"
+
 #: Provider failures that end a loop until the user resumes it.
 LIMIT_KINDS = frozenset({"usage_limit", "billing", "rate_limit"})
 
@@ -328,6 +331,41 @@ class LoopState:
     draft: dict = field(default_factory=dict)
     #: What became of the approved work: route, commit, branch, pr, at.
     shipped: dict = field(default_factory=dict)
+    #: How many of ``answers`` the last review was shown.
+    answers_reviewed: int = 0
+    #: The snapshot the user accepted although its checks don't count as passed.
+    checks_waived: str = ""
+
+    @property
+    def only_checks_left(self) -> bool:
+        """The reviewer approved ``last_tree`` as it is: all that is missing is its checks.
+
+        A reply the reviewer hasn't seen can change what was asked for,
+        so after one the code goes to review again.
+        """
+        return bool(
+            self.rounds
+            and self.last_tree
+            and (self.rounds[-1].verdict == "approve" or self.scoped_approval)
+            and not (self.audit and self.round == 1)  # an audit approves no change
+            and not self.blocking()
+            and self.answers_reviewed == len(self.answers)
+        )
+
+    @property
+    def paused_for_checks(self) -> bool:
+        """Paused on the approved files, with only their checks missing."""
+        return (
+            self.stop == Stop.NEEDS_YOU
+            and self.waiting_for_user
+            and self.fix_reason == "checks"
+            and self.only_checks_left
+            and self.pause_tree == self.last_tree
+        )
+
+    @property
+    def waived(self) -> bool:
+        return bool(self.checks_waived) and self.checks_waived == self.last_tree
 
     @property
     def scoped_approval(self) -> bool:
@@ -424,6 +462,8 @@ class LoopState:
             "approved",
             "draft",
             "shipped",
+            "answers_reviewed",
+            "checks_waived",
         ):
             if name in data:
                 setattr(state, name, _checked(name, data[name], getattr(state, name)))
@@ -479,7 +519,10 @@ def _valid_check(item):
             isinstance(item.get(k, ""), str) for k in ("identity", "directory_id", "kind", "output")
         )
         and (item.get("tree") is None or isinstance(item["tree"], str))
-        and all(isinstance(item.get(k, False), bool) for k in ("passed", "runner_missing"))
+        and all(
+            isinstance(item.get(k, False), bool)
+            for k in ("passed", "runner_missing", "changed_files")
+        )
         and type(item.get("exit", "")) in (int, str)
     )
 
@@ -918,6 +961,10 @@ def not_started(check: dict) -> str | None:
     return "the command couldn't start"
 
 
+#: A check that ended well but left different files from those it started on.
+CHANGED_FILES = "passed, but it changed project files"
+
+
 def checks_text(state: LoopState) -> str:
     if not state.checks:
         return "(none were run)"
@@ -928,9 +975,11 @@ def checks_text(state: LoopState) -> str:
         status = (
             f"couldn't start: {why}"
             if why
+            else CHANGED_FILES
+            if c.get("changed_files")
             else "failed"
             if not c.get("passed")
-            else "stale"
+            else "passed before later changes, so out of date"
             if tree and c.get("tree") != tree
             else "passed"
         )
@@ -955,6 +1004,8 @@ def checks_summary(state: LoopState) -> str:
         why = not_started(c)
         if why:
             parts.append(f"{c['command']} → couldn't start ({why})")
+        elif c.get("changed_files"):
+            parts.append(f"{c['command']} → {CHANGED_FILES}")
         elif not c.get("passed"):
             tail = " ".join(str(c.get("output", "")).split())[-120:]
             parts.append(f"{c['command']} → failed" + (f" ({tail})" if tail else ""))
@@ -1487,12 +1538,25 @@ _STATUS_LINE = re.compile(
 def fix_message(state: LoopState, reviewer_name: str, why: str) -> str:
     """The app's message to the builder for a FIX phase."""
     if why == "checks":
-        ran = checks_text(state)
-        return (
+        ran = checks_text(state) if state.checks else "(the app recognised no check)"
+        text = (
             f"[Polyglot AI · review loop] {reviewer_name} found nothing more to fix, but the "
-            f"project's checks have not passed yet:\n{ran}\n\nRun the project's tests and checks, "
-            "fix what fails, and finish with a one-line summary."
+            f"project's checks don't all count as passed yet:\n{ran}\n\nRun the project's tests "
+            "and checks, fix what fails, and finish with a one-line summary. Each check has to "
+            "pass on the final files."
         )
+        if any(c.get("changed_files") for c in state.checks):
+            text += (
+                " A check that changed project files has to be run again until it changes "
+                "nothing. Run those first, then the others."
+            )
+        if not state.checks:
+            text += (
+                " The app recognises known test, lint, type-check and build commands, and the "
+                "project's own scripts named for it (ci/lint.sh, scripts/run-tests.sh), run "
+                "directly or in a container. If the project has no such check, say so."
+            )
+        return text
     findings = state.blocking()
     listed = []
     for f in findings:
@@ -1645,7 +1709,11 @@ def approval_line(state: LoopState) -> str:
     parts = [
         f"Round {state.round} of {state.config.max_rounds}",
         f"{fixed} finding{'s' if fixed != 1 else ''} fixed",
-        "checks passed" if state.checks_ok() else "no passing checks recorded",
+        "checks passed"
+        if state.checks_ok()
+        else "accepted by you without its checks passing"
+        if state.waived
+        else "no passing checks recorded",
         f"{files} file{'s' if files != 1 else ''} changed",
     ]
     shipped = state.shipped
@@ -1696,6 +1764,8 @@ def report(state: LoopState, names: dict[str, str]) -> str:
         title = "Approved by " + (names.get(state.reviewer_id) or "the reviewer")
     if state.converged and state.scoped_approval:
         title = "Approved for selected scope"
+    if state.paused_for_checks:
+        title = CHECKS_LEFT_TEXT
     lines = [
         f"**Review loop: {title}**"
         + (f" ({converged})" if state.round and not audit_waiting else "")
