@@ -524,6 +524,13 @@ def _valid_check(item):
             isinstance(item.get(k, ""), str)
             for k in ("identity", "directory_id", "kind", "output", "tool", "service")
         )
+        and isinstance(item.get("targets", []), list)
+        and all(
+            isinstance(chain, list)
+            and 1 <= len(chain) <= 65
+            and all(isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key) for key in chain)
+            for chain in item.get("targets", [])
+        )
         and (item.get("tree") is None or isinstance(item["tree"], str))
         and all(
             isinstance(item.get(k, False), bool)

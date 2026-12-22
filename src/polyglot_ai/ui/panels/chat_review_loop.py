@@ -24,7 +24,7 @@ import json
 from dataclasses import asdict
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import stat
@@ -2057,16 +2057,43 @@ def add_review_card(panel: "ChatPanel", text: str, reviewer: str) -> None:
     panel._scroll_to_bottom()
 
 
-def combine_checks(checks: list[dict]) -> list[dict]:
-    """The latest run of each check, with runners that never started dropped.
+def _scope_hash(parts: list) -> str:
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
-    A command that couldn't start (no ``python``, no pytest) is replaced
-    by a later passing check of its kind. A failed test stays until that
-    same command passes. A failed lint, build or config check can also be
-    replaced by a later pass of the same tool in the same place: the
-    command itself is often what was wrong (``docker compose config``
-    without the ``--env-file`` the project needs).
-    """
+
+_DEFAULT_COMPOSE_CONFIG = _scope_hash(["config", []])
+
+
+def _covers(new: dict, old: dict) -> bool:
+    """Whether a later pass verifies every target of an earlier check."""
+    if not old.get("targets") or not new.get("targets"):
+        # Old sessions have only a truncated, redacted command label. Only
+        # the exact identity match in combine_checks is safe for them.
+        return False
+    if not all(old.get(k) for k in ("directory_id", "tool", "kind")):
+        return False
+    if any(new.get(k) != old.get(k) for k in ("directory_id", "service", "kind")):
+        return False
+    if new.get("tool") != old["tool"]:
+        return False
+    if old["targets"] == [[_DEFAULT_COMPOSE_CONFIG]]:
+        return True
+    roots = {chain[-1] for chain in new["targets"]}
+    return all(roots.intersection(chain) for chain in old["targets"])
+
+
+def _replaces(new: dict, old: dict) -> bool:
+    """Whether a later pass settles ``old``, which didn't pass."""
+    if old.get("runner_missing"):
+        # It never ran, so there is no failure to hide, and running it again
+        # can't help. Tools missing here often live in the project's
+        # container, reached from another folder.
+        return bool(old.get("kind")) and new.get("kind") == old["kind"]
+    return old.get("kind") != "test" and _covers(new, old)
+
+
+def combine_checks(checks: list[dict]) -> list[dict]:
+    """Keep the latest results and require exact reruns for real test failures."""
     latest: dict[str, dict] = {}
     for check in checks:
         key = check.get("identity") or check["command"]
@@ -2080,46 +2107,28 @@ def combine_checks(checks: list[dict]) -> list[dict]:
             continue
         latest.pop(key, None)
         latest[key] = check
-    passed_kinds: set[tuple] = set()
-    passed_tools: set[tuple] = set()
+    passes = []
     kept = []
     for check in reversed(list(latest.values())):
-        scope = (check.get("directory_id"), check.get("kind"))
-        if check.get("runner_missing") and scope in passed_kinds:
-            continue
-        tool = (check.get("directory_id"), check.get("service"), check.get("tool"))
         if check.get("passed"):
-            passed_kinds.add(scope)
-            passed_tools.add(tool)
-        elif (
-            check.get("tool")
-            and check.get("kind") != "test"
-            and not check.get("changed_files")
-            and tool in passed_tools
-        ):
+            passes.append(check)
+        elif not check.get("changed_files") and any(_replaces(new, check) for new in passes):
             continue
         kept.append(check)
     return kept[::-1]
 
 
 def settle_checks(checks: list[dict], tree: str) -> list[dict]:
-    """``checks`` without older passes that a newer check has taken over from.
-
-    A fix round reruns the suite, not every command of the round before.
-    A pass from an earlier builder phase that wasn't rerun is dropped when
-    a check of its kind, in the same folder and container, passes on
-    ``tree``. Failures are never dropped here.
-    """
-
-    def scope(check: dict) -> tuple:
-        return check.get("directory_id"), check.get("service"), check.get("kind")
-
-    current = {scope(c) for c in checks if c.get("passed") and c.get("tree") == tree}
+    """Drop earlier passes only when covered on the final snapshot."""
+    current = [c for c in checks if c.get("passed") and c.get("tree") == tree]
     return [
         c
         for c in checks
         if not (
-            c.get("earlier") and c.get("passed") and c.get("tree") != tree and scope(c) in current
+            c.get("earlier")
+            and c.get("passed")
+            and c.get("tree") != tree
+            and any(_covers(new, c) for new in current)
         )
     ]
 
@@ -2435,36 +2444,127 @@ _SUBCOMMAND_TOOLS = frozenset({"cargo", "go", "dotnet", "composer", "next", "man
 _SCRIPT_TOOLS = frozenset({"npm", "pnpm", "yarn", "bun"})
 
 
-def _describe_check(command: str) -> tuple[str, str, str]:
-    """``(tool, kind, service)`` of a command ``is_check`` accepted.
+#: Options that change how a container or a tool runs or reports, not what a
+#: passing check has shown.
+_NEUTRAL_CONTAINER_FLAGS = _CONTAINER_FLAGS - {"--no-deps"}
+_NEUTRAL_TEST_FLAGS = {
+    "pytest": frozenset({"-q", "-v", "-vv", "--quiet", "--verbose", "-x", "-pno:cacheprovider"}),
+    "manage.py": frozenset({"--noinput", "--no-input", "--keepdb", "--failfast"}),
+}
+_NEUTRAL_TEST_OPTIONS = {
+    "pytest": {"-p": r"no:cacheprovider"},
+    "manage.py": {"-v": r"[0-3]", "--verbosity": r"[0-3]"},
+}
 
-    Read from the tool that does the checking, not from the whole line:
-    ``ruff check tests`` is a lint and must not stand in for the tests.
-    ``service`` is the container it ran in, if any.
-    """
-    import shlex
-    from pathlib import PurePosixPath
 
-    service = ""
-    argv = _without_variables(shlex.split(command)) or [""]
+def _without_neutral_options(base: str, args: list[str]) -> list[str]:
+    kept, at = [], 0
+    options = _NEUTRAL_TEST_OPTIONS[base]
+    while at < len(args):
+        option, sep, value = args[at].partition("=")
+        if args[at] in _NEUTRAL_TEST_FLAGS[base]:
+            at += 1
+        elif option in options and sep and re.fullmatch(options[option], value):
+            at += 1
+        elif (
+            option in options
+            and not sep
+            and at + 1 < len(args)
+            and re.fullmatch(options[option], args[at + 1])
+        ):
+            at += 2
+        else:
+            kept.append(args[at])
+            at += 1
+    return kept
+
+
+def _check_targets(argv: list[str]) -> list[list[str]]:
+    """Hash target paths and their ancestors. Unknown syntax matches only itself."""
+    base, args = PurePosixPath(argv[0]).name, argv[1:]
+    exact = [[_scope_hash(["exact", *argv])]]
+    root = ["path"]
+    if base == "ruff" and args[:1] == ["check"]:
+        args = [a for a in args[1:] if a not in {"--no-cache", "-q", "--quiet"}]
+    elif base == "pytest":
+        args = _without_neutral_options(base, args)
+    elif base == "manage.py" and args[:1] == ["test"]:
+        # Labels are dotted names below the project: ``tasks.tests.ApiTests``.
+        # Another manage.py is another project.
+        root = ["django", argv[0]]
+        args = [
+            a if a.startswith("-") or "/" in a else a.replace(".", "/") or a
+            for a in _without_neutral_options(base, args[1:])
+        ]
+    elif base == "make" and args in (["test"], ["tests"]):
+        args = []
+    elif not args or base not in {"mypy", "eslint", "flake8", "yamllint", "pyright"}:
+        return exact
+
+    targets = []
+    for arg in args or ["."]:
+        path = PurePosixPath(arg)
+        # An option may narrow the tests/rules, or consume the next argument.
+        # Never interpret its value, globs, or a pytest node id as a directory.
+        if (
+            not arg
+            or arg.startswith(("-", "@", "~"))
+            or path.is_absolute()
+            or ".." in path.parts
+            or any(c in arg for c in "*?[]:\\")
+            or len(path.parts) > 64
+        ):
+            return exact
+        targets.append([_scope_hash([*root, str(p)]) for p in (*reversed(path.parents), path)])
+    return targets
+
+
+def _describe_check(command: str) -> tuple[str, str, str, list[list[str]]]:
+    """Tool, kind, execution context and target fingerprints for a recognized check."""
+    context = []
+    argv = shlex.split(command)
     while True:
+        plain = _without_variables(argv) or [""]
+        if plain != argv:
+            context.append(argv[: -len(plain)])
+        argv = plain
         sub, inner = _container_command(argv)
         if sub in ("config", "build"):
-            at = argv.index(sub)
-            files = [
-                word.partition("=")[2] or argv[i + 1]
-                for i, word in enumerate(argv[:at])
-                if word.partition("=")[0] in ("-f", "--file")
-            ]
-            # Building one service says nothing about another.
-            what = inner if sub == "build" else []
-            tool = " ".join(["container", sub, *files, *what])
-            return tool, "build" if sub == "build" else "lint/type", service
+            # Slice at the parsed subcommand, even if an option value is
+            # itself named "config" or "build".
+            prefix = argv[: len(argv) - len(inner) - 1]
+            env_files = []
+            options = []
+            it = iter(prefix)
+            for token in it:
+                key, sep, value = token.partition("=")
+                if key in _CONTAINER_VALUE_OPTIONS:
+                    value = value if sep else next(it)
+                    if key == "--env-file" and sub == "config":
+                        env_files.append(value)
+                        continue
+                    if sub == "config" and key in ("-p", "--project-name"):
+                        continue  # names the stack; the files stay the same
+                    options.append([key, value])
+                else:
+                    options.append(token)
+            context.append(options)
+            if sub == "config":
+                # A default config retry may supply a missing env file. Two
+                # explicitly different env files are separate validations.
+                targets = [[_scope_hash(["config", env_files])]]
+                return "container config", "lint/type", json.dumps(context), targets
+            return "container build", "build", json.dumps(context), [[_scope_hash(inner)]]
         base, rest = PurePosixPath(argv[0]).name, argv[1:]
         if inner:
-            service, argv = argv[-len(inner) - 1], inner
+            # Include every enclosing container, its options, image/service,
+            # compose files, project and internal working directory.
+            context.append([w for w in argv[: -len(inner)] if w not in _NEUTRAL_CONTAINER_FLAGS])
+            argv = inner
         elif base == "npx" and rest:
-            argv = [w for w in rest if w not in ("--no-install", "--yes", "-y", "--no")]
+            argv = rest
+            while argv and argv[0] in ("--no-install", "--yes", "-y", "--no"):
+                argv = argv[1:]
         elif base in _ENVIRONMENT_RUNNERS and rest[:1] == [_ENVIRONMENT_RUNNERS[base]]:
             argv = rest[1:]
         elif re.fullmatch(r"python[\d.]*", base) and rest:
@@ -2473,7 +2573,7 @@ def _describe_check(command: str) -> tuple[str, str, str]:
             argv = rest
         else:
             break
-        argv = _without_variables(argv) or [""]
+    service = json.dumps(context) if context else ""
     words = [word for word in rest if not word.startswith("-")]
     if base in _SCRIPT_TOOLS:
         words = words[1:2] if words[:1] in (["run"], ["run-script"]) else words[:1]
@@ -2498,7 +2598,7 @@ def _describe_check(command: str) -> tuple[str, str, str]:
         kind, what = "build", " ".join(rest)
     else:
         kind = "lint/type"
-    return f"{base} {what}".strip(), kind, service
+    return f"{base} {what}".strip(), kind, service, _check_targets(argv)
 
 
 def check_command(call):
@@ -2559,7 +2659,7 @@ def checks_run(messages, trees=None) -> list[dict]:
             label = label[:119] + "…" + label[-80:]
         if directory != ".":
             label = f"[{redact_secrets_in_content(directory)[:100]}] {label}"
-        tool, kind, service = _describe_check(command)
+        tool, kind, service, targets = _describe_check(command)
         checks.append(
             {
                 "identity": identity,
@@ -2569,6 +2669,7 @@ def checks_run(messages, trees=None) -> list[dict]:
                 "tree": (trees or {}).get(call.id),
                 "kind": kind,
                 "tool": hashlib.sha256(tool.encode()).hexdigest(),
+                "targets": targets,
                 "service": hashlib.sha256(service.encode()).hexdigest() if service else "",
                 "exit": int(code[1]) if code else "unknown" if failed else 0,
                 "passed": not failed and (trees is None or call.id in trees),
@@ -2576,8 +2677,6 @@ def checks_run(messages, trees=None) -> list[dict]:
                 "runner_missing": failed and _runner_missing(command, output),
             }
         )
-    # Only a runner that never started can be replaced by a different
-    # command. Real failures stay visible until that same command passes.
     return combine_checks(checks)
 
 

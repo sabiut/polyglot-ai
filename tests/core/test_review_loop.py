@@ -710,6 +710,9 @@ def test_converged_is_said_only_once_there_has_been_a_review():
         {"fixed_prints": [{}]},
         {"checks": [{"command": "pytest", "passed": "false"}]},
         {"checks": [{"command": "pytest", "identity": []}]},
+        {"checks": [{"command": "pytest", "targets": [[]]}]},
+        {"checks": [{"command": "pytest", "targets": [["bad"]]}]},
+        {"checks": [{"command": "pytest", "targets": [123]}]},
         {"config": {"require_checks": "false"}},
         {
             "ledger": {

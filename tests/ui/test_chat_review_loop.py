@@ -5004,7 +5004,7 @@ def test_pr_body_discloses_only_the_current_snapshot_waiver(qtbot, project, by_b
         ("uv run ruff check .", "ruff", "lint/type", ""),
         ("npm run typecheck", "npm typecheck", "lint/type", ""),
         ("npm run build", "npm run build", "build", ""),
-        ("CI=1 npm test", "npm test", "test", ""),
+        ("CI=1 npm test", "npm test", "test", [["CI=1"]]),
         ("make lint", "make lint", "lint/type", ""),
         ("./gradlew check", "gradlew check", "test", ""),
         ("node --test", "node test", "test", ""),
@@ -5013,23 +5013,106 @@ def test_pr_body_discloses_only_the_current_snapshot_waiver(qtbot, project, by_b
         ("python manage.py check", "manage.py check", "lint/type", ""),
         ("bash ci/lint.sh", "ci/lint.sh lint", "lint/type", ""),
         ("shellcheck ci/run-tests.sh", "shellcheck", "lint/type", ""),
-        ("docker compose exec -T backend pytest", "pytest test", "test", "backend"),
-        ("docker run --rm img:latest ci/lint.sh", "ci/lint.sh lint", "lint/type", "img:latest"),
-        ("docker compose --env-file x config --quiet", "container config", "lint/type", ""),
-        ("docker compose -f dev.yml config", "container config dev.yml", "lint/type", ""),
-        ("docker compose build web", "container build web", "build", ""),
+        (
+            "docker compose exec -T backend pytest",
+            "pytest test",
+            "test",
+            [["docker", "compose", "exec", "backend"]],
+        ),
+        (
+            "docker run --rm img:latest ci/lint.sh",
+            "ci/lint.sh lint",
+            "lint/type",
+            [["docker", "run", "img:latest"]],
+        ),
+        (
+            "docker compose --env-file x config --quiet",
+            "container config",
+            "lint/type",
+            [["docker", "compose"]],
+        ),
+        (
+            "docker compose -f dev.yml config",
+            "container config",
+            "lint/type",
+            [["docker", "compose", ["-f", "dev.yml"]]],
+        ),
+        ("docker compose build web", "container build", "build", [["docker", "compose"]]),
     ],
 )
 def test_a_check_is_described_by_the_tool_that_does_it(command, tool, kind, service):
     assert chat_review_loop.is_check(command)
-    assert chat_review_loop._describe_check(command) == (tool, kind, service)
+    name, category, context, targets = chat_review_loop._describe_check(command)
+    assert (name, category) == (tool, kind)
+    assert (json.loads(context) if context else "") == service
+    assert targets
 
 
 @pytest.mark.parametrize(
     ("failed", "passed", "kept"),
     [
         ("docker compose config", "docker compose --env-file .env.example config", False),
-        ("ruff check .", "ruff check src", False),
+        ("ruff check .", "ruff check src", True),
+        ("ruff check src", "ruff check .", False),
+        ("ruff check backend", "ruff check frontend", True),
+        ("ruff check src/api/a.py", "ruff check src", False),
+        ("ruff check src/api", "ruff check src/api2", True),
+        ("ruff check src/api src/web", "ruff check src/api", True),
+        ("ruff check src/api src/web", "ruff check src", False),
+        ("ruff check .", "ruff check --select F .", True),
+        ("python -m py_compile bad.py", "python -m py_compile good.py", True),
+        ("docker compose --env-file a config", "docker compose --env-file b config", True),
+        ("docker compose config", "docker compose --profile web config", True),
+        (
+            "docker compose config --quiet",
+            "docker compose -p django-tasks-check --env-file .env.example config --quiet",
+            False,
+        ),
+        (
+            "docker compose exec -T api ruff check .",
+            "docker compose exec api ruff check --no-cache .",
+            False,
+        ),
+        (
+            "docker compose run --rm --no-deps api ruff check .",
+            "docker compose run --rm api ruff check .",
+            True,
+        ),
+        (
+            "docker compose -f a.yml exec api ruff check .",
+            "docker compose -f b.yml exec api ruff check .",
+            True,
+        ),
+        (
+            "docker compose -p a exec api ruff check .",
+            "docker compose -p b exec api ruff check .",
+            True,
+        ),
+        (
+            "docker compose exec -w /app api ruff check .",
+            "docker compose exec -w /web api ruff check .",
+            True,
+        ),
+        (
+            "docker compose exec -w /app api ruff check src",
+            "docker compose exec -w /app api ruff check .",
+            False,
+        ),
+        (
+            "docker compose --project-directory a config",
+            "docker compose --project-directory b config",
+            True,
+        ),
+        (
+            "docker compose -p config -f a.yml config",
+            "docker compose -p config -f b.yml config",
+            True,
+        ),
+        (
+            "docker run -v src:/app ci ruff check .",
+            "docker run -v other:/app ci ruff check .",
+            True,
+        ),
         ("ruff check .", "mypy src", True),
         ("npm run lint", "npm run typecheck", True),
         ("docker compose build web", "docker compose build api", True),
@@ -5066,7 +5149,7 @@ def test_a_later_failure_is_not_replaced_by_an_earlier_pass():
 
 def test_only_older_passes_give_way_to_a_check_on_the_final_files():
     def check(name, tree, kind="test", service="", passed=True, earlier=True):
-        return dict(command=name, directory_id="d", tree=tree, kind=kind, service=service,
+        return dict(command=name, directory_id="d", tree=tree, kind=kind, service=service, tool="pytest", targets=[["root"]],
                     passed=passed, earlier=earlier)  # fmt: skip
 
     checks = [
@@ -5106,3 +5189,146 @@ async def test_a_fix_round_need_not_repeat_every_earlier_command(qtbot, project,
     assert state.stop == Stop.APPROVED and state.round == len(reviewer.requests) == 2
     assert [c["command"] for c in state.checks] == ["pytest"]
     assert LoopState.from_json(state.to_json()).checks_ok()
+
+
+def _coverage_check(command, output="ok", tree="new", directory="."):
+    from polyglot_ai.core.ai.models import Message
+
+    call = _shell(1, command)
+    call.arguments = json.dumps({"command": command, "workdir": directory})
+    return checks_run(
+        [
+            Message(role="assistant", content=None, tool_calls=[call]),
+            Message(role="tool", content=output, tool_call_id=call.id),
+        ],
+        {call.id: tree},
+    )[0]
+
+
+@pytest.mark.parametrize(
+    "first, final, covered",
+    [
+        ("pytest tests/backend", "pytest tests/frontend", False),
+        ("pytest", "pytest tests/backend", False),
+        ("pytest tests/a.py", "pytest -q", True),
+        ("pytest tests/a.py", "pytest tests", True),
+        ("pytest tests/backend", "pytest -k frontend", False),
+        ("pytest tests/backend", "npm test", False),
+        ("docker compose build api", "docker compose build web", False),
+        ("docker compose config", "ruff check .", False),
+        ("docker compose config", "docker compose --env-file .env.example config", True),
+        ("docker compose --profile a build web", "docker compose --profile b build web", False),
+        (
+            "docker compose -f a.yml exec api pytest",
+            "docker compose -f b.yml exec api pytest",
+            False,
+        ),
+        ("docker compose exec api pytest tests/a.py", "docker compose exec api pytest", True),
+        (
+            "docker compose exec --workdir=/app api pytest",
+            "docker compose exec --workdir=/web api pytest",
+            False,
+        ),
+        ("docker run ci docker exec api pytest", "docker run other docker exec api pytest", False),
+        ("docker compose exec api pytest", "docker compose exec web pytest", False),
+        ("ruff check src", "ruff check .", True),
+        ("ruff check .", "ruff check src", False),
+        ("python -m py_compile a.py", "python -m py_compile b.py", False),
+        ("npm run build -- --workspace=a", "npm run build -- --workspace=b", False),
+        ("pytest tests/a.py -q", "pytest -q -p no:cacheprovider", True),
+        ("pytest tests/a.py", "pytest -p other_plugin", False),
+        ("python manage.py test tasks", "python manage.py test", True),
+        ("python manage.py test tasks.tests.Api -v 2", "python manage.py test tasks", True),
+        ("python manage.py test", "python manage.py test tasks", False),
+        ("python manage.py test tasks", "python manage.py test tasks2", False),
+        ("python manage.py test tasks", "python manage.py test --tag fast", False),
+        ("python manage.py test tasks", "python manage.py test -k tasks", False),
+        ("python a/manage.py test tasks", "python b/manage.py test", False),
+        ("python manage.py test tasks", "python manage.py check", False),
+        (
+            "docker compose exec -T api pytest tests/a.py",
+            "docker compose exec api pytest",
+            True,
+        ),
+    ],
+)
+def test_coverage_survives_restart_for_old_passes(first, final, covered):
+    old = _coverage_check(first, "passed", "old")
+    old["earlier"] = True
+    state = LoopState(
+        task="verify", config=chat_review_loop.LoopConfig(), last_tree="new", checks=[old]
+    )
+    restored = LoopState.from_json(state.to_json())
+    checks = chat_review_loop.combine_checks([*restored.checks, _coverage_check(final)])
+    restored.checks = chat_review_loop.settle_checks(checks, "new")
+    assert restored.checks_ok() is covered
+    assert len(restored.checks) == (1 if covered else 2)
+
+
+@pytest.mark.parametrize(
+    ("missing", "directory", "final", "replaced"),
+    [
+        ("pytest", ".", "docker compose exec -T backend pytest", True),
+        ("python manage.py test", "backend", "docker compose run --rm backend pytest", True),
+        ("pytest tests/a.py", "api", "make test", True),
+        ("yamllint .", ".", "docker run --rm ci ci/lint.sh", True),
+        # Lint says nothing about the tests that never ran, nor the reverse.
+        ("pytest", ".", "ruff check .", False),
+        ("yamllint .", ".", "pytest", False),
+    ],
+)
+def test_a_missing_runner_is_replaced_by_a_check_of_its_kind(missing, directory, final, replaced):
+    output = "Error executing command: No such file\n[exit code: 1]"
+    old = _coverage_check(missing, output, directory=directory)
+    assert old["runner_missing"]
+    new = _coverage_check(final)
+    assert chat_review_loop.combine_checks([old, new]) == ([new] if replaced else [old, new])
+    # A test that ran and failed is another matter.
+    failed = _coverage_check("pytest tests/b.py", "1 failed\n[exit code: 1]", directory=directory)
+    assert chat_review_loop.combine_checks([failed, new]) == [failed, new]
+
+
+def test_legacy_check_without_targets_requires_exact_rerun():
+    old = _coverage_check("ruff check backend", "failed\n[exit code: 1]")
+    old.pop("targets")
+    new = _coverage_check("ruff check .")
+    assert chat_review_loop.combine_checks([old, new]) == [old, new]
+    exact = _coverage_check("ruff check backend")
+    assert chat_review_loop.combine_checks([old, exact]) == [exact]
+
+
+def test_coverage_metadata_does_not_store_unredacted_arguments():
+    entry = _coverage_check(
+        "docker compose -f private.yml exec -w /private api pytest private/test_a.py"
+    )
+    entry.pop("command")
+    assert "private" not in json.dumps(entry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first, retry, approved",
+    [
+        ("docker compose config", "docker compose --env-file .env.example config", True),
+        ("ruff check backend/", "ruff check frontend/", False),
+        ("ruff check backend/", "ruff check .", True),
+    ],
+)
+async def test_checks_only_retry_requires_coverage(
+    qtbot, project, monkeypatch, first, retry, approved
+):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_run_command(2, first), _say("Done."), _run_command(3, retry), _say("Done.")],
+        [_verdict("approve")],
+        lambda command: "failed\n[exit code: 1]" if command == first else "passed",
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert len(reviewer.requests) == 1
+    assert state.stop == (Stop.APPROVED if approved else Stop.NEEDS_YOU)
+    assert state.paused_for_checks is not approved
+    assert state.checks_ok() is approved
+    assert not state.waived
