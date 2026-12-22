@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import time
@@ -170,26 +171,36 @@ class _Asked:
         )
 
 
+_PANELS = itertools.count()
+
+
 @pytest.fixture
 def panel(qapp, monkeypatch):
     import polyglot_ai.ui.panels.aws_panel as mod
 
     calls, refreshed = [], []
+    # Its own for each test: the refresh that follows the last test's
+    # snapshot can still be on its way, and must not count as this one's.
+    profile = f"work-{next(_PANELS)}"
 
     def run(argv, **kw):
         # Only this panel's calls. A listing still running on another
         # test's background thread lands here too, and made "nothing
         # runs" fail now and then on a busy machine.
-        if kw.get("profile") == "work":
+        if kw.get("profile") == profile:
             calls.append((argv, kw.get("profile"), kw.get("region")))
         return '{"DBSnapshot": {"DBSnapshotIdentifier": "before-upgrade", "Status": "creating"}}', 0
 
     monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
     monkeypatch.setattr(aws_cli, "run", run)
-    monkeypatch.setattr(mod, "fetch_overview", lambda p, r, on_part=None: refreshed.append(r) or {})
+    monkeypatch.setattr(
+        mod,
+        "fetch_overview",
+        lambda p, r, on_part=None: (refreshed.append(r) if p == profile else None) or {},
+    )
     monkeypatch.setattr(AwsPanel, "_FOLLOW_UP_REFRESH_MS", 0)
     widget = AwsPanel()
-    widget._profile, widget._region = "work", "eu-west-1"
+    widget._profile, widget._region = profile, "eu-west-1"
     widget.calls, widget.refreshed = calls, refreshed
     return widget
 
@@ -201,13 +212,16 @@ def test_snapshot_asks_for_a_name_then_confirms_then_runs(panel, monkeypatch):
     assert asked.offered[0].startswith("orders-db-manual-")
     (question,) = asked.confirmations
     assert (
-        "Create snapshot before-upgrade of RDS orders-db in eu-west-1 (profile work)?" in question
+        f"Create snapshot before-upgrade of RDS orders-db in eu-west-1 (profile {panel._profile})?"
+        in question
     )
     assert "billed as backup storage" in question
     assert "aws rds create-db-snapshot --db-instance-identifier orders-db" in question
 
     assert _pump_until(lambda: "creating" in panel._details.toPlainText())
-    assert panel.calls == [(snapshot_command(INSTANCE, "before-upgrade"), "work", "eu-west-1")]
+    assert panel.calls == [
+        (snapshot_command(INSTANCE, "before-upgrade"), panel._profile, "eu-west-1")
+    ]
     assert panel._details_title.text() == "SNAPSHOT — orders-db"
     assert _pump_until(lambda: panel.refreshed == ["eu-west-1"])
 
