@@ -28,6 +28,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.49" date="2026-12-23">
+      <description>
+        <p>You can send a follow-up message while the AI is working. It
+        waits above the message box, where you can edit or remove it, and
+        is read at the next step. In a review loop the builder reads it
+        before its next change.</p>
+        <p>A reply that stalls or breaks off no longer hangs, with any
+        provider. When it is safe to, Polyglot AI asks once more, and no
+        tool from an unfinished request is run. The status line also shows
+        which file is being written.</p>
+      </description>
+    </release>
     <release version="0.18.48" date="2026-12-23">
       <description>
         <p>The review loop no longer counts a test command that Polyglot AI
