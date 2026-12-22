@@ -23,6 +23,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.46" date="2026-12-22">
+      <description>
+        <p>The review loop is stricter about which check can replace
+        another. A lint run on fewer files no longer clears a failure
+        found on the whole project, and checks in different containers
+        or Compose files are kept apart.</p>
+        <p>It also pauses less often without a reason. Options that don't
+        change the result are ignored, the full Django test run covers
+        its narrower runs, and when a tool isn't installed, the same
+        kind of check passing in a container counts instead.</p>
+      </description>
+    </release>
     <release version="0.18.45" date="2026-12-22">
       <description>
         <p>The review loop no longer runs out of rounds on work the
