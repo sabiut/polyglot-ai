@@ -869,8 +869,8 @@ async def test_rejected_tool_pauses_and_skips_batch(qtbot, project, monkeypatch)
     "command,edit,expected",
     [
         ("pytest", False, Stop.APPROVED),
-        ("pytest", True, Stop.ROUND_CAP),
-        ("ruff format .", False, Stop.ROUND_CAP),
+        ("pytest", True, Stop.NEEDS_YOU),
+        ("ruff format .", False, Stop.NEEDS_YOU),
     ],
 )
 async def test_only_checks_against_final_files_count(
@@ -2199,6 +2199,26 @@ async def test_a_reply_is_kept_while_the_folder_is_still_unwritable(qtbot, proje
         ("CI=1", False),
         ("env", False),
         ("uv run server.py", False),
+        ("yamllint --list-files .", False),
+        ("python -m yamllint --list-files .", False),
+        ("shellcheck --list-optional", False),
+        ("tflint --init", False),
+        ("ansible-lint -L", False),
+        ("ansible-playbook --syntax-check --list-hosts site.yml", False),
+        ("terraform validate -help", False),
+        ("uv run pytest --co", False),
+        ("poetry run python -m pytest --collectonly", False),
+        ("npm test -- --listTests", False),
+        ("docker run -e PYTEST_ADDOPTS=--co ci pytest", False),
+        ("docker run --env=PYTEST_ADDOPTS=--co ci pytest", False),
+        ("docker compose exec --env PYTEST_ADDOPTS backend pytest", False),
+        ("podman run --env-file .env ci pytest", False),
+        ("docker compose run --env-file=.env ci pytest", False),
+        ("docker compose exec -e CI=1 backend uv run pytest", True),
+        ("docker run --env=CI=true ci env NODE_ENV=test npm test", True),
+        ("docker run ci env PYTEST_ADDOPTS=--co pytest", False),
+        ("uv run env MAKEFLAGS=-n make test", False),
+        ("docker exec web poetry run env PATH=bin pytest", False),
         # Starting, looking and changing things are not checks.
         ("docker compose up -d", False),
         ("docker compose ps", False),
@@ -4792,3 +4812,184 @@ async def test_builder_keeps_each_request_for_tiered_costs(qtbot, project):
         (60000, 500),
         (60000, 500),
     ]
+
+
+@pytest.mark.asyncio
+async def test_failed_test_survives_lint_in_the_next_builder_pass(qtbot, project, monkeypatch):
+    outputs = iter(["one failed\n[exit code: 1]", "lint passed", "tests passed"])
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "pytest"),
+            _say("Done."),
+            _run_command(3, "ruff check ."),
+            _say("Lint passed."),
+            _run_command(4, "pytest"),
+            _say("Done."),
+        ],
+        [_verdict("approve"), _verdict("approve")],
+        lambda _: next(outputs),
+    )
+    state = await _run(panel)
+    assert state.paused_for_checks and len(reviewer.requests) == 1
+    assert [(c["command"], c["passed"]) for c in state.checks] == [
+        ("pytest", False),
+        ("ruff check .", True),
+    ]
+    panel._input.setPlainText("Rerun the failed tests.")
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.stop == Stop.APPROVED and state.checks_ok() and not state.waived
+    assert len(state.checks) == 2 and len(reviewer.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_last_round_allows_checks_but_rechecks_edits_only_with_more_rounds(
+    qtbot, project, monkeypatch
+):
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _say("Done."),
+            _write(2, "src/upload.py", "edited\n"),
+            _run_command(3, "pytest"),
+            _say("Done."),
+        ],
+        [_verdict("approve"), _verdict("approve")],
+        lambda _: "passed",
+        max_rounds=1,
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.ROUND_CAP and state.checks_ok()
+    assert state.stopped_in == Phase.REVIEW and len(reviewer.requests) == 1
+    assert "Approve anyway" not in _buttons(panel)
+    before = len(builder.requests)
+    _buttons(panel)["One more round"].click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.stop == Stop.APPROVED and len(reviewer.requests) == 2
+    assert len(builder.requests) == before + 1  # draft only
+
+
+@pytest.mark.asyncio
+async def test_last_round_checks_can_pass_without_an_extra_review(qtbot, project, monkeypatch):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), _run_command(2, "pytest"), _say("Passed.")],
+        [_verdict("approve")],
+        lambda _: "passed",
+        max_rounds=1,
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and state.checks_ok()
+    assert state.round == len(reviewer.requests) == 1 and not state.waived
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason", ["blocked", "partial", "needs_input", "verification_failed", "rejected"]
+)
+async def test_interrupted_checks_cannot_be_waived(qtbot, project, monkeypatch, reason):
+    monkeypatch.setattr(chat_review_loop, "MAX_KEEP_GOING", 0)
+    step = _run_command(2, "ci/lint.sh") if reason == "rejected" else _say("STATUS: " + reason)
+    panel, _, _ = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), step],
+        [_verdict("approve")],
+        lambda _: pytest.fail("rejected command ran"),
+    )
+
+    async def reject(*args):
+        return False
+
+    monkeypatch.setattr(panel, "_request_tool_approval", reject)
+    state = await _run(panel)
+    assert state.waiting_for_user and state.stop == Stop.NEEDS_YOU
+    assert state.only_checks_left and state.pause_tree == state.last_tree
+    assert not LoopState.from_json(state.to_json()).paused_for_checks
+    assert "Approve anyway" not in _buttons(panel)
+    assert not chat_review_loop.resume_loop(panel, state, waive_checks=True)
+
+
+@pytest.mark.asyncio
+async def test_reopen_last_round_checks_pause_and_waive(qtbot, project, tmp_path, monkeypatch):
+    from polyglot_ai.core.database import Database
+
+    db = Database(tmp_path / "paused.db")
+    await db.init()
+    try:
+        panel, builder, reviewer = _checks_panel(
+            qtbot,
+            project,
+            monkeypatch,
+            [_say("Done."), _say("No checks here.")],
+            [_verdict("approve")],
+            lambda _: "",
+            max_rounds=1,
+        )
+        panel._db = db
+        state = await _run(panel)
+        assert state.paused_for_checks
+        raw = json.loads(state.to_json())
+        raw.pop("checks_pause")
+        assert not LoopState.from_json(json.dumps(raw)).paused_for_checks
+        other = _panel(qtbot, project, builder, reviewer)
+        other._db = db
+        other._current_conversation.id = panel._current_conversation.id
+        await chat_review_loop.restore(other, other._current_conversation.id)
+        assert other._saved_loop.paused_for_checks
+        _buttons(other)["Approve anyway"].click()
+        await asyncio.wait_for(other._workflow_task, timeout=20)
+        saved = LoopState.from_json(await db.get_review_loop(other._current_conversation.id))
+        assert saved.waived and saved.stop == Stop.APPROVED and not saved.checks_pause
+        assert len(reviewer.requests) == 1
+        assert "without passing checks" in chat_review_loop.end_notification(saved)[1]
+    finally:
+        await db.close()
+
+
+def test_missing_runner_on_retry_does_not_erase_a_real_failure():
+    from polyglot_ai.core.ai.models import Message
+
+    calls = [_shell(1, "pytest"), _shell(2, "pytest"), _shell(3, "make test")]
+    messages = [
+        Message(role="assistant", content=None, tool_calls=calls),
+        Message(role="tool", content="one failed\n[exit code: 1]", tool_call_id="t1"),
+        Message(
+            role="tool",
+            content="Error executing command: No such file\n[exit code: 1]",
+            tool_call_id="t2",
+        ),
+        Message(role="tool", content="passed", tool_call_id="t3"),
+    ]
+    checks = checks_run(messages)
+    assert [(c["command"], c["passed"]) for c in checks] == [("pytest", False), ("make test", True)]
+    assert "one failed" in checks[0]["output"]
+
+
+@pytest.mark.parametrize("by_builder", [True, False])
+def test_pr_body_discloses_only_the_current_snapshot_waiver(qtbot, project, by_builder):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    state = LoopState(
+        config=chat_review_loop.LoopConfig(),
+        task="fix",
+        builder_id=BUILDER,
+        reviewer_id=REVIEWER,
+        round=1,
+        last_tree="approved",
+        checks_waived="approved",
+    )
+    draft = ui.ship.Draft("subject", pr_body="Summary", by_builder=by_builder)
+    disclosure = "Accepted by the user without its checks passing."
+    assert ui.pr_body(panel, state, draft).count(disclosure) == 1
+    state.last_tree = "changed"
+    assert disclosure not in ui.pr_body(panel, state, draft)

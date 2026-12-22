@@ -383,6 +383,7 @@ def _state(**kw):
         status="parked", title="Style", id="F2", severity="low", parked_because="below the floor"
     )
     base = dict(
+        waived=False,
         task="/loop add a retry limit to uploads please, with tests and a clear error",
         ledger={"F1": finding, "F2": parked},
         round=2,
@@ -464,3 +465,12 @@ def test_pinned_push_does_not_publish_a_later_commit(repo, remote):
     ship.commit(repo, ["a.py"], "new head")
     ship.push(repo, "origin", "main", set_upstream=False, sha=sha)
     assert _git(remote, "rev-parse", "main") == sha
+
+
+@pytest.mark.parametrize("summary_only", [True, False])
+def test_pr_discloses_waiver_in_both_formats(summary_only):
+    state = _state(waived=True, checks_ok=lambda: False)
+    text = ship.review_section(state, {}, "pytest failed", summary_only=summary_only)
+    assert text.count("Accepted by the user without its checks passing.") == 1
+    assert "Checks passed." not in text
+    assert ("pytest failed" in text) is not summary_only

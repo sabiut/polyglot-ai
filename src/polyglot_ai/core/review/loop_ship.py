@@ -803,6 +803,8 @@ def review_section(state, names: dict[str, str], checks: str, *, summary_only: b
     else:
         outcome = f"Built by {builder} and approved by {reviewer} after {rounds}."
     lines = ["## Review", "", outcome]
+    if state.waived:
+        lines.extend(["", "Accepted by the user without its checks passing."])
     fixed = [f for f in state.ledger.values() if f.status == "fixed"]
     withdrawn = [f for f in state.ledger.values() if f.status == "withdrawn"]
     parked = [f for f in state.ledger.values() if f.status == "parked"]
@@ -814,14 +816,12 @@ def review_section(state, names: dict[str, str], checks: str, *, summary_only: b
                 "",
                 f"Findings: {len(fixed)} fixed, {len(withdrawn)} withdrawn, {len(parked)} parked.",
                 f"Unverified requirements: {unchecked}.",
-                "",
-                "Checks passed."
-                if state.checks_ok()
-                else "Accepted by the user without its checks passing."
-                if state.waived
-                else "No passing checks recorded.",
             ]
         )
+        if not state.waived:
+            lines.extend(
+                ["", "Checks passed." if state.checks_ok() else "No passing checks recorded."]
+            )
         return "\n".join(lines)
     if fixed:
         lines.append("")

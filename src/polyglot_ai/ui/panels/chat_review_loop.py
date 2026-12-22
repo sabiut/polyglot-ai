@@ -631,6 +631,7 @@ def resume_loop(
     else:
         state.phase = state.stopped_in or Phase.REVIEW.value
     if state.phase != Phase.DONE.value:
+        state.checks_pause = False
         state.stop, state.stop_detail = None, ""
     if refresh:
         state.pending_tree = ""
@@ -1037,10 +1038,13 @@ class ReviewLoop:
                 return
             while True:
                 self.ensure_active()
-                if state.round >= min(MAX_ROUNDS, state.config.max_rounds):
-                    state.finish(Stop.ROUND_CAP)
-                    return
+                at_cap = state.round >= min(MAX_ROUNDS, state.config.max_rounds)
                 if state.phase in (Phase.BUILD.value, Phase.FIX.value):
+                    if at_cap and not (
+                        state.phase == Phase.FIX.value and state.fix_reason == "checks"
+                    ):
+                        state.finish(Stop.ROUND_CAP)
+                        return
                     if (
                         state.audit
                         and state.round == 1
@@ -1075,6 +1079,9 @@ class ReviewLoop:
                     )
                     return
                 state.pending_tree = tree
+                if state.checks_waived != tree:
+                    state.checks_waived = ""
+                state.pause_tree = ""
                 changes = await self.tracker.changes(state.last_tree, tree)
                 cumulative = (
                     changes
@@ -1137,7 +1144,12 @@ class ReviewLoop:
                             else "the app recognised no test, lint, type check or build"
                         )
                         + ". Reply to have the builder try again, or click **Approve anyway**.",
+                        checks_pause=True,
                     )
+                    return
+                if at_cap:
+                    # Resume in REVIEW against this snapshot if another round is granted.
+                    state.finish(Stop.ROUND_CAP)
                     return
                 await self._save()
                 self.ensure_active()
@@ -1271,9 +1283,9 @@ class ReviewLoop:
         new = conversation.messages[start:]
         self._record_usage("build" if state.round == 0 else "fix", state.builder_id, new)
         found = checks_run(new, self.check_trees)
-        # Resuming the same phase (after Stop or a question): the checks
-        # it ran before still count, judged against their own snapshots.
-        state.checks = combine_checks([*state.checks, *found]) if resuming else found
+        # Checks belong to the whole loop. A new phase cannot clear an earlier
+        # failure, and old passes still have to match the final snapshot.
+        state.checks = combine_checks([*state.checks, *found])
         self.ensure_active()
         statuses = {}
         for msg in new:
@@ -2051,6 +2063,14 @@ def combine_checks(checks: list[dict]) -> list[dict]:
     latest: dict[str, dict] = {}
     for check in checks:
         key = check.get("identity") or check["command"]
+        previous = latest.get(key)
+        if (
+            check.get("runner_missing")
+            and previous
+            and not (previous.get("runner_missing") or previous.get("passed"))
+        ):
+            # A missing executable on retry cannot erase a real test failure.
+            continue
         latest.pop(key, None)
         latest[key] = check
     passed_kinds: set[tuple] = set()
@@ -2110,19 +2130,25 @@ _CONTAINER_FLAGS = frozenset(
 _CONTAINER_TOOLS = frozenset({"docker", "podman", "docker-compose", "podman-compose"})
 
 
-def _past_options(words: list[str], at: int) -> int | None:
+def _past_options(words: list[str], at: int, *, execution: bool = False) -> int | None:
     """The index after the options at ``at``; None if one isn't known."""
     while at < len(words) and words[at].startswith("-"):
-        option = words[at]
-        if option.startswith("--") and "=" in option:
-            option, at = option.split("=", 1)[0], at + 1
-            if option not in _CONTAINER_VALUE_OPTIONS:
+        option, sep, value = words[at].partition("=")
+        at += 1
+        if option in _CONTAINER_FLAGS and not sep:
+            continue
+        if option not in _CONTAINER_VALUE_OPTIONS:
+            return None
+        if not sep:
+            if at == len(words):
                 return None
-        elif option in _CONTAINER_VALUE_OPTIONS:
-            at += 2
-        elif option in _CONTAINER_FLAGS:
+            value = words[at]
             at += 1
-        else:
+        if option in ("-e", "--env") and _steers_check(value):
+            return None
+        # A run-time env file can supply arbitrary flags. Compose's global
+        # --env-file is a separate option used for config interpolation.
+        if execution and option == "--env-file":
             return None
     return at
 
@@ -2150,7 +2176,7 @@ def _container_command(argv: list[str]) -> tuple[str, list[str]]:
         return sub, words[at + 1 :]
     if sub not in ("exec", "run"):
         return "", []
-    at = _past_options(words, at + 1)
+    at = _past_options(words, at + 1, execution=True)
     # The service (or container, or image), then the command it runs.
     if at is None or at + 1 >= len(words):
         return "", []
@@ -2197,11 +2223,17 @@ _STEERING_VARIABLE = re.compile(
 )
 
 
+def _steers_check(assignment: str) -> bool:
+    # Container --env NAME also imports a value from the host.
+    name = assignment.partition("=")[0]
+    return not re.fullmatch(r"[A-Za-z_]\w*", name) or bool(_STEERING_VARIABLE.fullmatch(name))
+
+
 def _without_variables(argv: list[str]) -> list[str] | None:
     """``argv`` after ``env`` and ``NAME=value``; None if one of them steers the check."""
     words = argv[1:] if argv[0] == "env" else argv
-    while words and (found := re.match(r"([A-Za-z_]\w*)=", words[0])):
-        if _STEERING_VARIABLE.fullmatch(found[1]):
+    while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+        if _steers_check(words[0]):
             return None
         words = words[1:]
     return words or None
@@ -2229,6 +2261,8 @@ def _is_project_check(argv: list[str]) -> bool:
     if any(_points_outside_project(word) for word in argv):
         return False
     base, rest = PurePosixPath(argv[0]).name, argv[1:]
+    if base == "ansible-lint" and any(word in {"-L", "-T", "-P"} for word in rest):
+        return False
     if base in _CHECK_TOOLS:
         return bool(rest) or base in ("actionlint", "ansible-lint", "tflint")
     if base in _CHECK_SUBCOMMANDS:
@@ -2244,6 +2278,43 @@ def _is_project_check(argv: list[str]) -> bool:
         return bool(rest) and _is_check_script(rest[0])
     # With a folder, so that ``test -f x`` stays the shell's own test.
     return "/" in argv[0] and _is_check_script(argv[0])
+
+
+# Modes that can exit successfully without exercising the project.
+_NON_CHECK_FLAGS = frozenset(
+    {
+        "--help",
+        "--version",
+        "--dry-run",
+        "--collect-only",
+        "--collectonly",
+        "--co",
+        "-h",
+        "-V",
+        "-help",
+        "-version",
+        "--list-files",
+        "--list-optional",
+        "--list-hosts",
+        "--list-tasks",
+        "--list-tags",
+        "--list-rules",
+        "--list-profiles",
+        "--list-tests",
+        "--listTests",
+        "--list",
+        "--init",
+        "--print-config",
+        "--show-config",
+        "--showConfig",
+        "--show-settings",
+        "--show-files",
+        "--fixtures",
+        "--fixtures-per-test",
+        "--markers",
+        "--setup-plan",
+    }
+)
 
 
 def is_check(command: str) -> bool:
@@ -2272,10 +2343,7 @@ def is_check(command: str) -> bool:
         return False
     if not argv:
         return False
-    if any(
-        word.split("=", 1)[0] in {"--help", "--version", "--dry-run", "--collect-only", "-h", "-V"}
-        for word in argv
-    ):
+    if any(word.partition("=")[0] in _NON_CHECK_FLAGS for word in argv):
         return False
     plain = _without_variables(argv)
     if plain is None:
@@ -2685,6 +2753,8 @@ def end_notification(state: LoopState, reviewer: str = "") -> tuple[str, str, bo
     if stop == Stop.APPROVED and state.scoped_approval:
         title = "Approved for selected scope"
         body = f"Reviewer requested changes only for declined findings {state.rounds[-1].declined_only}."
+    if stop == Stop.APPROVED and state.waived:
+        body += " You accepted these files without passing checks."
     return title, body, stop == Stop.APPROVED
 
 

@@ -335,6 +335,8 @@ class LoopState:
     answers_reviewed: int = 0
     #: The snapshot the user accepted although its checks don't count as passed.
     checks_waived: str = ""
+    #: Only a completed checks pass may offer a waiver, never a blocked builder.
+    checks_pause: bool = False
 
     @property
     def only_checks_left(self) -> bool:
@@ -356,7 +358,8 @@ class LoopState:
     def paused_for_checks(self) -> bool:
         """Paused on the approved files, with only their checks missing."""
         return (
-            self.stop == Stop.NEEDS_YOU
+            self.checks_pause
+            and self.stop == Stop.NEEDS_YOU
             and self.waiting_for_user
             and self.fix_reason == "checks"
             and self.only_checks_left
@@ -393,7 +396,8 @@ class LoopState:
     def converged(self) -> bool:
         return self.stop == Stop.APPROVED
 
-    def finish(self, stop: Stop, detail: str = "") -> None:
+    def finish(self, stop: Stop, detail: str = "", *, checks_pause: bool = False) -> None:
+        self.checks_pause = checks_pause
         if self.phase != Phase.DONE.value:
             self.stopped_in = self.phase
         self.stop = stop.value
@@ -464,6 +468,7 @@ class LoopState:
             "shipped",
             "answers_reviewed",
             "checks_waived",
+            "checks_pause",
         ):
             if name in data:
                 setattr(state, name, _checked(name, data[name], getattr(state, name)))
@@ -1512,8 +1517,7 @@ def decide_after_review(state: LoopState) -> tuple[str, str]:
                 )
             return "done", Stop.FAILED
         if state.config.require_checks and not state.checks_ok():
-            if state.round >= state.config.max_rounds:
-                return "done", Stop.ROUND_CAP
+            # Running checks on already approved files costs no review round.
             return "fix", "checks"
         return "done", Stop.APPROVED
     if state.reopened:

@@ -219,10 +219,10 @@ def test_checks_are_not_needed_when_the_setting_is_off():
     assert _review(state, verdict="approve") == ("done", Stop.APPROVED)
 
 
-def test_missing_checks_on_the_last_round_stop_at_the_cap():
+def test_missing_checks_on_the_last_round_get_a_checks_only_pass():
     state = _state(max_rounds=1)
     state.checks = []
-    assert _review(state, verdict="approve") == ("done", Stop.ROUND_CAP)
+    assert _review(state, verdict="approve") == ("fix", "checks")
 
 
 def test_the_round_cap_with_findings_open():
