@@ -521,12 +521,13 @@ def _valid_check(item):
         isinstance(item, dict)
         and isinstance(item.get("command"), str)
         and all(
-            isinstance(item.get(k, ""), str) for k in ("identity", "directory_id", "kind", "output")
+            isinstance(item.get(k, ""), str)
+            for k in ("identity", "directory_id", "kind", "output", "tool", "service")
         )
         and (item.get("tree") is None or isinstance(item["tree"], str))
         and all(
             isinstance(item.get(k, False), bool)
-            for k in ("passed", "runner_missing", "changed_files")
+            for k in ("passed", "runner_missing", "changed_files", "earlier")
         )
         and type(item.get("exit", "")) in (int, str)
     )

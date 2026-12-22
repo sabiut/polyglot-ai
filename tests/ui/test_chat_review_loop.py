@@ -4993,3 +4993,116 @@ def test_pr_body_discloses_only_the_current_snapshot_waiver(qtbot, project, by_b
     assert ui.pr_body(panel, state, draft).count(disclosure) == 1
     state.last_tree = "changed"
     assert disclosure not in ui.pr_body(panel, state, draft)
+
+
+@pytest.mark.parametrize(
+    ("command", "tool", "kind", "service"),
+    [
+        ("pytest -q tests/a.py", "pytest test", "test", ""),
+        (".venv/bin/python -m pytest", "pytest test", "test", ""),
+        ("ruff check tests", "ruff", "lint/type", ""),
+        ("uv run ruff check .", "ruff", "lint/type", ""),
+        ("npm run typecheck", "npm typecheck", "lint/type", ""),
+        ("npm run build", "npm run build", "build", ""),
+        ("CI=1 npm test", "npm test", "test", ""),
+        ("make lint", "make lint", "lint/type", ""),
+        ("./gradlew check", "gradlew check", "test", ""),
+        ("node --test", "node test", "test", ""),
+        ("npx next build", "next build", "build", ""),
+        ("python manage.py test", "manage.py test", "test", ""),
+        ("python manage.py check", "manage.py check", "lint/type", ""),
+        ("bash ci/lint.sh", "ci/lint.sh lint", "lint/type", ""),
+        ("shellcheck ci/run-tests.sh", "shellcheck", "lint/type", ""),
+        ("docker compose exec -T backend pytest", "pytest test", "test", "backend"),
+        ("docker run --rm img:latest ci/lint.sh", "ci/lint.sh lint", "lint/type", "img:latest"),
+        ("docker compose --env-file x config --quiet", "container config", "lint/type", ""),
+        ("docker compose -f dev.yml config", "container config dev.yml", "lint/type", ""),
+        ("docker compose build web", "container build web", "build", ""),
+    ],
+)
+def test_a_check_is_described_by_the_tool_that_does_it(command, tool, kind, service):
+    assert chat_review_loop.is_check(command)
+    assert chat_review_loop._describe_check(command) == (tool, kind, service)
+
+
+@pytest.mark.parametrize(
+    ("failed", "passed", "kept"),
+    [
+        ("docker compose config", "docker compose --env-file .env.example config", False),
+        ("ruff check .", "ruff check src", False),
+        ("ruff check .", "mypy src", True),
+        ("npm run lint", "npm run typecheck", True),
+        ("docker compose build web", "docker compose build api", True),
+        ("docker compose -f a.yml config", "docker compose -f b.yml config", True),
+        ("docker compose exec api ruff check .", "docker compose exec web ruff check .", True),
+        # A failed test is only ever settled by the same command.
+        ("pytest", "pytest tests/a.py", True),
+        ("pytest tests/a.py", "pytest", True),
+    ],
+)
+def test_what_can_replace_a_failed_check(failed, passed, kept):
+    from polyglot_ai.core.ai.models import Message
+
+    messages = [
+        Message(role="assistant", content=None, tool_calls=[_shell(1, failed), _shell(2, passed)]),
+        Message(role="tool", content="no\n[exit code: 1]", tool_call_id="t1"),
+        Message(role="tool", content="ok", tool_call_id="t2"),
+    ]
+    commands = [c["command"] for c in checks_run(messages)]
+    assert commands == ([failed, passed] if kept else [passed])
+
+
+def test_a_later_failure_is_not_replaced_by_an_earlier_pass():
+    from polyglot_ai.core.ai.models import Message
+
+    calls = [_shell(1, "ruff check src"), _shell(2, "ruff check .")]
+    messages = [
+        Message(role="assistant", content=None, tool_calls=calls),
+        Message(role="tool", content="ok", tool_call_id="t1"),
+        Message(role="tool", content="no\n[exit code: 1]", tool_call_id="t2"),
+    ]
+    assert [c["passed"] for c in checks_run(messages)] == [True, False]
+
+
+def test_only_older_passes_give_way_to_a_check_on_the_final_files():
+    def check(name, tree, kind="test", service="", passed=True, earlier=True):
+        return dict(command=name, directory_id="d", tree=tree, kind=kind, service=service,
+                    passed=passed, earlier=earlier)  # fmt: skip
+
+    checks = [
+        check("old pass", "old"),
+        check("old failure", "old", passed=False),
+        check("old lint", "old", kind="lint/type"),
+        check("other container", "old", service="api"),
+        check("this round, before an edit", "old", earlier=False),
+        check("final", "new", earlier=False),
+    ]
+    kept = [c["command"] for c in chat_review_loop.settle_checks(checks, "new")]
+    assert kept == [c["command"] for c in checks[1:]]
+    assert chat_review_loop.settle_checks(checks[:3], "new") == checks[:3]
+
+
+@pytest.mark.asyncio
+async def test_a_fix_round_need_not_repeat_every_earlier_command(qtbot, project, monkeypatch):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "pytest tests/test_upload.py"),
+            _run_command(3, "pytest"),
+            _say("Done."),
+            _write(4, "src/upload.py", "retries = 5\n"),
+            _run_command(5, "pytest"),
+            _say("F1: fixed - capped\nSTATUS: completed"),
+        ],
+        [
+            _verdict(findings=[FINDING]),
+            _verdict("approve", previous=[{"id": "F1", "status": "fixed"}]),
+        ],
+        lambda _: "passed",
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and state.round == len(reviewer.requests) == 2
+    assert [c["command"] for c in state.checks] == ["pytest"]
+    assert LoopState.from_json(state.to_json()).checks_ok()

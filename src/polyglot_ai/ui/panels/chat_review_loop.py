@@ -1079,6 +1079,7 @@ class ReviewLoop:
                     )
                     return
                 state.pending_tree = tree
+                state.checks = settle_checks(state.checks, tree)
                 if state.checks_waived != tree:
                     state.checks_waived = ""
                 state.pause_tree = ""
@@ -1283,8 +1284,11 @@ class ReviewLoop:
         new = conversation.messages[start:]
         self._record_usage("build" if state.round == 0 else "fix", state.builder_id, new)
         found = checks_run(new, self.check_trees)
-        # Checks belong to the whole loop. A new phase cannot clear an earlier
-        # failure, and old passes still have to match the final snapshot.
+        # Checks belong to the whole loop: a new phase cannot clear an earlier
+        # failure. What it leaves of older passes is settled against the
+        # final snapshot (``settle_checks``).
+        if not resuming:
+            state.checks = [{**check, "earlier": True} for check in state.checks]
         state.checks = combine_checks([*state.checks, *found])
         self.ensure_active()
         statuses = {}
@@ -2057,8 +2061,11 @@ def combine_checks(checks: list[dict]) -> list[dict]:
     """The latest run of each check, with runners that never started dropped.
 
     A command that couldn't start (no ``python``, no pytest) is replaced
-    by a later passing check of its kind. A real failure stays until that
-    same command passes.
+    by a later passing check of its kind. A failed test stays until that
+    same command passes. A failed lint, build or config check can also be
+    replaced by a later pass of the same tool in the same place: the
+    command itself is often what was wrong (``docker compose config``
+    without the ``--env-file`` the project needs).
     """
     latest: dict[str, dict] = {}
     for check in checks:
@@ -2074,15 +2081,47 @@ def combine_checks(checks: list[dict]) -> list[dict]:
         latest.pop(key, None)
         latest[key] = check
     passed_kinds: set[tuple] = set()
+    passed_tools: set[tuple] = set()
     kept = []
     for check in reversed(list(latest.values())):
         scope = (check.get("directory_id"), check.get("kind"))
         if check.get("runner_missing") and scope in passed_kinds:
             continue
+        tool = (check.get("directory_id"), check.get("service"), check.get("tool"))
         if check.get("passed"):
             passed_kinds.add(scope)
+            passed_tools.add(tool)
+        elif (
+            check.get("tool")
+            and check.get("kind") != "test"
+            and not check.get("changed_files")
+            and tool in passed_tools
+        ):
+            continue
         kept.append(check)
     return kept[::-1]
+
+
+def settle_checks(checks: list[dict], tree: str) -> list[dict]:
+    """``checks`` without older passes that a newer check has taken over from.
+
+    A fix round reruns the suite, not every command of the round before.
+    A pass from an earlier builder phase that wasn't rerun is dropped when
+    a check of its kind, in the same folder and container, passes on
+    ``tree``. Failures are never dropped here.
+    """
+
+    def scope(check: dict) -> tuple:
+        return check.get("directory_id"), check.get("service"), check.get("kind")
+
+    current = {scope(c) for c in checks if c.get("passed") and c.get("tree") == tree}
+    return [
+        c
+        for c in checks
+        if not (
+            c.get("earlier") and c.get("passed") and c.get("tree") != tree and scope(c) in current
+        )
+    ]
 
 
 #: Options of ``docker compose``, ``exec`` and ``run`` that take a value.
@@ -2390,6 +2429,78 @@ def is_check(command: str) -> bool:
     return _is_project_check(argv)
 
 
+_TEST_TOOLS = frozenset({"pytest", "unittest", "jest", "vitest", "rspec", "bats"})
+_TARGET_TOOLS = frozenset({"make", "rake", "mvn", "gradle", "gradlew"})
+_SUBCOMMAND_TOOLS = frozenset({"cargo", "go", "dotnet", "composer", "next", "manage.py"})
+_SCRIPT_TOOLS = frozenset({"npm", "pnpm", "yarn", "bun"})
+
+
+def _describe_check(command: str) -> tuple[str, str, str]:
+    """``(tool, kind, service)`` of a command ``is_check`` accepted.
+
+    Read from the tool that does the checking, not from the whole line:
+    ``ruff check tests`` is a lint and must not stand in for the tests.
+    ``service`` is the container it ran in, if any.
+    """
+    import shlex
+    from pathlib import PurePosixPath
+
+    service = ""
+    argv = _without_variables(shlex.split(command)) or [""]
+    while True:
+        sub, inner = _container_command(argv)
+        if sub in ("config", "build"):
+            at = argv.index(sub)
+            files = [
+                word.partition("=")[2] or argv[i + 1]
+                for i, word in enumerate(argv[:at])
+                if word.partition("=")[0] in ("-f", "--file")
+            ]
+            # Building one service says nothing about another.
+            what = inner if sub == "build" else []
+            tool = " ".join(["container", sub, *files, *what])
+            return tool, "build" if sub == "build" else "lint/type", service
+        base, rest = PurePosixPath(argv[0]).name, argv[1:]
+        if inner:
+            service, argv = argv[-len(inner) - 1], inner
+        elif base == "npx" and rest:
+            argv = [w for w in rest if w not in ("--no-install", "--yes", "-y", "--no")]
+        elif base in _ENVIRONMENT_RUNNERS and rest[:1] == [_ENVIRONMENT_RUNNERS[base]]:
+            argv = rest[1:]
+        elif re.fullmatch(r"python[\d.]*", base) and rest:
+            argv = rest[1:] if rest[0] == "-m" else rest
+        elif base in _SHELLS and rest and rest[0] != "-n":
+            argv = rest
+        else:
+            break
+        argv = _without_variables(argv) or [""]
+    words = [word for word in rest if not word.startswith("-")]
+    if base in _SCRIPT_TOOLS:
+        words = words[1:2] if words[:1] in (["run"], ["run-script"]) else words[:1]
+        what = "test" if words == ["t"] else " ".join(words)
+    elif base in _TARGET_TOOLS:
+        what = " ".join(words)
+    elif base in _SUBCOMMAND_TOOLS or base in _CHECK_SUBCOMMANDS:
+        what = " ".join(words[:1])
+    elif base in _TEST_TOOLS or (base == "node" and "--test" in rest):
+        what = "test"
+    elif _is_check_script(argv[0]) and base not in _CHECK_TOOLS:
+        what, base = PurePosixPath(base).stem, argv[0]
+    else:
+        what = ""
+    runs_tests = re.search(r"test|spec", what) or (
+        base in ("mvn", "gradle", "gradlew") and re.search(r"check|verify", what)
+    )
+    if runs_tests:
+        kind = "test"
+    elif re.search(r"build|compile", what):
+        # Which target was built matters as much as what built it.
+        kind, what = "build", " ".join(rest)
+    else:
+        kind = "lint/type"
+    return f"{base} {what}".strip(), kind, service
+
+
 def check_command(call):
     if not call or call.function_name != "shell_exec":
         return ""
@@ -2448,6 +2559,7 @@ def checks_run(messages, trees=None) -> list[dict]:
             label = label[:119] + "…" + label[-80:]
         if directory != ".":
             label = f"[{redact_secrets_in_content(directory)[:100]}] {label}"
+        tool, kind, service = _describe_check(command)
         checks.append(
             {
                 "identity": identity,
@@ -2455,11 +2567,9 @@ def checks_run(messages, trees=None) -> list[dict]:
                 "command": label,
                 "output": redact_secrets_in_content(output)[-300:].replace("\n", " "),
                 "tree": (trees or {}).get(call.id),
-                "kind": "test"
-                if "test" in command
-                else "build"
-                if "build" in command
-                else "lint/type",
+                "kind": kind,
+                "tool": hashlib.sha256(tool.encode()).hexdigest(),
+                "service": hashlib.sha256(service.encode()).hexdigest() if service else "",
                 "exit": int(code[1]) if code else "unknown" if failed else 0,
                 "passed": not failed and (trees is None or call.id in trees),
                 "changed_files": not failed and trees is not None and call.id not in trees,
