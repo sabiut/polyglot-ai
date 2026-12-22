@@ -23,6 +23,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.47" date="2026-12-22">
+      <description>
+        <p>The review loop now plans how to verify the result and shows
+        how far it got, from code reviewed to fully validated. New options
+        can require working features or evidence for each requirement, and
+        fix simple low-severity findings.</p>
+        <p>After an approval you can run verification again or fix the
+        remaining findings. The report folds its details away and shows
+        how many tokens came from the cache.</p>
+      </description>
+    </release>
     <release version="0.18.46" date="2026-12-22">
       <description>
         <p>The review loop is stricter about which check can replace
