@@ -357,6 +357,14 @@ folder is writable and whether a container or shared volume mounted it
 read-only. Ask the owner for access or open a writable copy. Avoid changing
 ownership across a shared project.
 
+If the folder moved or a link broke, reopen the project. If the app can't
+reach the folder, check that you can traverse its parent directories.
+For a folder you own, the app may suggest granting write and search access.
+For an empty folder owned by `root` under your home directory, it may
+suggest changing ownership of that folder alone. Check the full path first,
+especially if you opened a symbolic link. Never apply ownership changes to
+a shared folder or a container's data.
+
 The review loop checks access before sending the task. If you're replying
 to a paused loop, your reply stays in the message box until you can retry.
 

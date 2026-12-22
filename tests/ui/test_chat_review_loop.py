@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1746,8 +1747,178 @@ def test_a_folder_you_cant_write_to_is_noticed(tmp_path):
         folder.chmod(0o755)
 
     assert "**my project**" in problem and "can't create or change files" in problem
+    # It is the user's own: permissions are the cause, and sudo isn't needed.
+    assert f"chmod u+wx '{folder.resolve()}'" in problem
     assert "chown" not in problem and "sudo" not in problem
-    assert "read-only" in problem and "writable copy" in problem
+
+
+@pytest.fixture
+def not_yours(tmp_path, monkeypatch):
+    """An unwritable folder in the user's home; call it with the owner's id."""
+    if sys.platform == "win32":
+        pytest.skip("folders have no owner id")
+    home = tmp_path / "home"
+    folder = home / "my project"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(chat_review_loop.Path, "home", lambda: home)
+    monkeypatch.setattr(chat_review_loop.os, "access", lambda *a: False)
+    monkeypatch.setattr(chat_review_loop.os, "getuid", lambda: 1000)
+    monkeypatch.setattr(chat_review_loop.os, "getgid", lambda: 1000)
+
+    def owned_by(uid):
+        monkeypatch.setattr(chat_review_loop, "_owner_uid", lambda _folder: uid)
+        return folder
+
+    return owned_by
+
+
+def test_an_empty_folder_of_roots_comes_with_the_command_to_take_it_over(not_yours):
+    folder = not_yours(0)
+
+    problem = chat_review_loop.unwritable_project(folder)
+
+    assert "belongs to **root**" in problem
+    # Whole path and numeric ids: right in a root shell too, where ``~``
+    # and ``$USER`` mean root's.
+    assert f"```bash\nsudo chown 1000:1000 '{folder.resolve()}'\n```" in problem
+
+
+def test_a_folder_of_roots_with_files_in_it_comes_with_a_warning(not_yours):
+    folder = not_yours(0)
+    (folder / "docker-compose.yml").touch()
+
+    problem = chat_review_loop.unwritable_project(folder)
+
+    assert "chown" not in problem
+    assert "container-managed" in problem and "ask the owner" in problem
+
+
+@pytest.mark.parametrize("reason", ["unreadable", "mount", "unknown_volume"])
+def test_uncertain_root_folder_never_suggests_ownership_change(not_yours, monkeypatch, reason):
+    folder = not_yours(0)
+    if reason == "unreadable":
+
+        def denied(self):
+            raise PermissionError
+
+        monkeypatch.setattr(type(folder), "iterdir", denied)
+    elif reason == "mount":
+        monkeypatch.setattr(type(folder), "is_mount", lambda self: True)
+    else:
+        monkeypatch.setattr(chat_review_loop, "_on_read_only_volume", lambda path: None)
+    problem = chat_review_loop.unwritable_project(folder)
+    assert "writable copy" in problem and "chown" not in problem
+
+
+@pytest.mark.parametrize("outside", [True, False])
+def test_permission_advice_uses_resolved_link_target(not_yours, tmp_path, outside):
+    folder = not_yours(0)
+    link = folder.parent / "alias"
+    if outside:
+        folder = tmp_path / "outside"
+        folder.mkdir()
+    link.symlink_to(folder, target_is_directory=True)
+    problem = chat_review_loop.unwritable_project(link)
+    if outside:
+        assert "chown" not in problem
+    else:
+        assert f"sudo chown 1000:1000 '{folder.resolve()}'" in problem
+        assert str(link) not in problem
+
+
+def test_permission_command_preserves_quotes_and_markdown_as_one_path(not_yours):
+    from polyglot_ai.ui.panels.chat_markdown import ChatMarkdown
+
+    folder = not_yours(0).with_name("Sam's **[notes](https:example.org)** `x`")
+    folder.mkdir()
+    renderer = ChatMarkdown()
+    html = renderer.render(chat_review_loop.unwritable_project(folder))
+    assert "**[notes](https:example.org)** `x`" in html.split("</p>", 1)[0]
+    copies = [code for action, _, _, code in renderer.snippets.values() if action == "Copy"]
+    assert len(copies) == 1
+    assert shlex.split(copies[0]) == ["sudo", "chown", "1000:1000", str(folder.resolve())]
+
+
+@pytest.mark.parametrize(
+    "name", ["hello\n```bash\nexample\n```\nend", "dir\rname", "path\u202etest"]
+)
+def test_nonprinting_path_cannot_create_chat_snippets(not_yours, name):
+    from polyglot_ai.ui.panels.chat_markdown import ChatMarkdown
+
+    folder = not_yours(0).with_name(name)
+    folder.mkdir()
+    renderer = ChatMarkdown()
+    problem = chat_review_loop.unwritable_project(folder)
+    renderer.render(problem)
+    assert name not in problem
+    assert "sudo" not in problem and not renderer.snippets
+
+
+def test_broken_and_circular_project_links_give_no_commands(not_yours):
+    folder = not_yours(0)
+    broken = folder.parent / "broken"
+    broken.symlink_to(folder / "missing", target_is_directory=True)
+    cycle = folder.parent / "cycle"
+    cycle.symlink_to(cycle, target_is_directory=True)
+    for link in (broken, cycle):
+        problem = chat_review_loop.unwritable_project(link)
+        assert "link" in problem and "chown" not in problem and "chmod" not in problem
+
+
+def test_missing_and_replaced_project_paths(tmp_path):
+    folder = tmp_path / "old"
+    folder.mkdir()
+    folder.rmdir()
+    assert "missing" in chat_review_loop.unwritable_project(folder)
+    folder.touch()
+    folder.chmod(0o755)
+    assert "no longer a directory" in chat_review_loop.unwritable_project(folder)
+    assert "file" in chat_review_loop.unwritable_project(folder / "nested")
+
+
+def test_inaccessible_parent_never_suggests_changing_the_project(tmp_path, monkeypatch):
+    def denied(self, *, strict):
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tmp_path), "resolve", denied)
+        problem = chat_review_loop.unwritable_project(tmp_path / "project")
+    assert "parent folders" in problem and "chmod" not in problem and "chown" not in problem
+
+
+def test_owner_with_write_and_search_permissions_gets_no_chmod(not_yours):
+    folder = not_yours(1000)
+    folder.chmod(0o700)
+    problem = chat_review_loop.unwritable_project(folder)
+    assert "access controls" in problem and "chmod" not in problem and "chown" not in problem
+
+
+def test_another_users_folder_is_not_offered_for_taking_over(not_yours):
+    """A shared project or a container's volume belongs to somebody on purpose."""
+    problem = chat_review_loop.unwritable_project(not_yours(987654))
+
+    assert "belongs to **user 987654**" in problem
+    assert "ask the owner" in problem and "writable copy" in problem
+    assert "chown" not in problem
+
+
+def test_a_folder_of_roots_outside_home_is_not_offered_for_taking_over(
+    not_yours, tmp_path, monkeypatch
+):
+    folder = not_yours(0)
+    monkeypatch.setattr(chat_review_loop.Path, "home", lambda: tmp_path / "elsewhere")
+
+    problem = chat_review_loop.unwritable_project(folder)
+
+    assert "belongs to **root**" in problem and "chown" not in problem
+
+
+def test_a_read_only_volume_is_named_as_the_cause(not_yours, monkeypatch):
+    monkeypatch.setattr(chat_review_loop, "_on_read_only_volume", lambda _folder: True)
+
+    problem = chat_review_loop.unwritable_project(not_yours(0))
+
+    assert "read-only volume" in problem and "chown" not in problem
 
 
 def test_a_loop_doesnt_start_in_a_folder_it_cant_write_to(qtbot, project, monkeypatch):

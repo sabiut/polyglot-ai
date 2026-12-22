@@ -23,8 +23,11 @@ import hashlib
 import json
 from dataclasses import asdict
 import logging
+import os
 from pathlib import Path
 import re
+import shlex
+import stat
 import subprocess
 import uuid
 from typing import TYPE_CHECKING
@@ -430,21 +433,111 @@ def set_as_project(panel: "ChatPanel", folder: Path) -> bool:
     return bool(root) and Path(root).resolve() == Path(folder).resolve()
 
 
+def _owner_uid(info: os.stat_result) -> int | None:
+    return info.st_uid if hasattr(os, "getuid") else None
+
+
+def _on_read_only_volume(folder: Path) -> bool | None:
+    try:
+        return bool(os.statvfs(folder).f_flag & os.ST_RDONLY)
+    except (AttributeError, OSError):
+        return None
+
+
+def _account_name(uid: int) -> str:
+    if uid == 0:
+        return "root"
+    import pwd
+
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, OSError):
+        return f"user {uid}"
+
+
+def _empty_private_candidate(folder: Path) -> bool:
+    """Only offer ownership advice for an inspectable, empty folder under home."""
+    try:
+        return (
+            Path.home().resolve(strict=True) in folder.parents
+            and not folder.is_mount()
+            and next(folder.iterdir(), None) is None
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
+def _diagnostic_label(name: str) -> str:
+    # This is Markdown prose. Code blocks have separate shell quoting below.
+    if not name.isprintable():
+        return "(name contains nonprinting characters)"
+    return "**" + re.sub(r"([\\`*_{}\[\]()<>!|~&])", r"\\\1", name) + "**"
+
+
 def unwritable_project(root) -> str:
-    """Explain missing directory access without assuming an ownership problem.
-
-    Checked before anything is sent. A project folder that belongs to
-    another user (made with ``sudo``, or by a container) let the builder
-    plan the whole task, then fail every write, and only then say so.
-    """
-    import os
-
-    folder = Path(root)
+    """Check the actual project directory before sending a review-loop request."""
+    original = Path(root)
+    try:
+        folder = original.resolve(strict=True)
+        info = folder.stat()
+    except FileNotFoundError:
+        return "The project folder is missing or its link is broken. Reopen an existing project."
+    except NotADirectoryError:
+        return "Part of the project path is a file. Reopen the project folder."
+    except PermissionError:
+        return (
+            "Can't reach the project folder. Check access to its parent folders "
+            "or ask the owner for access, then retry."
+        )
+    except (OSError, RuntimeError):
+        return "Can't resolve the project path. Check its links and mount, then reopen the folder."
+    if not stat.S_ISDIR(info.st_mode):
+        return "The project path is no longer a directory. Reopen the project folder."
     if os.access(folder, os.W_OK | os.X_OK):
         return ""
+
+    problem = "You can't create or change files in the project folder, " + _diagnostic_label(
+        original.name or str(original)
+    )
+    read_only = _on_read_only_volume(folder)
+    if read_only:
+        return (
+            f"{problem}: it is on a read-only volume. Mount the volume with write access "
+            "or open a writable copy. Then send your message again."
+        )
+
+    owner = _owner_uid(info)
+    # Never put control characters into a Markdown fence or suggest a command
+    # when we could not establish the mount's write status.
+    safe_path = str(original).isprintable() and str(folder).isprintable()
+    if owner is not None and read_only is False and safe_path:
+        target = shlex.quote(str(folder))
+        owner_wx = stat.S_IWUSR | stat.S_IXUSR
+        if owner == os.getuid() and info.st_mode & owner_wx != owner_wx:
+            return (
+                f"{problem}. Your owner permissions lack write or directory search access. "
+                "To grant both on this folder only, run this in a terminal:\n\n"
+                f"```bash\nchmod u+wx {target}\n```\n\n"
+                "Then send your message again."
+            )
+        if (
+            owner == 0
+            and os.getuid() != 0
+            and info.st_mode & owner_wx == owner_wx
+            and _empty_private_candidate(folder)
+        ):
+            return (
+                f"{problem}. It belongs to **root**. Only if this empty folder is yours "
+                "and is neither shared nor managed by a container, you can change ownership "
+                "of the folder alone in a terminal:\n\n"
+                f"```bash\nsudo chown {os.getuid()}:{os.getgid()} {target}\n```\n\n"
+                "Then send your message again."
+            )
+    whose = (
+        f" It belongs to {_diagnostic_label(_account_name(owner))}." if owner is not None else ""
+    )
     return (
-        f"You can't create or change files in the project folder, **{folder.name}**. "
-        "Check the folder permissions and whether the volume is read-only. "
+        f"{problem}.{whose} Check the folder permissions, access controls and mount settings. "
         "For a shared or container-managed project, ask the owner for write access "
         "or open a writable copy. Then send your message again."
     )
