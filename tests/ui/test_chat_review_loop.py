@@ -6124,3 +6124,28 @@ def test_legacy_output_only_runner_flag_cannot_erase_a_test():
     other = checks_run(_command_result("pytest tests/ui", "1 passed"), {"check": "final"})
     restored.checks = chat_review_loop.combine_checks([*restored.checks, *other])
     assert not restored.checks_ok() and len(restored.checks) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails_first", [False, True])
+async def test_a_real_refusal_reaches_the_loop(qtbot, project, monkeypatch, fails_first):
+    """Through the real tools and sandbox: a stand-in terminal hid a lost marker."""
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    (project / "test_ok.py").write_text("def test_ok(): assert True\n")
+    (project / "test_bad.py").write_text("def test_bad(): assert False\n")
+    first = "pytest -p no:cacheprovider test_bad.py" if fails_first else "pytest -rf test_ok.py"
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "q\n"),
+            _run_command(2, first),
+            _say("Done."),
+            _run_command(3, "pytest -p no:cacheprovider test_ok.py"),
+            _say("Passes."),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer, require_checks=True)
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.stop == (Stop.NEEDS_YOU if fails_first else Stop.APPROVED), state.stop_detail

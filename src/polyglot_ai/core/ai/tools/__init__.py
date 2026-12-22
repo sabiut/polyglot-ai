@@ -592,10 +592,15 @@ class ToolRegistry:
         git_show_file, git_diff, aws_cli and others didn't), so one
         forgotten call site leaked credentials to the provider.
         """
+        from polyglot_ai.core.sandbox import SandboxBlocked
         from polyglot_ai.core.security import redact_secrets_in_content
 
         result = await self._execute_unredacted(tool_name, arguments)
-        return redact_secrets_in_content(result) if isinstance(result, str) else result
+        if not isinstance(result, str):
+            return result
+        redacted = redact_secrets_in_content(result)
+        # Redaction returns plain text; the review loop needs to know it never ran.
+        return SandboxBlocked(redacted) if isinstance(result, SandboxBlocked) else redacted
 
     async def _execute_unredacted(self, tool_name: str, arguments: str) -> str:
         # Reject oversized payloads
