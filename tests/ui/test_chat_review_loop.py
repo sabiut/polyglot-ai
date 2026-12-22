@@ -6131,6 +6131,8 @@ def test_legacy_output_only_runner_flag_cannot_erase_a_test():
 async def test_a_real_refusal_reaches_the_loop(qtbot, project, monkeypatch, fails_first):
     """Through the real tools and sandbox: a stand-in terminal hid a lost marker."""
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    # Python writes these when it runs the tests; unignored, they are edits to review.
+    (project / ".gitignore").write_text("__pycache__/\n")
     (project / "test_ok.py").write_text("def test_ok(): assert True\n")
     (project / "test_bad.py").write_text("def test_bad(): assert False\n")
     first = "pytest -p no:cacheprovider test_bad.py" if fails_first else "pytest -rf test_ok.py"
