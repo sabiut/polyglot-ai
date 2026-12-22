@@ -27,10 +27,10 @@
       <description>
         <p>When the review loop can't start because the project folder
         isn't writable, the message now says why: who the folder
-        belongs to, its permissions, or a read-only volume. For a
-        folder in your home that belongs to root, or one of your own
-        with the wrong permissions, it gives the command that fixes
-        it.</p>
+        belongs to, its permissions, a read-only volume, or a missing
+        folder. For an empty folder in your home that belongs to root,
+        or one of your own with the wrong permissions, it gives the
+        command that fixes it.</p>
       </description>
     </release>
     <release version="0.18.43" date="2026-12-22">
