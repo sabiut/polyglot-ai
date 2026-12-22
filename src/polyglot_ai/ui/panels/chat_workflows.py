@@ -23,6 +23,8 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
+from polyglot_ai.ui.panels import chat_queue
+
 if TYPE_CHECKING:
     from polyglot_ai.ui.panels.chat_panel import ChatPanel
 
@@ -360,6 +362,7 @@ def finish_workflow(
         f"{definition.name}: {steps_completed} of {total} steps {status}.",
         good_news=steps_completed == total,
     )
+    chat_queue.settle(panel, send=steps_completed == total)
 
     # Record on active task (best-effort — the run already finished)
     if hasattr(panel, "_task_manager") and panel._task_manager:

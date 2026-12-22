@@ -86,6 +86,7 @@ from polyglot_ai.core.review.loop import (
     rule_on_dispute,
 )
 from polyglot_ai.ui import theme_colors as tc
+from polyglot_ai.ui.panels import chat_queue
 
 if TYPE_CHECKING:
     from polyglot_ai.ui.panels.chat_panel import ChatPanel
@@ -1297,16 +1298,19 @@ class ReviewLoop:
 
     # ── Phases ──
 
+    def _select_builder(self) -> bool:
+        """Restore the pinned model if the picker changed between requests."""
+        picker = self.panel._model_picker
+        builder = self.state.builder_id
+        return picker.select(builder) and picker.current_id() == builder
+
     async def _build(self, resuming: bool):
         """One builder phase. Returns ``(Stop, detail)`` to end the loop, or None."""
         from polyglot_ai.core.ai.models import Message
         from polyglot_ai.ui.panels.chat_panel import StreamOutcome
 
         panel, state = self.panel, self.state
-        if (
-            not panel._model_picker.select(state.builder_id)
-            or panel._model_picker.current_id() != state.builder_id
-        ):
+        if not self._select_builder():
             return (
                 Stop.FAILED,
                 f"The builder, {model_name(panel, state.builder_id)}, is no longer available.",
@@ -1357,18 +1361,21 @@ class ReviewLoop:
                 f"**Fix** · round {state.round} · {what} to {model_name(panel, state.builder_id)}"
             )
             conversation.messages.append(Message(role="user", content=text, origin="app"))
+        # What you wrote during the review, before the builder changes
+        # anything: "don't touch the database" is too late after its edit.
+        chat_queue.deliver(panel)
         await panel._persist_conversation()
         if not resuming:
             self.check_trees.clear()
         state.phase_started = True
         await self._save()
         self.ensure_active()
-        if panel._model_picker.current_id() != state.builder_id:
-            return Stop.FAILED, "The pinned builder is no longer selected."
         panel._last_error_kind = None
         kept_going = 0
         since = start
         while True:
+            if not self._select_builder():
+                return Stop.FAILED, "The pinned builder is no longer available."
             outcome = await panel._stream_response()
             # The builder's stream turns the streaming UI off when it ends; the
             # loop goes on (snapshots, the review), so Stop stays in reach.
@@ -1376,6 +1383,18 @@ class ReviewLoop:
             # Only what it said since it was last sent back to work: an
             # earlier "partial" must not outlive the work that finished it.
             status, note = self._completion(conversation.messages[since:])
+            if (
+                outcome == StreamOutcome.COMPLETED
+                and not self.rejected
+                and (status == "completed" or not (status or self._ends_asking(since)))
+                and chat_queue.deliver(panel)
+            ):
+                # You wrote while it finished: the builder answers before the
+                # reviewer reads, which then judges the work with it in mind.
+                self.ensure_active()
+                since = len(conversation.messages)
+                await panel._persist_conversation()
+                continue
             if (
                 outcome != StreamOutcome.COMPLETED
                 or self.rejected
@@ -1495,10 +1514,7 @@ class ReviewLoop:
 
         panel, state = self.panel, self.state
         self.ensure_active()
-        if (
-            not panel._model_picker.select(state.builder_id)
-            or panel._model_picker.current_id() != state.builder_id
-        ):
+        if not self._select_builder():
             return None
         reviewer = model_name(panel, state.reviewer_id)
         builder = model_name(panel, state.builder_id)
@@ -1519,6 +1535,8 @@ class ReviewLoop:
             )
         )
         await panel._persist_conversation()
+        if not self._select_builder():
+            return None
         panel.set_agent_mode(False, save=False)
         read_only = panel._workflow_read_only
         panel._workflow_read_only = True
@@ -1534,6 +1552,28 @@ class ReviewLoop:
             return None
         text = next((m.content for m in reversed(new) if m.role == "assistant" and m.content), "")
         return parse_draft(text)
+
+    def follow_up(self, item):
+        """A message sent while the builder works: part of the request from here on."""
+        from polyglot_ai.core.ai.models import Message
+
+        state = self.state
+        added = _image_records(item.images, answer=len(state.answers), previous=state.images)
+        content = item.content or "See the attached file."
+        if added:
+            content += "\n\nAttached: " + ", ".join(image["filename"] for image in added)
+        state.answers.append(content)
+        state.images += added
+        say_who_sees_images(self.panel, state, len(added))
+        return Message(
+            role="user", content=content, task_id=state.store, attachments=item.images or None
+        )
+
+    def _ends_asking(self, since: int) -> bool:
+        """Whether the builder's last reply ends with a question for you."""
+        messages = self.panel._current_conversation.messages[since:]
+        last = next((m for m in reversed(messages) if m.role == "assistant" and m.content), None)
+        return bool(last and last.content.rstrip().endswith("?"))
 
     @staticmethod
     def _completion(messages) -> tuple[str, str]:
@@ -2107,6 +2147,7 @@ class ReviewLoop:
         if self._conversation is panel._current_conversation:
             panel._saved_loop = self.state
             _finished(panel, self.state)
+        chat_queue.settle(panel, send=False)
 
 
 def _sentence(text: str) -> str:

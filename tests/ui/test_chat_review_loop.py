@@ -1471,7 +1471,7 @@ async def test_stop_stays_in_reach_between_phases(qtbot, project):
     await _until(lambda: reviewer.requests)
 
     assert panel._streaming and not panel._stop_btn.isHidden()
-    assert panel._input.isReadOnly()
+    assert not panel._input.isReadOnly() and not panel._send_btn.isHidden()  # for a follow-up
     assert not panel._agent_btn.isEnabled() and not panel._plan_btn.isEnabled()
     gate.set()
     await asyncio.wait_for(panel._workflow_task, timeout=20)
@@ -1610,7 +1610,9 @@ async def test_stop_stays_in_reach_while_the_changes_are_recorded(qtbot, project
     real = ChangeTracker.snapshot
 
     async def watched(self):
-        seen.append((panel._streaming, not panel._stop_btn.isHidden(), panel._input.isReadOnly()))
+        seen.append(
+            (panel._streaming, not panel._stop_btn.isHidden(), not panel._input.isReadOnly())
+        )
         return await real(self)
 
     monkeypatch.setattr(ChangeTracker, "snapshot", watched)
@@ -6151,3 +6153,162 @@ async def test_a_real_refusal_reaches_the_loop(qtbot, project, monkeypatch, fail
     monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
     state = await _run(panel)
     assert state.stop == (Stop.NEEDS_YOU if fails_first else Stop.APPROVED), state.stop_detail
+
+
+def _sends(panel_of, text, then):
+    async def step():
+        panel_of[0]._input.setPlainText(text)
+        panel_of[0]._on_send()
+        return then
+
+    return step
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("while_finishing", [False, True])
+async def test_a_follow_up_reaches_the_builder_and_the_reviewer(qtbot, project, while_finishing):
+    ref = []
+    text = "Also handle zero"
+    write = _write(1, "src/upload.py", "x = 1\n")
+    done = _say("Done.\nSTATUS: completed")
+    if while_finishing:
+        script = [write, _sends(ref, text, done), done]
+    else:
+        script = [_sends(ref, text, write), done, done]
+    builder = _Model("claude_oauth", script)
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    ref.append(panel)
+    state = await _run(panel)
+
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert state.answers == [text]
+    assert any(m.get("content") == text for m in builder.requests[-1]["messages"])
+    assert text in str(reviewer.requests[0]["messages"])
+    assert not panel._message_queue.items and panel._input.toPlainText() == ""
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_during_the_review_is_read_before_the_fix_begins(qtbot, project):
+    ref = []
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "x = 1\n"),
+            _say("Done."),
+            _say("Done."),
+            _write(2, "src/upload.py", "x = 2\n"),
+            _say("F1: fixed - limit\nSTATUS: completed"),
+        ],
+    )
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _sends(ref, "Also handle zero", _verdict(findings=[FINDING])),
+            _verdict("approve", previous=[{"id": "F1", "status": "fixed"}]),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer)
+    ref.append(panel)
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert state.answers == ["Also handle zero"]
+    assert "Also handle zero" in str(reviewer.requests[-1]["messages"])
+    # With the findings, before the builder has changed anything.
+    fix = next(r["messages"] for r in builder.requests if "F1" in str(r["messages"]))
+    assert fix[-1]["content"] == "Also handle zero"
+    assert not any("x = 2" in str(m) for m in fix)
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_the_loop_never_read_comes_back(qtbot, project):
+    ref = []
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "x = 1\n"), _say("Done.")])
+    reviewer = _Model("openai_oauth", [_sends(ref, "What next?", _verdict("approve"))])
+    panel = _panel(qtbot, project, builder, reviewer)
+    ref.append(panel)
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and state.answers == []
+    assert panel._input.toPlainText() == "What next?"
+    assert not panel._message_queue.items
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_after_approval_is_not_added_to_what_was_reviewed(qtbot, project):
+    """While the commit message is drafted, the request is closed: it was approved."""
+    ref = []
+    builder = _Model(
+        "claude_oauth",
+        [_write(1, "src/upload.py", "x = 1\n"), _say("STATUS: completed")],
+    )
+    builder.script.append(_sends(ref, "And now?", _say("Subject: x")))
+    panel = _panel(qtbot, project, builder, _Model("openai_oauth", [_verdict("approve")]))
+    ref.append(panel)
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and state.answers == []
+    assert panel._input.toPlainText() == "And now?"
+
+
+@pytest.mark.asyncio
+async def test_follow_up_for_another_model_stays_out_of_the_fix(qtbot, project, tmp_path):
+    attachment = tmp_path / "private.txt"
+    attachment.write_text("private attachment payload")
+
+    async def switch_and_queue():
+        assert panel._model_picker.select(START, by_user=True)
+        panel._attachments.add_from_path(str(attachment))
+        panel._input.setPlainText("Only for the newly selected model")
+        panel._on_send()
+        return _verdict(findings=[FINDING])
+
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "x = 1\n"),
+            _say("STATUS: completed"),
+            _write(2, "src/upload.py", "x = 2\n"),
+            _say("F1: fixed - limit\nSTATUS: completed"),
+        ],
+    )
+    reviewer = _Model(
+        "openai_oauth",
+        [switch_and_queue, _verdict("approve", previous=[{"id": "F1", "status": "fixed"}])],
+    )
+    panel = _panel(qtbot, project, builder, reviewer)
+    state = await _run(panel)
+
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert state.answers == []
+    assert panel._input.toPlainText() == "Only for the newly selected model"
+    assert [item["filename"] for item in panel._attachments.pending] == ["private.txt"]
+    for request in builder.requests + reviewer.requests:
+        assert "Only for the newly selected model" not in str(request)
+        assert "private attachment payload" not in str(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_up", [True, False])
+async def test_builder_is_pinned_on_every_continuation(qtbot, project, follow_up):
+    async def switch_before_continuing():
+        if follow_up:
+            panel._input.setPlainText("Also handle zero")
+            panel._on_send()
+        assert panel._model_picker.select(START, by_user=True)
+        return _say("STATUS: completed" if follow_up else "STATUS: partial")
+
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "x = 1\n"),
+            switch_before_continuing,
+            _say("STATUS: completed"),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    state = await _run(panel)
+
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert len(builder.requests) >= 3 and len(reviewer.requests) == 1
+    if follow_up:
+        assert builder.requests[2]["messages"][-1]["content"] == "Also handle zero"

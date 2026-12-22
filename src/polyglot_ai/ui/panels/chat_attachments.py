@@ -191,6 +191,11 @@ class AttachmentManager:
         self._pending.clear()
         self._refresh_bar()
 
+    def put_back(self, attachments: list[dict]) -> None:
+        """Files of a message that was not sent, before any added since."""
+        self._pending[:0] = attachments
+        self._refresh_bar()
+
     # ── Rendering ───────────────────────────────────────────────────
 
     def _refresh_bar(self) -> None:

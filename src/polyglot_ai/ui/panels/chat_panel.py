@@ -35,7 +35,7 @@ from polyglot_ai.core.ai.models import Conversation, Message, ToolCall
 from polyglot_ai.core.ai.tool_streaming import ToolCallAccumulator
 from polyglot_ai.ui import theme
 from polyglot_ai.ui import theme_colors as tc
-from polyglot_ai.ui.panels import chat_icons
+from polyglot_ai.ui.panels import chat_icons, chat_queue
 from polyglot_ai.ui.panels.chat_attachments import ATTACH_DIR as _ATTACH_DIR  # noqa: F401
 from polyglot_ai.ui.panels import chat_conversation_list as conv_list_actions
 from polyglot_ai.ui.panels.chat_attachments import AttachmentManager
@@ -109,6 +109,7 @@ _AGENT_MODE_INSTRUCTION = (
 # reached through a provider that can't pass them on). The rest of the
 # prompt describes tools; without this the model writes as if it had
 # used them.
+_PLACEHOLDER = "Reply... (/ for commands, Shift+Enter for new line)"
 _NO_TOOLS_INSTRUCTION = (
     "\n\n[NO TOOLS IN THIS CHAT] You cannot call tools here: you can't read or "
     "change files, run commands or search the web, whatever the text above says. "
@@ -391,6 +392,7 @@ class ChatPanel(QWidget):
         self._context_builder: ContextBuilder | None = None
         self._current_conversation: Conversation | None = None
         self._streaming = False
+        self._run_model = ""  # the full id of the model the current run uses
         self._stream_task: asyncio.Task | None = None
         self._shipping = False
         self._workflow_running = False
@@ -695,9 +697,12 @@ class ChatPanel(QWidget):
         card_layout.setContentsMargins(4, 4, 4, 4)
         card_layout.setSpacing(0)
 
+        self._message_queue = chat_queue.MessageQueue()
+        self._message_queue.edit_requested.connect(lambda item: chat_queue.edit(self, item))
+
         self._input = ChatInput()
         self._input.set_commands(SLASH_COMMANDS)
-        self._input.setPlaceholderText("Reply... (/ for commands, Shift+Enter for new line)")
+        self._input.setPlaceholderText(_PLACEHOLDER)
         self._input.setMinimumHeight(36)
         self._input.setMaximumHeight(100)
         self._input.submit_requested.connect(self._on_send)
@@ -852,7 +857,7 @@ class ChatPanel(QWidget):
         status_layout.addWidget(self._cap_label)
         card_layout.insertWidget(0, self._status_widget)
 
-        # Send / Stop button (transforms during streaming)
+        # Stop shows during a run; Send stays, for a follow-up (``chat_queue``)
         self._stop_btn = QPushButton("■ Stop")
         self._stop_btn.setFixedHeight(28)
         self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -877,6 +882,7 @@ class ChatPanel(QWidget):
         self._agent_status_label.setVisible(False)
         card_layout.addWidget(self._agent_status_label)
 
+        wrapper_layout.addWidget(self._message_queue)
         wrapper_layout.addWidget(self._input_card)
         msg_layout.addWidget(input_wrapper)
         splitter.addWidget(msg_container)
@@ -1465,10 +1471,15 @@ class ChatPanel(QWidget):
         if self._plan_mode:
             self.set_agent_mode(False)
         self._chat_btn.setChecked(not self._agent_mode and not self._plan_mode)
+        self._show_placeholder()
+
+    def _show_placeholder(self) -> None:
         self._input.setPlaceholderText(
-            "Ask AI to plan before coding…"
+            "Ask a follow-up… (the AI reads it at its next step)"
+            if self._streaming
+            else "Ask AI to plan before coding…"
             if self._plan_mode
-            else "Reply... (/ for commands, Shift+Enter for new line)"
+            else _PLACEHOLDER
         )
 
     # ─── Agent mode ─────────────────────────────────────────────────
@@ -1861,9 +1872,11 @@ class ChatPanel(QWidget):
         """Toggle between send and stop buttons, show streaming indicator."""
         self._streaming = streaming
         self._note_turn(streaming, outcome)
-        self._send_btn.setVisible(not streaming)
+        self._send_btn.setToolTip(
+            "Send a follow-up (Enter)" if streaming else "Send message (Enter)"
+        )
         self._stop_btn.setVisible(streaming)
-        self._input.setReadOnly(streaming)
+        self._show_placeholder()
         # Streaming dot indicator
         if hasattr(self, "_streaming_dot"):
             self._streaming_dot.setVisible(streaming)
@@ -1872,6 +1885,9 @@ class ChatPanel(QWidget):
             self._set_agent_status("Thinking...")
         else:
             self._set_agent_status("")
+            # A loop or workflow goes on after this, and settles its own.
+            if outcome is not None and not self._workflow_running:
+                chat_queue.settle(self, send=outcome == StreamOutcome.COMPLETED)
 
     # ── Telling a user who has left the window ──
 
@@ -2204,15 +2220,11 @@ class ChatPanel(QWidget):
         text = self._input.toPlainText().strip()
         if not text and not self._attachments.has_pending():
             return
-        if self._streaming:
-            return
         if self._shipping:
             self._add_system_message("Wait for the Git operation to finish before sending.")
             return
-        if self._workflow_running:
-            self._add_system_message(
-                "A workflow is running. Wait for it to finish, or click Stop to cancel."
-            )
+        if self._streaming or self._workflow_running:
+            chat_queue.queue_message(self, text)
             return
 
         if self._loop_awaits_answer() and not text.startswith("/"):
@@ -2261,33 +2273,8 @@ class ChatPanel(QWidget):
             self._current_conversation = Conversation(model=full_id or display_model)
             self._persisted_message_count = 0
 
-        # Resolve @file mentions — read referenced files into context
-        import re as _re
-
-        mentioned_files: list[str] = []
         project_root = self._get_project_root()
-        if project_root:
-            for match in _re.finditer(r"@([\w./\-]+)", text):
-                fpath = Path(project_root) / match.group(1)
-                if fpath.is_file():
-                    mentioned_files.append(match.group(1))
-
-        # Build message content with attachments
-        content = text
-        if mentioned_files:
-            from polyglot_ai.core.context_files import read_mentioned
-
-            for mf in dict.fromkeys(mentioned_files):
-                fc, note = read_mentioned(Path(project_root), mf)
-                if fc is None:
-                    # Don't silently send the prompt without the file —
-                    # the model would answer as if it had seen it.
-                    content += f"\n\n--- {mf} --- (not attached: {note})"
-                    self._add_system_message(f"@{mf} was not attached: {note}.")
-                    continue
-                content += f"\n\n--- {mf} ---\n```\n{fc}\n```"
-                if note:
-                    self._add_system_message(f"@{mf}: {note}.")
+        content = self._with_mentions(text, project_root)
         content, message_attachments, attachment_info = self._compose_attachments(
             content, project_root
         )
@@ -2307,6 +2294,39 @@ class ChatPanel(QWidget):
             display_text = f"{chips}\n\n{text}" if text else chips
         self._add_message_widget("user", display_text)
 
+        self._say_images_not_sent(message_attachments)
+        self._start_stream_task()
+
+    def _with_mentions(self, text: str, project_root) -> str:
+        """``text`` with the project files it names as @file pasted in."""
+        import re as _re
+
+        mentioned_files: list[str] = []
+        if project_root:
+            for match in _re.finditer(r"@([\w./\-]+)", text):
+                fpath = Path(project_root) / match.group(1)
+                if fpath.is_file():
+                    mentioned_files.append(match.group(1))
+
+        content = text
+        if mentioned_files:
+            from polyglot_ai.core.context_files import read_mentioned
+
+            for mf in dict.fromkeys(mentioned_files):
+                fc, note = read_mentioned(Path(project_root), mf)
+                if fc is None:
+                    # Don't silently send the prompt without the file —
+                    # the model would answer as if it had seen it.
+                    content += f"\n\n--- {mf} --- (not attached: {note})"
+                    self._add_system_message(f"@{mf} was not attached: {note}.")
+                    continue
+                content += f"\n\n--- {mf} ---\n```\n{fc}\n```"
+                if note:
+                    self._add_system_message(f"@{mf}: {note}.")
+        return content
+
+    def _say_images_not_sent(self, message_attachments) -> None:
+        full_id, display_model = self._get_selected_model()
         if message_attachments and not model_catalog.capabilities(full_id)["vision"]:
             # Images are left out of the request for a model that can't
             # read them. Say so, rather than let the reply ignore them.
@@ -2322,8 +2342,6 @@ class ChatPanel(QWidget):
             count = len(message_attachments)
             what = "The image wasn't sent" if count == 1 else f"The {count} images weren't sent"
             self._add_system_message(f"{what}: {why}. {fix}")
-
-        self._start_stream_task()
 
     async def _stream_response(self) -> StreamOutcome:
         if self._shipping:
@@ -2356,6 +2374,7 @@ class ChatPanel(QWidget):
             return StreamOutcome.FAILED
 
         provider, model_id = result
+        self._run_model = full_id
 
         self._set_streaming_ui(True)
         self._remember_conversation_model(full_id)
@@ -2874,6 +2893,7 @@ class ChatPanel(QWidget):
                     f"Still making progress after {progress.rounds} tool rounds, so the AI "
                     f"carries on (up to {progress.ceiling}; Settings → AI)."
                 )
+            chat_queue.deliver(self)
             tool_calls = await self._stream_followup(
                 provider,
                 model_id,
@@ -4302,7 +4322,9 @@ class ChatPanel(QWidget):
         """
         if chunk.finish_reason == "error":
             self._last_error_kind = getattr(chunk, "error_kind", None) or "unknown"
-        if chunk.tool_calls:
+        if chunk.progress:
+            self._set_agent_status(chunk.progress, self._round_note)
+        elif chunk.tool_calls:
             self._set_agent_status("Preparing the next step...", self._round_note)
         elif chunk.delta_content:
             self._set_agent_status("Writing...", self._round_note)

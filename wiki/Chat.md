@@ -326,8 +326,36 @@ right-clicking a message offers **Fork from here** — see
 
 ### Stop streaming
 
-The send button turns into a red stop button while the model is streaming.
+A red **Stop** button appears while the model is working.
 Press it to cancel. The partial reply is kept.
+
+### Sending a message while the AI works
+
+*(from 0.18.49)* You don't have to wait for a run to end. Type a follow-up
+and press Enter: it waits above the message box, where you can **Edit** or
+**Remove** it, until the AI can read it.
+
+| What is running | When the message is read |
+|---|---|
+| A reply without tools | As soon as the reply ends, as your next message |
+| An Agent run, or any reply that uses tools | After the tools it has already asked for finish. The AI takes it into account and carries on |
+| A workflow | The same, in the step that is running |
+| A review loop | By the builder, at its next step. The reviewer then checks the work against it too |
+
+- While the AI waits for your approval, answer the approval card first.
+- A message sent while the reviewer is reading waits for the builder's next
+  turn, and is read before the builder changes anything. If the loop ends
+  first, the message returns to the message box.
+- After **Stop**, an error or a pause, a waiting message also returns to the
+  message box. Nothing is sent until you press Enter.
+- Each follow-up is addressed to the model selected when you press Enter.
+  An active run can still read a message addressed to it after you switch
+  models. If a new turn would send the message to a different model, it
+  returns to the message box with its files.
+- A review loop keeps its original builder for every round and continuation.
+  If you select a different model and queue a message for it, the message
+  and its files return to the message box when the loop ends.
+- Commands such as `/new` can't run until the AI has finished.
 
 ### Knowing the AI is still working
 
@@ -341,6 +369,8 @@ more than a couple of seconds, counts the time:
 | **Thinking…** | The request has been sent and the model has not answered yet |
 | **Writing…** | The reply is arriving |
 | **Preparing the next step…** | The model is composing a tool call, such as the contents of a file. Nothing shows in the conversation while it does |
+| **Writing src/app.py…** | *(from 0.18.49)* The model is writing the contents of that file. It is saved once the whole request has arrived |
+| **The reply broke off. Asking again…** | *(from 0.18.49)* The connection dropped or the model stopped making progress. The app retries once when safe. It allows 10 minutes before the first response, while thinking, or for providers that send tool calls in one piece. Otherwise it allows 3 minutes. Empty updates, status messages and token counts don't restart the timer. |
 | **Running command…**, **Reading file…** and so on | A tool is running. A slow command keeps counting here |
 | **Analyzing results… · round 4 of 50** | The model is reading the tool results and deciding what to do next |
 | **Waiting for your approval** (amber, not moving) | Nothing is running. The AI needs you to approve or reject the card above |
