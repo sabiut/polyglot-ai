@@ -477,13 +477,17 @@ def _diagnostic_label(name: str) -> str:
 def unwritable_project(root) -> str:
     """Check the actual project directory before sending a review-loop request."""
     original = Path(root)
+    file_in_path = "Part of the project path is a file. Reopen the project folder."
     try:
         folder = original.resolve(strict=True)
         info = folder.stat()
     except FileNotFoundError:
+        # Windows says "not found" for a path that runs through a file.
+        if any(os.path.isfile(parent) for parent in original.parents):
+            return file_in_path
         return "The project folder is missing or its link is broken. Reopen an existing project."
     except NotADirectoryError:
-        return "Part of the project path is a file. Reopen the project folder."
+        return file_in_path
     except PermissionError:
         return (
             "Can't reach the project folder. Check access to its parent folders "

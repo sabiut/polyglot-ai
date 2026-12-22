@@ -1876,6 +1876,21 @@ def test_missing_and_replaced_project_paths(tmp_path):
     assert "file" in chat_review_loop.unwritable_project(folder / "nested")
 
 
+def test_a_file_in_the_path_is_named_when_the_system_says_not_found(tmp_path, monkeypatch):
+    """Windows reports it as a missing path, not as "not a directory"."""
+    (tmp_path / "old").touch()
+
+    def not_found(self, *, strict):
+        raise FileNotFoundError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tmp_path), "resolve", not_found)
+        nested = chat_review_loop.unwritable_project(tmp_path / "old" / "nested" / "deeper")
+        missing = chat_review_loop.unwritable_project(tmp_path / "gone")
+    assert "is a file" in nested
+    assert "missing" in missing
+
+
 def test_inaccessible_parent_never_suggests_changing_the_project(tmp_path, monkeypatch):
     def denied(self, *, strict):
         raise PermissionError
