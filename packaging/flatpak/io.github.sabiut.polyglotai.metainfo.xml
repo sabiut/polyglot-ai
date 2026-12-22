@@ -23,6 +23,21 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.45" date="2026-12-22">
+      <description>
+        <p>The review loop no longer runs out of rounds on work the
+        reviewer has approved. It reads check results correctly: a check
+        that passes but writes files isn't called failed, and a folder
+        without Git follows its .gitignore files.</p>
+        <p>More checks count, including shellcheck, yamllint, helm lint,
+        compose run with a build, and your project's own lint and test
+        scripts. Commands that only list or collect tests don't.</p>
+        <p>When only the checks are missing, the builder runs them
+        without another review. If they still don't count, you can reply
+        or choose Approve anyway. The report and the pull request say
+        that you did.</p>
+      </description>
+    </release>
     <release version="0.18.44" date="2026-12-22">
       <description>
         <p>When the review loop can't start because the project folder
