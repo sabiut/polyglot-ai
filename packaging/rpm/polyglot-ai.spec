@@ -1,7 +1,7 @@
 Name:           polyglot-ai
 Version:        %{rpm_version}
 Release:        1%{?dist}
-Summary:        AI-powered multi-provider coding assistant
+Summary:        AI coding app where one model builds and another reviews
 License:        LGPL-3.0-or-later
 URL:            https://github.com/sabiut/polyglot-ai
 
@@ -67,9 +67,12 @@ Recommends:     python3-qt6-webengine
 BuildArch:      x86_64
 
 %description
-Polyglot AI is a desktop coding assistant for Linux that supports
-multiple AI providers including OpenAI, Anthropic Claude, Google Gemini,
-and xAI Grok, with a full IDE-like interface.
+Polyglot AI is a Linux desktop app where two AI models work on a task
+together. One builds, the other reviews, and the first fixes what the
+reviewer finds, until the reviewer approves or the loop stops and says
+why. It supports OpenAI, Anthropic Claude, Google Gemini and DeepSeek,
+and includes a code editor, file explorer, chat panel, review tools and
+terminal.
 
 %install
 mkdir -p %{buildroot}/opt/polyglot-ai

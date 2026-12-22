@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Polyglot AI
-Comment=AI-powered multi-provider coding assistant
+Comment=AI coding app where one model builds and another reviews
 Exec=polyglot-ai
 Icon=polyglot-ai
 Type=Application

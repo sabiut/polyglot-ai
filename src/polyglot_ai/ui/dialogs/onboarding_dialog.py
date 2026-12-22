@@ -177,7 +177,7 @@ class OnboardingDialog(QDialog):
         layout.addSpacing(8)
 
         subtitle = QLabel(
-            "Your AI-powered coding assistant for Linux.\n"
+            "One AI model builds, another reviews.\n"
             "Chat, edit, review, and build — all in one place."
         )
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)

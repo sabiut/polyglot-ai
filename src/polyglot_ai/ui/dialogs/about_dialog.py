@@ -32,8 +32,8 @@ class AboutDialog(QDialog):
         layout.addWidget(version)
 
         desc = QLabel(
-            "AI-powered coding assistant desktop app\n"
-            "for Debian Linux.\n\n"
+            "Linux desktop AI coding app where one model\n"
+            "builds and another reviews.\n\n"
             "Supports OpenAI, Anthropic, Google, and DeepSeek.\n"
             "Built with PyQt6 and QScintilla."
         )

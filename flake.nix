@@ -1,5 +1,5 @@
 {
-  description = "Polyglot AI — multi-provider AI coding assistant for Linux (development shell)";
+  description = "Polyglot AI — AI coding app where one model builds and another reviews (development shell)";
 
   # Pin nixpkgs via flake.lock — `nix flake update` to bump.
   # We use unstable so PyQt6 / openai / anthropic stay near current.

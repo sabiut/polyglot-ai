@@ -1,11 +1,11 @@
 [project]
 name = "polyglot-ai"
 version = "0.18.48"
-description = "AI-powered coding assistant desktop app for Linux — supports OpenAI, Anthropic, Google, DeepSeek, and more"
+description = "Linux desktop AI coding app where one model builds and another reviews — with OpenAI, Claude, Gemini and DeepSeek"
 requires-python = ">=3.11"
 license = {text = "LGPL-3.0-or-later"}
 authors = [{name = "Polyglot AI Contributors"}]
-keywords = ["ai", "coding", "assistant", "ide", "openai", "anthropic", "gemini", "multi-provider"]
+keywords = ["ai", "coding", "assistant", "ide", "openai", "anthropic", "gemini", "deepseek", "code-review", "multi-agent", "multi-provider"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: X11 Applications :: Qt",
