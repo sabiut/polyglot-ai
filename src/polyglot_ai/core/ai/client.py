@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import AsyncGenerator
 
+import httpx
 from openai import AsyncOpenAI
 
 from polyglot_ai.core.ai.stream_guard import guarded
@@ -108,6 +109,9 @@ class OpenAIClient(AIProvider):
                 "model": model,
                 "messages": all_messages,
                 "stream": True,
+                # How long to wait for the model is ``stream_guard``'s to
+                # say: a read limit here cut off one that thinks in silence.
+                "timeout": httpx.Timeout(120, read=None),
             }
 
             if self._enable_stream_options:

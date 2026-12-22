@@ -84,7 +84,9 @@ _PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY")
 ACCOUNT_DEFAULT = "gemini-default"
 DEFAULT_MODELS = [ACCOUNT_DEFAULT]
 
-_IDLE_TIMEOUT = 180
+# How long the CLI gets to exit once it has given its result. Until then
+# ``stream_guard`` says how long to wait for the model.
+_EXIT_TIMEOUT = 180
 _STATUS_TIMEOUT = 10
 _MODELS_TIMEOUT = 30
 _LOGIN_TIMEOUT = 300
@@ -766,7 +768,6 @@ class _Run:
             ("-I", "-S", str(launcher), self._cli, *args),
             # Keep stdin open until events() writes the authorized prompt.
             self._prompt,
-            idle_timeout=_IDLE_TIMEOUT,
             env=env,
             ready=_check_started,
             folder=folder,
@@ -1360,7 +1361,9 @@ class GeminiOAuthClient(AIProvider):
                             # Nothing asked for yet, or the CLI has given
                             # its result and is leaving by itself: then
                             # how it leaves is waited for and checked.
-                            event = await events.__anext__()
+                            event = await asyncio.wait_for(
+                                events.__anext__(), None if result is None else _EXIT_TIMEOUT
+                            )
                     except StopAsyncIteration:
                         break
                     except asyncio.TimeoutError:

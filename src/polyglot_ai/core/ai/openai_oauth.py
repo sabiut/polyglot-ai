@@ -626,7 +626,9 @@ class OpenAIOAuthClient(AIProvider):
             # backend said the response was finished.
             answered = completed = False
             try:
-                timeout_cfg = httpx.Timeout(connect=45, read=180, write=30, pool=30)
+                # No read limit: ``stream_guard`` says how long to wait for
+                # the model, and a shorter one here cut off its thinking.
+                timeout_cfg = httpx.Timeout(connect=45, read=None, write=30, pool=30)
                 async with httpx.AsyncClient(timeout=timeout_cfg) as client:
                     async with client.stream(
                         "POST",

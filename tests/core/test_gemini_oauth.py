@@ -751,15 +751,38 @@ async def test_an_error_after_part_of_the_reply_keeps_that_part(cli, monkeypatch
     assert text.startswith("Half an") and "server error" in text
 
 
-async def test_a_silent_cli_is_given_up_on_and_killed(cli, monkeypatch):
-    monkeypatch.setattr(agy, "_IDLE_TIMEOUT", 0.05)
-    process = _Process([_init()], hang=True)
-    _spawn(monkeypatch, process)
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_a_silent_cli_is_killed_and_asked_again_once(cli, monkeypatch, recovers):
+    from polyglot_ai.core.ai import stream_guard
 
-    text = _said(await _chat(GeminiOAuthClient(EventBus())))
+    _starts_the_cli()
+    monkeypatch.setattr(stream_guard, "THINKING_LIMIT", 0.2)
+    first = _Process([_init()], hang=True)
+    second = (
+        _Process([_init(), _text("Ready"), _result("Ready")])
+        if recovers
+        else _Process([_init()], hang=True)
+    )
+    spawn = AsyncMock(side_effect=[first, second])
+    monkeypatch.setattr(agy.asyncio, "create_subprocess_exec", spawn)
+    # The guard alone decides: no read limit of the CLI's own, except for
+    # its start (30 s) and its exit.
+    waits = []
+    original = asyncio.wait_for
 
-    assert "took too long" in text
-    assert process.killed
+    async def record_wait(awaitable, timeout):
+        waits.append(timeout)
+        return await original(awaitable, timeout)
+
+    monkeypatch.setattr(agy.asyncio, "wait_for", record_wait)
+    chunks = await _chat(GeminiOAuthClient(EventBus()))
+
+    assert spawn.call_count == 2 and first.killed
+    assert None in waits and set(waits) <= {None, 30, agy._EXIT_TIMEOUT}
+    if recovers:
+        assert _said(chunks) == "Ready" and chunks[-1].finish_reason == "stop"
+    else:
+        assert "took too long" in _said(chunks) and second.killed
 
 
 # ── Models ───────────────────────────────────────────────────────────
@@ -1784,7 +1807,7 @@ async def test_stopping_the_cli_once_the_requests_are_read_is_not_a_failure(cli,
 async def test_exit_timeout_after_success_discards_pending_tools(cli, monkeypatch):
     from polyglot_ai.core.ai.models import FINISH_ERROR
 
-    monkeypatch.setattr(agy, "_IDLE_TIMEOUT", 0.1)
+    monkeypatch.setattr(agy, "_EXIT_TIMEOUT", 0.1)
     process = _Process([_init(), _turn_done(), _asks("git_status"), _result("Done.")], hang=True)
     _spawn_with_tools(monkeypatch, process)
 

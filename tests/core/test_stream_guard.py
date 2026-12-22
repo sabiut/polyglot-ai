@@ -447,3 +447,39 @@ async def test_buffered_metadata_cannot_starve_the_timeout(monkeypatch):
     chunks = await _all(fake)
     assert not fake.attempts and not any(c.tool_calls for c in chunks)
     assert chunks[-1].finish_reason == "stop"
+
+
+# ── No provider gives up on the model before the guard does ──────────
+
+
+async def test_the_openai_client_waits_as_long_as_the_guard():
+    """The real SDK: its client is built with a 120 s limit, for everything else."""
+    from polyglot_ai.core.ai.client import OpenAIClient
+
+    seen = []
+
+    def answer(request):
+        seen.append(request.extensions["timeout"])
+        body = 'data: {"id":"1","object":"chat.completion.chunk","created":1,"model":"m",'
+        body += '"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}\n\n'
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=body + "data: [DONE]\n\n"
+        )
+
+    client = OpenAIClient("test", EventBus())
+    client._client = client._client.with_options(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    )
+    chunks = await _reply(client)
+    assert chunks[0][-1].finish_reason == "stop"
+    assert [(t["read"], t["connect"]) for t in seen] == [(None, 120)]
+
+
+async def test_the_chatgpt_sign_in_waits_as_long_as_the_guard(backend):  # noqa: F811
+    backend.handler = lambda request: httpx.Response(
+        200, text=chatgpt._sse(chatgpt._CREATED, chatgpt._SAID_OK, chatgpt._COMPLETED)
+    )
+    await _reply(backend.client)
+    (request,) = backend.requests
+    assert request.extensions["timeout"]["read"] is None
+    assert request.extensions["timeout"]["connect"] == 45
