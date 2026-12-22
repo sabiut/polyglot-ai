@@ -213,6 +213,23 @@ def test_citations_survive_reordering_and_require_a_fresh_assessment():
 
 
 @pytest.mark.parametrize(
+    ("output", "nothing"),
+    [
+        ("ok  \tx/a\t0.01s\nok  \tx/b\t0.01s [no tests to run]", False),
+        ("ok  \tx/a\t(cached)\nok  \tx/b\t0.01s [no tests to run]", False),
+        ("ok  \tx/a\t0.01s [no tests to run]\nok  \tx/b\t0.02s [no tests to run]", True),
+        ("ok  \tx/a\t0.01s\tcoverage: 0.0% of statements [no tests to run]", True),
+        ("Tests run: 5, Failures: 0\nTests run: 0, Failures: 0", False),
+        ("Tests run: 0, Failures: 0", True),
+        ("0 passing\n5 passing (20ms)", False),
+        ("# tests 0\n# tests 5", False),
+    ],
+)
+def test_one_empty_package_among_others_is_not_an_empty_run(output, nothing):
+    assert v.ran_nothing(output) is nothing
+
+
+@pytest.mark.parametrize(
     "path",
     [
         "requirements.txt",

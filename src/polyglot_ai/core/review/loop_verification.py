@@ -194,7 +194,14 @@ def runner(argv: list[str]) -> str:
 def ran_nothing(output: str) -> bool:
     """Explicit empty-suite summaries, without guessing from a quiet successful run."""
     text = re.sub(r"\x1b\[[0-9;]*m", "", output)
-    if re.search(r"\b(?:[1-9]\d* passed|ran [1-9]\d* tests?|[1-9]\d* tests? passed)\b", text, re.I):
+    # One empty package or module among others that ran tests is normal.
+    if re.search(
+        r"\b(?:[1-9]\d* pass(?:ed|ing)|ran [1-9]\d* tests?|[1-9]\d* tests? passed|"
+        r"(?:tests run|total tests?):\s*[1-9]\d*)\b|^# tests [1-9]|"
+        r"^ok\s+\S+\s+(?:[\d.]+s|\(cached\))(?!.*\[no tests to run\])",
+        text,
+        re.I | re.M,
+    ):
         return False
     return bool(
         re.search(
