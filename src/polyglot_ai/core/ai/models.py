@@ -63,6 +63,7 @@ class Message:
     # Local metadata only. Never included in provider messages.
     origin: str = "user"
     task_id: str | None = None
+    loop_metrics: dict | None = None
 
     def to_api_dict(self, include_images: bool = False) -> dict:
         """Convert to OpenAI API message format.

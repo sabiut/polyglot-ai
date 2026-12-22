@@ -710,7 +710,12 @@ async def test_a_tool_the_model_asks_for_goes_to_the_chat_and_the_cli_is_stopped
     last = chunks[-1]
     assert last.finish_reason == "tool_calls"
     # Everything the model read counts, including what it already held.
-    assert last.usage == {"prompt_tokens": 9302, "completion_tokens": 40, "total_tokens": 9342}
+    assert last.usage == {
+        "prompt_tokens": 9302,
+        "completion_tokens": 40,
+        "total_tokens": 9342,
+        "cached_tokens": 9000,
+    }
     assert process.killed
 
 

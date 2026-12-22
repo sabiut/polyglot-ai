@@ -734,3 +734,18 @@ async def test_a_text_reply_cut_short_says_which_way(backend, reason, finish):
     cut = {"type": "response.incomplete", "response": {"incomplete_details": {"reason": reason}}}
 
     assert await _text_reply_finishes(backend, cut) == [finish]
+
+
+async def test_subscription_cache_tokens_are_part_of_total_prompt(backend):
+    usage = dict(
+        input_tokens=120,
+        output_tokens=7,
+        total_tokens=127,
+        input_tokens_details=dict(cached_tokens=80),
+    )
+    chunks, _ = await _tool_reply(
+        backend, {"type": "response.completed", "response": {"usage": usage}}
+    )
+    assert next(c.usage for c in chunks if c.usage) == dict(
+        prompt_tokens=120, completion_tokens=7, total_tokens=127, cached_tokens=80
+    )

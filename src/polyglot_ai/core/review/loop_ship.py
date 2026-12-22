@@ -803,6 +803,14 @@ def review_section(state, names: dict[str, str], checks: str, *, summary_only: b
     else:
         outcome = f"Built by {builder} and approved by {reviewer} after {rounds}."
     lines = ["## Review", "", outcome]
+    if getattr(state, "verification_plan", None):
+        from polyglot_ai.core.review import loop_verification as verification
+
+        score = verification.level(state)
+        lines.extend(["", f"Verification level {score} · {verification.LEVELS[score]}"])
+        gaps = verification.missing(state)
+        if gaps:
+            lines.append("Unverified steps · " + ", ".join(gaps))
     if state.waived:
         lines.extend(["", "Accepted by the user without its checks passing."])
     fixed = [f for f in state.ledger.values() if f.status == "fixed"]

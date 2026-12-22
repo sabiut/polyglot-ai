@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from PyQt6.QtWidgets import QPushButton
@@ -2268,7 +2269,7 @@ def test_a_project_checked_inside_its_containers_has_checks():
     messages += [
         Message(role="tool", content="services: {}", tool_call_id="t1"),
         Message(role="tool", content="Started", tool_call_id="t2"),
-        Message(role="tool", content="Ran 0 tests\nOK", tool_call_id="t3"),
+        Message(role="tool", content="Ran 7 tests\nOK", tool_call_id="t3"),
         Message(role="tool", content="Build failed\n[exit code: 1]", tool_call_id="t4"),
     ]
 
@@ -5332,3 +5333,513 @@ async def test_checks_only_retry_requires_coverage(
     assert state.paused_for_checks is not approved
     assert state.checks_ok() is approved
     assert not state.waived
+
+
+def _met(note):
+    return _say(
+        json.dumps(
+            dict(
+                verdict="approve",
+                summary="Reviewed",
+                findings=[],
+                previous=[],
+                requirements=[dict(text="Limit retries", status="met", note=note)],
+            )
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_functional_pass_precedes_review_and_report_expands(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QToolButton
+    from polyglot_ai.core.review import loop_verification as verification
+
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "pytest"),
+            _say("Done."),
+            _run_command(3, "python scripts/smoke_test.py"),
+            _say("Verified."),
+        ],
+        [_met("C2 passed")],
+        lambda cmd: "4 passed" if cmd == "pytest" else "PASS runtime\nPASS functional",
+        require_functional=True,
+        require_evidence=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert len(reviewer.requests) == 1 and "C2 python scripts/smoke_test.py" in str(
+        reviewer.requests[0]["messages"]
+    )
+    assert verification.level(state) == 5 and state.evidence_verified
+    assert sum(bool(u.get("request")) for u in state.usage) == len(builder.requests) + len(
+        reviewer.requests
+    )
+    buttons = panel.findChildren(QToolButton, "reviewReportToggle")
+    button = next(b for b in buttons if b.text() == "Requirements and evidence")
+    detail = next(
+        m for m in panel.findChildren(ChatMessage) if m.content.startswith("Evidence references")
+    )
+    assert detail.isHidden()
+    button.click()
+    assert not detail.isHidden()
+    button.click()
+    assert detail.isHidden()
+    assert "Run verification" in _buttons(panel)
+
+
+@pytest.mark.asyncio
+async def test_no_waiver_for_required_functionality(qtbot, project, monkeypatch):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_run_command(2, "pytest"), _say("Done."), _say("No browser."), _say("No browser.")],
+        [_verdict("approve")],
+        lambda _: "4 passed",
+        require_functional=True,
+    )
+    state = await _run(panel, "Build a Next.js frontend")
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user
+    assert "browser" in state.stop_detail and "Approve anyway" not in _buttons(panel)
+    assert len(reviewer.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "note,stop",
+    [("src/upload.py:1", Stop.APPROVED), ("src/upload.py:77", Stop.FAILED), ("C9", Stop.FAILED)],
+)
+async def test_strict_evidence_one_correction(qtbot, project, note, stop):
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "q\n"), _say("Done.")])
+    reviewer = _Model("openai_oauth", [_met("looks fine"), _met(note)])
+    panel = _panel(qtbot, project, builder, reviewer, require_evidence=True)
+    state = await _run(panel)
+    assert len(reviewer.requests) == 2
+    assert state.stop == stop, state.stop_detail
+    assert state.evidence_verified == (stop == Stop.APPROVED)
+
+
+@pytest.mark.asyncio
+async def test_minor_finding_requires_fix_and_another_review(qtbot, project):
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "q\n"),
+            _say("Done."),
+            _write(2, "src/upload.py", "fixed\n"),
+            _say("F1: fixed — capped at 5"),
+        ],
+    )
+    minor = dict(FINDING, severity="low", suggestion="cap retries", simple_fix=True)
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict("approve", [minor]),
+            _verdict("approve", previous=[dict(id="F1", status="fixed")]),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, fix_minor=True)
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and state.round == 2
+    assert state.ledger["F1"].status == "fixed"
+
+
+@pytest.mark.asyncio
+async def test_verification_follow_up_no_new_edits_or_commit(qtbot, project, monkeypatch):
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_run_command(2, "pytest"), _say("Done.")],
+        [_verdict("approve", [dict(FINDING, severity="low")])],
+        lambda _: "PASS runtime\nPASS functional",
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    first = await _run(panel)
+    assert first.converged and "Fix remaining findings" in _buttons(panel)
+    builder.script.extend(
+        [
+            _write(3, "src/upload.py", "should not change"),
+            _run_command(4, "python scripts/smoke_test.py"),
+            _say("Done."),
+        ]
+    )
+    reviewer.script.append(_verdict("approve"))
+    panel._input.setPlainText("draft")
+    _buttons(panel)["Run verification"].click()
+    assert panel._saved_loop is first
+    panel._input.clear()
+    _buttons(panel)["Run verification"].click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    state = panel._saved_loop
+    assert state.verification_only and state.converged, state.stop_detail
+    assert not state.approved and not state.files
+    assert (Path(project) / "src/upload.py").read_text() == "q\n"
+    assert "commit" not in chat_review_loop.end_notification(state)[1]
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "observed"),
+    [
+        ("docker compose config -q", "(no output)", ["compose"]),
+        (
+            "docker compose exec -T backend python manage.py migrate --check",
+            "(no output)",
+            ["migrations"],
+        ),
+        ("docker compose ps --format json", '{"State":"running","Health":"healthy"}', ["runtime"]),
+        ("docker compose ps --format=json", '{"State":"running","Health":"starting"}', []),
+        ("npx playwright test", "2 passed (1.5s)", ["browser", "functional", "runtime"]),
+        ("python -m pytest tests/e2e", "1 passed", ["functional"]),
+        ("python scripts/smoke_test.py", "PASS functional\n[exit code: 1]", []),
+        ("npm run test:e2e", "0 passed", []),
+        (
+            "npx playwright test",
+            "3 passed (4s)\nshows 'payment failed'",
+            ["browser", "functional", "runtime"],
+        ),
+        ("pytest tests/e2e", "3 passed, 0 failed", ["functional"]),
+        ("npx playwright test --list", "1 passed", None),
+        ("pytest --collect-only tests/e2e", "1 passed", None),
+        ("echo smoke_test.py", "PASS functional", None),
+    ],
+)
+def test_verification_commands(command, output, observed):
+    from polyglot_ai.core.ai.models import Message, ToolCall
+
+    call = ToolCall(
+        id="check", function_name="shell_exec", arguments=json.dumps(dict(command=command))
+    )
+    checks = checks_run(
+        [
+            Message(role="assistant", content="PASS functional", tool_calls=[call]),
+            Message(role="tool", tool_call_id="check", content=output),
+        ],
+        {"check": "snapshot"},
+    )
+    if observed is None:
+        assert not checks
+    else:
+        assert checks[0]["observations"] == observed
+        assert checks[0]["passed"] == bool(observed)
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("python scripts/smoke_test.py", "ok: add\nok: complete\nok: delete"),
+        ("npm run test:e2e", "All specs passed!"),
+        ("pytest tests/smoke", "2 passed, 1 skipped in 0.3s"),
+    ],
+)
+def test_a_success_the_app_cannot_read_passes_without_credit(command, output):
+    (check,) = checks_run(_command_result(command, output), {"check": "snapshot"})
+    assert check["passed"] and check["exit"] == 0 and check["observations"] == []
+
+
+def _command_result(command, output):
+    from polyglot_ai.core.ai.models import Message, ToolCall
+
+    call = ToolCall(
+        id="check", function_name="shell_exec", arguments=json.dumps(dict(command=command))
+    )
+    return [
+        Message(role="assistant", content=None, tool_calls=[call]),
+        Message(role="tool", tool_call_id="check", content=output),
+    ]
+
+
+@pytest.mark.parametrize(("folder", "counts"), [("app", True), ("app/api", True), ("other", False)])
+def test_services_of_another_project_are_no_evidence(tmp_path, folder, counts):
+    row = dict(
+        State="running",
+        Health="healthy",
+        Labels="com.docker.compose.project=x,"
+        f"com.docker.compose.project.working_dir={tmp_path / folder},a=b",
+    )
+    messages = _command_result("docker compose -p x ps --format json", json.dumps(row))
+    (check,) = checks_run(messages, {"check": "snapshot"}, tmp_path / "app")
+    assert check["observations"] == (["runtime"] if counts else [])
+
+
+def test_each_model_may_read_a_file_once():
+    from types import SimpleNamespace
+
+    loop = SimpleNamespace(state=SimpleNamespace(repeated_reads=0), _reads=set())
+    count = chat_review_loop.ReviewLoop._count_read
+    count(loop, "builder", "file_read", '{"path": "a.py"}')
+    count(loop, "reviewer", "file_read", {"path": "a.py"})
+    assert loop.state.repeated_reads == 0
+    count(loop, "reviewer", "file_read", {"path": "a.py"})
+    assert loop.state.repeated_reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [False, True])
+async def test_a_smoke_test_with_its_own_output(qtbot, project, monkeypatch, required):
+    """It must not block an ordinary loop, nor satisfy one that asks for proof."""
+    turn = [_run_command(2, "pytest"), _run_command(3, "python smoke_test.py"), _say("Done.")]
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [*turn, _say("Nothing to add."), _say("Nothing to add.")] if required else turn,
+        [_verdict("approve")],
+        lambda command: "4 passed" if command == "pytest" else "ok: add\nok: delete",
+        require_functional=required,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.stop == (Stop.NEEDS_YOU if required else Stop.APPROVED), state.stop_detail
+
+
+@pytest.mark.asyncio
+async def test_service_status_is_not_a_project_check(qtbot, project, monkeypatch):
+    healthy = '{"State":"running","Health":"healthy"}'
+    panel, _, _ = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_run_command(2, "docker compose ps --format json"), _say("Done."), _say("No tests.")],
+        [_verdict("approve")],
+        lambda _: healthy,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and not state.checks_ok()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+async def test_real_smoke_harness_verifies_read_before_absence(
+    qtbot, project, monkeypatch, success
+):
+    import sqlite3
+
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    script = """import sqlite3
+db=sqlite3.connect(':memory:')
+db.execute('CREATE TABLE tasks(id INTEGER PRIMARY KEY, done INT)')
+db.execute('INSERT INTO tasks VALUES (1,0)')
+assert db.execute('SELECT done FROM tasks WHERE id=1').fetchone()==(0,)
+db.execute('UPDATE tasks SET done=1 WHERE id=1')
+assert db.execute('SELECT done FROM tasks WHERE id=1').fetchone()==(1,)
+db.execute('DELETE FROM tasks WHERE id=1')
+"""
+    if not success:
+        script += "db.close()\n"
+    script += "assert db.execute('SELECT id FROM tasks').fetchall()==[]\nprint('PASS functional')\n"
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "smoke_test.py", script),
+            _run_command(2, "python smoke_test.py"),
+            _say("Done."),
+        ],
+    )
+    panel = _panel(
+        qtbot,
+        project,
+        builder,
+        _Model("openai_oauth", [_verdict("approve")]),
+        require_functional=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel, "Add a smoke test")
+    assert state.converged is success, (state.stop_detail, state.checks)
+    assert state.checks[0]["observations"] == (["functional"] if success else [])
+    if not success:
+        assert sqlite3.ProgrammingError.__name__ in state.checks[0]["output"]
+
+
+@pytest.mark.asyncio
+async def test_fix_parked_finding_starts_separate_review(qtbot, project, monkeypatch):
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_run_command(2, "pytest"), _say("Done.")],
+        [_verdict("approve", [dict(FINDING, severity="low")])],
+        lambda _: "4 passed",
+    )
+    first = await _run(panel)
+    builder.script.extend(
+        [_write(3, "src/upload.py", "corrected\n"), _run_command(4, "pytest"), _say("Done.")]
+    )
+    reviewer.script.append(_verdict("approve"))
+    _buttons(panel)["Fix remaining findings"].click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    second = panel._saved_loop
+    assert second is not first and second.converged and not second.verification_only
+    assert FINDING["title"] in second.task and first.ledger["F1"].status == "parked"
+    assert len(reviewer.requests) == 2 and second.checks_ok()
+
+
+@pytest.mark.asyncio
+async def test_verification_only_rejects_side_effects_of_test(qtbot, project, monkeypatch):
+    def check(command):
+        (project / "src/upload.py").write_text("changed")
+        return "PASS functional"
+
+    panel, builder, reviewer = _checks_panel(qtbot, project, monkeypatch, [], [], check)
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    builder.script = [_run_command(1, "python smoke_test.py"), _say("Done.")]
+    assert start_loop(
+        panel, "Run a smoke test", {"require_functional": True}, verification_only=True
+    )
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    state = panel._saved_loop
+    assert state.stop == Stop.VERIFICATION_FAILED and not state.approved and not reviewer.requests
+    assert "Review updated files" not in _buttons(panel)
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("python manage.py test", "Found 0 test(s).\nRan 0 tests in 0.000s\nOK"),
+        ("docker compose exec -T backend python manage.py test", "Ran 0 tests\nOK"),
+        ("python -m unittest", "Ran 0 tests in 0.000s\nOK"),
+        ("pytest", "no tests ran in 0.1s"),
+        ("uv run pytest", "collected 0 items"),
+        ("npm test", "No tests found, exiting with code 0"),
+        ("npx jest", "Tests:       0 total"),
+        ("vitest run", "No test files found"),
+        ("node --test", "# tests 0\n# pass 0"),
+        ("npm run test:e2e", "0 passing (1ms)"),
+        ("npx playwright test", "\x1b[32m0 passed\x1b[0m"),
+    ],
+)
+def test_a_zero_exit_with_no_tests_cannot_approve(command, output):
+    from polyglot_ai.core.review.loop import LoopConfig, checks_summary, checks_text
+
+    state = LoopState(LoopConfig(), "task", last_tree="final")
+    state.checks = checks_run(_command_result(command, output), {"check": "final"})
+    (check,) = state.checks
+    assert not check["passed"] and check["exit"] == 0 and check["observations"] == []
+    assert not state.checks_ok() and state.needs_checks()
+    restored = LoopState.from_json(state.to_json())
+    assert "no tests ran" in checks_summary(restored) and "no tests ran" in checks_text(restored)
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("pytest", "10 passed"),
+        ("python manage.py test", "Ran 10 tests in 0.05s\nOK"),
+        ("npm test", "Tests: 10 passed, 10 total"),
+        ("ruff check .", "no tests found"),
+        ("cargo test", "running 0 tests\nrunning 2 tests\ntest result: ok. 2 passed"),
+    ],
+)
+def test_nonempty_runs_and_nontest_commands_still_pass(command, output):
+    (check,) = checks_run(_command_result(command, output), {"check": "final"})
+    assert check["passed"]
+
+
+def test_real_pytest_ignored_workflow_cannot_satisfy_functional_verification(tmp_path):
+    from polyglot_ai.core.review.loop import LoopConfig
+
+    tests = tmp_path / "tests"
+    (tests / "e2e").mkdir(parents=True)
+    (tests / "test_unit.py").write_text("def test_unit(): assert True\n")
+    (tests / "e2e/test_workflow.py").write_text("def test_workflow(): assert False\n")
+    args = ["--ignore", "tests/e2e"]
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", *args],
+        cwd=tmp_path,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0 and "1 passed" in result.stdout
+    state = LoopState(
+        LoopConfig(require_functional=True),
+        "task",
+        last_tree="final",
+        verification_plan=["functional"],
+    )
+    state.checks = checks_run(
+        _command_result("pytest --ignore tests/e2e", result.stdout), {"check": "final"}
+    )
+    assert state.checks_ok() and not state.checks[0]["observations"] and state.needs_checks()
+
+
+@pytest.mark.asyncio
+async def test_run_verification_rebuilds_plan_and_keeps_file_goals(qtbot, project, monkeypatch):
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_run_command(2, "pytest"), _say("Done.")],
+        [_verdict("approve")],
+        lambda cmd: "3 passed" if cmd == "pytest" else "PASS functional",
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    first = await _run(panel, "Fix the login in our Next.js app")
+    assert first.converged and not first.verification_plan
+    first.verification_plan = ["compose"]
+    first.answers = ["Check Django too.\n\n--- notes.txt ---\nPostgreSQL"]
+    builder.script.extend(
+        [_run_command(3, "python smoke_test.py"), _say("Done."), _say("No browser.")]
+    )
+    reviewer.script.append(_verdict("approve"))
+    _buttons(panel)["Run verification"].click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    state = panel._saved_loop
+    assert state.verification_only and state.stop == Stop.NEEDS_YOU
+    assert set(state.verification_plan) == {
+        "compose",
+        "runtime",
+        "migrations",
+        "functional",
+        "browser",
+    }
+    assert "browser" in state.stop_detail and "Approve anyway" not in _buttons(panel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_unhealthy_stack_needs_another_health_check(qtbot, project, monkeypatch, recovers):
+    status = "docker compose ps --format json"
+    probes = []
+
+    def output(command):
+        if command != status:
+            return "3 passed"
+        health = "healthy" if probes and recovers else "unhealthy"
+        probes.append(health)
+        return json.dumps(
+            dict(
+                State="running",
+                Health=health,
+                Labels=f"com.docker.compose.project.working_dir={project}",
+            )
+        )
+
+    panel, _, _ = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "pytest"),
+            _run_command(3, "npx playwright test"),
+            _run_command(4, status),
+            _say("Done."),
+            _run_command(5, status),
+            _say("Checked again."),
+            _say("Still unavailable."),
+        ],
+        [_met("C2 passed")],
+        output,
+        require_functional=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel, "Build a Next.js frontend")
+    assert len(probes) == 2 and state.checks_ok()
+    assert state.stop == (Stop.APPROVED if recovers else Stop.NEEDS_YOU), state.stop_detail

@@ -921,8 +921,19 @@ class OpenAIOAuthClient(AIProvider):
                                     )
                                 usage = response.get("usage") or {}
                                 if usage:
+                                    details = usage.get("input_tokens_details") or {}
+                                    cached = (
+                                        details.get("cached_tokens")
+                                        if isinstance(details, dict)
+                                        else None
+                                    )
                                     yield StreamChunk(
                                         usage={
+                                            **(
+                                                {"cached_tokens": cached}
+                                                if type(cached) is int
+                                                else {}
+                                            ),
                                             "prompt_tokens": usage.get("input_tokens", 0),
                                             "completion_tokens": usage.get("output_tokens", 0),
                                             "total_tokens": usage.get("total_tokens", 0),

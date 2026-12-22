@@ -142,8 +142,14 @@ class OpenAIClient(AIProvider):
             try:
                 async for chunk in stream:
                     if not chunk.choices and chunk.usage:
+                        cached = getattr(
+                            getattr(chunk.usage, "prompt_tokens_details", None),
+                            "cached_tokens",
+                            None,
+                        )
                         yield StreamChunk(
                             usage={
+                                **({"cached_tokens": cached} if type(cached) is int else {}),
                                 "prompt_tokens": chunk.usage.prompt_tokens,
                                 "completion_tokens": chunk.usage.completion_tokens,
                                 "total_tokens": chunk.usage.total_tokens,

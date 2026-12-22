@@ -352,6 +352,11 @@ class GoogleClient(AIProvider):
                     um = chunk.usage_metadata
                     yield StreamChunk(
                         usage={
+                            **(
+                                {"cached_tokens": um.cached_content_token_count}
+                                if type(getattr(um, "cached_content_token_count", None)) is int
+                                else {}
+                            ),
                             "prompt_tokens": getattr(um, "prompt_token_count", 0) or 0,
                             "completion_tokens": getattr(um, "candidates_token_count", 0) or 0,
                             "total_tokens": getattr(um, "total_token_count", 0) or 0,

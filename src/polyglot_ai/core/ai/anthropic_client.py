@@ -406,13 +406,18 @@ class AnthropicClient(AIProvider):
                 # Get final usage while stream is still open
                 final_message = await stream.get_final_message()
                 if final_message and final_message.usage:
+                    usage = final_message.usage
+                    cached = getattr(usage, "cache_read_input_tokens", None)
+                    created = getattr(usage, "cache_creation_input_tokens", None)
+                    total_in = usage.input_tokens + sum(
+                        v for v in (cached, created) if type(v) is int
+                    )
                     yield StreamChunk(
                         usage={
-                            "prompt_tokens": final_message.usage.input_tokens,
-                            "completion_tokens": final_message.usage.output_tokens,
-                            "total_tokens": (
-                                final_message.usage.input_tokens + final_message.usage.output_tokens
-                            ),
+                            **({"cached_tokens": cached} if type(cached) is int else {}),
+                            "prompt_tokens": total_in,
+                            "completion_tokens": usage.output_tokens,
+                            "total_tokens": total_in + usage.output_tokens,
                         }
                     )
             finally:

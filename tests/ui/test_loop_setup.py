@@ -47,7 +47,13 @@ def test_loop_checkboxes_render_without_temp_files(qtbot, monkeypatch, theme, di
         popup = LoopSetup(panel)
         popup.setLayoutDirection(direction)
         popup.adjustSize()
-        for box in (popup.enabled, popup.checks):
+        for box in (
+            popup.enabled,
+            popup.checks,
+            popup.require_functional,
+            popup.require_evidence,
+            popup.fix_minor,
+        ):
             box.setChecked(False)
             unchecked = _indicator_colors(box)
             assert tc.get("text_tertiary") in unchecked

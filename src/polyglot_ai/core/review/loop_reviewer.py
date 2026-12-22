@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from polyglot_ai.core.ai.models import FINISH_ERROR, FINISH_STOP, ToolCall
 from polyglot_ai.core.ai.tool_streaming import ToolCallAccumulator
 from polyglot_ai.core.review.loop import ReviewReply, parse_review
+from polyglot_ai.core.review.loop_verification import compact_request, request_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,7 @@ class ReviewRound:
     #: (tool name, arguments, first line of the result) per call, for the review card.
     tool_log: list[tuple[str, str, str]] = field(default_factory=list)
     requests: list[tuple[int, int]] = field(default_factory=list)
+    metrics: list[dict] = field(default_factory=list)
 
     @property
     def tokens_in(self) -> int:
@@ -171,7 +173,7 @@ async def run_review(
         # some providers refuse a history of tool calls without them.
         if ensure_active:
             ensure_active()
-        fitted = prepare(messages, system_prompt, tools, model_id, max_tokens)
+        fitted = compact_request(prepare(messages, system_prompt, tools, model_id, max_tokens))
         text, calls, usage = await _one_reply(
             provider, model_id, system_prompt, fitted.messages, tools, max_tokens
         )
@@ -179,8 +181,8 @@ async def run_review(
             ensure_active()
         tin = usage.get("prompt_tokens") or 0
         tout = usage.get("completion_tokens") or 0
-        if tin or tout:
-            result.requests.append((tin, tout))
+        result.requests.append((tin, tout))
+        result.metrics.append(request_metrics(fitted, usage))
         if calls and rounds < max_tool_rounds:
             rounds += 1
             messages.append(

@@ -885,6 +885,11 @@ class ClaudeOAuthClient(AIProvider):
             yield StreamChunk(
                 finish_reason="tool_calls" if asked else finish,
                 usage={
+                    **(
+                        {"cached_tokens": usage["cache_read_input_tokens"]}
+                        if type(usage.get("cache_read_input_tokens")) is int
+                        else {}
+                    ),
                     "prompt_tokens": tokens_in,
                     "completion_tokens": tokens_out,
                     "total_tokens": tokens_in + tokens_out,

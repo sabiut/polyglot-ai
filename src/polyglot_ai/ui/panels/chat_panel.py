@@ -41,6 +41,7 @@ from polyglot_ai.ui.panels import chat_conversation_list as conv_list_actions
 from polyglot_ai.ui.panels.chat_attachments import AttachmentManager
 from polyglot_ai.ui.panels.chat_commands import SLASH_COMMANDS, handle_slash_command
 from polyglot_ai.ui.panels.chat_input import ChatInput
+from polyglot_ai.core.review.loop_verification import compact_request, request_metrics
 from polyglot_ai.ui.panels.chat_message import ChatMessage
 from polyglot_ai.ui.panels.chat_markdown import project_path
 from polyglot_ai.ui.panels.database_widgets import ElidedLabel
@@ -2511,6 +2512,7 @@ class ChatPanel(QWidget):
                 content=full_content if full_content else None,
                 tool_calls=tool_calls_list,
                 model=model_id,
+                loop_metrics=request_metrics(request, usage_info) if self._review_loop else None,
                 tokens_in=usage_info.get("prompt_tokens") if usage_info else None,
                 tokens_out=usage_info.get("completion_tokens") if usage_info else None,
                 reasoning_content=full_reasoning if full_reasoning else None,
@@ -3090,8 +3092,13 @@ class ChatPanel(QWidget):
             # Check if this is an MCP tool
             is_mcp = self._mcp_client and self._mcp_client.is_mcp_tool(tool_call.function_name)
 
-            if self._workflow_read_only and (
-                is_mcp or tool_call.function_name not in _REVIEW_TOOLS
+            if (
+                self._workflow_read_only
+                and (is_mcp or tool_call.function_name not in _REVIEW_TOOLS)
+            ) or (
+                self._review_loop
+                and self._review_loop.state.verification_only
+                and (is_mcp or tool_call.function_name not in _REVIEW_TOOLS | {"shell_exec"})
             ):
                 result = "Blocked by read-only workflow permissions."
                 self._add_tool_activity(tool_call.function_name, "", result)
@@ -3364,6 +3371,9 @@ class ChatPanel(QWidget):
                     content=full_content if full_content else None,
                     tool_calls=tool_calls_list,
                     model=model_id,
+                    loop_metrics=request_metrics(request, usage_info)
+                    if self._review_loop
+                    else None,
                     tokens_in=usage_info.get("prompt_tokens"),
                     tokens_out=usage_info.get("completion_tokens"),
                     reasoning_content=full_reasoning if full_reasoning else None,
@@ -4029,11 +4039,13 @@ class ChatPanel(QWidget):
         """
         if not model_catalog.supports_tools(model_id, provider_name):
             return None
-        if self._workflow_read_only:
+        verification_only = self._review_loop and self._review_loop.state.verification_only
+        if self._workflow_read_only or verification_only:
+            allowed = _REVIEW_TOOLS if self._workflow_read_only else _REVIEW_TOOLS | {"shell_exec"}
             return [
                 tool
                 for tool in self._tools or []
-                if tool.get("function", {}).get("name") in _REVIEW_TOOLS
+                if tool.get("function", {}).get("name") in allowed
             ] or None
         return self._tools
 
@@ -4846,6 +4858,10 @@ class ChatPanel(QWidget):
                 params.get("max_tokens", 4096),
                 notes=task_memory.notes_for(self._task_notes, messages),
             )
+            loop = self._review_loop
+            if loop:
+                note_request = compact_request(note_request)
+            note_usage = {}
             parts = []
             finished = False
             async for chunk in provider.stream_chat(
@@ -4855,6 +4871,8 @@ class ChatPanel(QWidget):
                 system_prompt=system_prompt,
                 **params,
             ):
+                if chunk.usage:
+                    note_usage = chunk.usage
                 if chunk.tool_calls or (chunk.finish_reason and chunk.finish_reason != FINISH_STOP):
                     return False
                 if chunk.delta_content:
@@ -4863,6 +4881,8 @@ class ChatPanel(QWidget):
                     finished = True
             if not finished:
                 return False
+            if loop and loop is self._review_loop:
+                loop.record_notes(note_request, note_usage)
             text = task_memory.clean("".join(parts))
         except asyncio.CancelledError:
             raise
@@ -4911,6 +4931,8 @@ class ChatPanel(QWidget):
             if self._setting("ai.task_notes") is not False
             else None,
         )
+        if self._review_loop:
+            request = compact_request(request)
         self._last_context = request.describe()
         files = "1 file" if len(request.sources) == 1 else f"{len(request.sources)} files"
         self._context_info.setText(f"Context · {files} · ~{request.estimated:,} tokens")
