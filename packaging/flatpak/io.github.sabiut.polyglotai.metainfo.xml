@@ -29,6 +29,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.54" date="2026-12-23">
+      <description>
+        <p>Review a teammate's GitHub pull request from Chat: type /pr and
+        its number or link, or /pr list. It is read in a private copy, so
+        your project and branch stay as they are, and nothing is posted.
+        This needs the GitHub CLI.</p>
+        <p>One model reviews the changes and a second one tries to disprove
+        each finding. You choose what to say, change the wording and copy
+        it as Markdown.</p>
+        <p>Comparing long files with many repeated lines, such as lock
+        files, is much faster, also in the review loop.</p>
+      </description>
+    </release>
     <release version="0.18.53" date="2026-12-23">
       <description>
         <p>Edits by the AI keep a file's encoding and line endings, and are
