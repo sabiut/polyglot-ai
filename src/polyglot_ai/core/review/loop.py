@@ -257,15 +257,23 @@ class Finding:
             return self.requirement_id
         return fingerprint(self.file, self.title)
 
-    def blocks(self, floor: Severity) -> bool:
+    def serious(self, floor: Severity, *, security_check: bool) -> bool:
+        """Bad enough to be fixed: at the floor, or a high security finding.
+
+        The second only while the security check is on. With it off, a
+        security finding of the ordinary review follows the floor alone.
+        """
+        severity = Severity(self.severity)
+        return at_or_above(severity, floor) or (
+            security_check
+            and self.category == security.CATEGORY
+            and at_or_above(severity, security.FLOOR)
+        )
+
+    def blocks(self, floor: Severity, *, security_check: bool = True) -> bool:
         """Still to be dealt with before the loop can approve."""
         return self.status in ("open", "disputed") and (
-            self.chosen
-            or at_or_above(Severity(self.severity), floor)
-            or (
-                self.category == security.CATEGORY
-                and at_or_above(Severity(self.severity), security.FLOOR)
-            )
+            self.chosen or self.serious(floor, security_check=security_check)
         )
 
 
@@ -388,7 +396,14 @@ class LoopState:
             self.security.get("tree")
             and self.security.get("tree") == self.last_tree
             and (self.security.get("reviewed") or not self.security.get("needed"))
+            and not self.scan_failed
         )
+
+    @property
+    def scan_failed(self) -> bool:
+        """The secret scan couldn't run, and the user hasn't said to go on without it."""
+        error = self.security.get("scan_error")
+        return bool(error) and self.security.get("scan_skipped") != error
 
     @property
     def security_pending(self) -> bool:
@@ -480,7 +495,8 @@ class LoopState:
         return self.config.floor_severity
 
     def blocking(self) -> list[Finding]:
-        return [f for f in self.ledger.values() if f.blocks(self.floor)]
+        checked = self.config.security != "off"
+        return [f for f in self.ledger.values() if f.blocks(self.floor, security_check=checked)]
 
     def by_status(self, status: str) -> list[Finding]:
         return [f for f in self.ledger.values() if f.status == status]
@@ -1269,7 +1285,10 @@ def ledger_text(state: LoopState, *, for_reviewer: bool = False) -> str:
         if f.reviewer_note:
             line += f"\n   prior reviewer: {f.reviewer_note}"
         if f.status == "accepted":
-            line += "\n   the user accepted this risk: don't raise it again"
+            line += (
+                "\n   the user accepted this risk: don't raise it again. The same problem in "
+                "another place, or a worse one, is a new finding"
+            )
         lines.append(line)
     return "\n".join(lines) or "(empty)"
 
@@ -1565,7 +1584,9 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
                 not _evidence(f.get("evidence")),
             ),
         )
-    seen = set()
+    seen: list[Finding] = []
+    added: set[str] = set()  # this reply's own: two places can share a title
+    checked = state.config.security != "off"
     for raw in candidates:
         finding = Finding(
             id="",
@@ -1583,9 +1604,9 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             opened=state.round,
         )
         if auditing:
-            if finding.fingerprint in seen:
+            if any(_said_twice(f, finding) for f in seen):
                 continue
-            seen.add(finding.fingerprint)
+            seen.append(finding)
             if len(seen) > AUDIT_FINDINGS[state.config.depth]:
                 omitted += 1
                 continue
@@ -1598,7 +1619,9 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             (
                 f
                 for f in state.ledger.values()
-                if f.fingerprint == finding.fingerprint and f.status in ("open", "disputed")
+                if f.fingerprint == finding.fingerprint
+                and f.status in ("open", "disputed")
+                and (f.id not in added or _said_twice(f, finding))
             ),
             None,
         )
@@ -1624,7 +1647,7 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             and not at_or_above(severity, state.floor)
         ):
             finding.chosen = True
-        elif not at_or_above(severity, state.floor):
+        elif not finding.serious(state.floor, security_check=checked):
             finding.status, finding.parked_because = "parked", "below the floor"
         elif (
             state.round > 1
@@ -1642,7 +1665,9 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             (
                 f
                 for f in state.ledger.values()
-                if f.status == "parked" and f.fingerprint == finding.fingerprint
+                if f.status == "parked"
+                and f.fingerprint == finding.fingerprint
+                and (f.id not in added or _said_twice(f, finding))
             ),
             None,
         )
@@ -1660,6 +1685,7 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
                 # Replace the stale description, location and evidence together.
                 finding.id = parked.id
                 state.ledger[parked.id] = finding
+                added.add(finding.id)
                 opened += 1
                 if finding.fingerprint in state.fixed_prints:
                     state.reopened = True
@@ -1679,6 +1705,7 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
                 state.reopened = True
         finding.id = _next_id(state)
         state.ledger[finding.id] = finding
+        added.add(finding.id)
 
     # In a loop that began with an audit, the chosen findings are the
     # requirements: a vague "improve it" must not become one never met.
@@ -1764,12 +1791,51 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
     )
 
 
+#: Further apart than this, the same words can be about another place.
+_NEARBY_LINES = 30
+
+
+def _code(text: str) -> str:
+    lines = (re.sub(r"^\s*(?:\d+\s*[:|]\s*)?[+-]?", "", line) for line in text.split("\n"))
+    return re.sub(r"[\s`]+", "", "".join(lines))
+
+
+def same_problem(a: Finding, b: Finding) -> bool:
+    """Whether two findings with one title in one file are about the same code.
+
+    Models quote more or less of a line from one time to the next, so one
+    quote may be part of the other. Anything less alike is taken for
+    another problem: being asked twice beats not being asked.
+    """
+    if a.fingerprint != b.fingerprint:
+        return False
+    if a.key or b.key or a.requirement_id:
+        return True
+    if a.line and b.line and abs(a.line - b.line) > _NEARBY_LINES:
+        return False
+    one, two = sorted((_code(a.evidence), _code(b.evidence)), key=len)
+    if one == two:
+        return True
+    return len(one) >= 8 and one in two
+
+
+def _said_twice(a: Finding, b: Finding) -> bool:
+    """Within one reply: the same problem, or it again without its quote."""
+    if same_problem(a, b):
+        return True
+    near = not (a.line and b.line) or abs(a.line - b.line) <= _NEARBY_LINES
+    return a.fingerprint == b.fingerprint and near and not (a.evidence and b.evidence)
+
+
 def _accepted_risk(state: LoopState, finding: Finding) -> Finding | None:
+    """The risk the user accepted that this finding repeats, and is no worse than."""
     return next(
         (
             f
             for f in state.ledger.values()
-            if f.status == "accepted" and f.fingerprint == finding.fingerprint
+            if f.status == "accepted"
+            and same_problem(f, finding)
+            and at_or_above(Severity(f.severity), Severity(finding.severity))
         ),
         None,
     )
@@ -1784,6 +1850,7 @@ def apply_security(state: LoopState, scan: list[dict], reply: ReviewReply | None
     """
     known = {f.file for f in state.ledger.values() if f.file}
     again: list[str] = []
+    added: set[str] = set()  # this check's own: two places can share a title
     unsupported = False
     for raw in [*scan, *(reply.findings if reply else [])]:
         own = bool(raw.get("key"))
@@ -1805,12 +1872,19 @@ def apply_security(state: LoopState, scan: list[dict], reply: ReviewReply | None
         )
         if _accepted_risk(state, finding):
             continue
-        earlier = next(
-            (f for f in state.ledger.values() if f.fingerprint == finding.fingerprint), None
-        )
+        if any(_said_twice(state.ledger[i], finding) for i in added):
+            continue
+        matches = [
+            f
+            for f in state.ledger.values()
+            if f.fingerprint == finding.fingerprint and f.id not in added and f.status != "accepted"
+        ]
+        # A fix changes the code that is quoted, so the title is enough to
+        # call it the same problem still there; the same code comes first.
+        earlier = next((f for f in matches if same_problem(f, finding)), (matches or [None])[0])
         if earlier is not None and earlier.status in ("open", "disputed"):
             continue
-        serious = finding.blocks(state.floor)
+        serious = finding.serious(state.floor, security_check=True)
         if earlier is not None and not serious:
             continue
         if not serious:
@@ -1825,6 +1899,7 @@ def apply_security(state: LoopState, scan: list[dict], reply: ReviewReply | None
             again.append(earlier.id)
         finding.id = earlier.id if earlier is not None else _next_id(state)
         state.ledger[finding.id] = finding
+        added.add(finding.id)
     if not state.blocking():
         objected = reply is not None and reply.verdict != "approve"
         return "unclear" if objected and (unsupported or not reply.findings) else ""

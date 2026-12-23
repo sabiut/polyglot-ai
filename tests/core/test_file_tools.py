@@ -9,9 +9,18 @@ from __future__ import annotations
 
 import pytest
 
-from polyglot_ai.core.ai.tools.file_tools import dir_create, dir_delete, file_delete
+from polyglot_ai.core.ai.code_applier import BACKUP_DIR
+from polyglot_ai.core.ai.tools.file_tools import (
+    dir_create,
+    dir_delete,
+    file_delete,
+    file_patch,
+    file_write,
+)
 from polyglot_ai.core.bridge import EventBus
 from polyglot_ai.core.file_ops import FileOperations
+from polyglot_ai.core.file_safety import check_blocked_file
+from polyglot_ai.core.sandbox import Sandbox
 
 
 @pytest.fixture
@@ -21,6 +30,41 @@ def file_ops(tmp_path):
     ops = FileOperations(EventBus())
     ops.set_project_root(project)
     return ops
+
+
+# ── file_write and file_patch on blocked files ──────────────────────
+
+
+@pytest.mark.parametrize("name", [".env", "server.pem"])
+async def test_blocked_files_are_refused_without_a_backup(file_ops, name):
+    root = file_ops.project_root
+    (root / name).write_text("VALUE=old\n")
+    sandbox = Sandbox(root)
+    written = await file_write(sandbox, file_ops, {"path": name, "content": "VALUE=new\n"})
+    patched = await file_patch(
+        sandbox, file_ops, {"path": name, "old_text": "old", "new_text": "new"}
+    )
+    refusal = f"Error: {check_blocked_file(name)}"
+    assert written == refusal and patched == refusal
+    assert (root / name).read_text() == "VALUE=old\n"
+    assert not (root / BACKUP_DIR).exists()
+
+
+async def test_file_write_reports_a_failed_write(file_ops):
+    (file_ops.project_root / "folder").mkdir()
+    result = await file_write(
+        Sandbox(file_ops.project_root), file_ops, {"path": "folder", "content": "x"}
+    )
+    assert result.startswith("Error")
+
+
+async def test_file_write_still_backs_up_ordinary_files(file_ops):
+    root = file_ops.project_root
+    (root / "a.txt").write_text("old")
+    result = await file_write(Sandbox(root), file_ops, {"path": "a.txt", "content": "new"})
+    assert result.startswith("Successfully")
+    assert (root / "a.txt").read_text() == "new"
+    assert [b.read_text() for b in (root / BACKUP_DIR).glob("a.txt.*.bak")] == ["old"]
 
 
 # ── file_delete ─────────────────────────────────────────────────────

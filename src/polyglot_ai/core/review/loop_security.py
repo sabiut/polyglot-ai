@@ -29,9 +29,15 @@ FLOOR = Severity.HIGH
 _AREAS = [
     (
         "login and permissions",
-        r"auth|login|logout|session|permission|password|passwd|credential|token|jwt|oauth|csrf|\brole",
-        r"\b(?:authenticat|authoriz|login|logout|permission|is_staff|is_admin|is_superuser|"
-        r"current_user|request\.user|password|jwt|oauth|csrf|session|cookie)",
+        r"auth(?!or)|login|logout|session|permission|password|passwd|credential|token|jwt|csrf|\brole",
+        # Names are joined in every way (is_authenticated, isAdmin, LoginRequired),
+        # so these match inside a word, bar the common words that contain them.
+        r"(?i:authenticat|authoriz|authoris|log[_-]?in\b|login(?!fo)|log[_-]?out(?!put)|permission|"
+        r"has_perm|is_?staff|staff_|is_?admin|admin_?(?:only|required)|require_?admin|super_?user|"
+        r"current_?user|req(?:uest)?\.user|user_passes_test|passw|\bpwd\b|jwt|oauth|csrf|session|"
+        r"cookie|owner|privilege|forbidden|access_?control|\broles?\b|_roles?\b|api_?key)"
+        r"|\b[Aa]uth(?![a-z])|[a-z_]Auth(?![a-z])|_auth(?![a-z])|\b[Ss]ign_?[Ii]n\b|[a-z]SignIn"
+        r"|\b40[13]\b|[Uu]ser(?:_?[Ii]d|\.id)?\s*(?:!==?|===?)|(?:!==?|===?)\s*[\w.]*[Uu]ser\b",
     ),
     (
         "requests from outside",
@@ -195,7 +201,8 @@ high (a realistic attack on other users' data or accounts, or running code), med
 unusual conditions or gives little), low, info. Don't inflate them.
 - "[SECRET_REDACTED]" is this app hiding a value from you. A separate scan handles secrets in \
 the code, so don't report those.
-- Don't raise a problem again that the ledger says the user accepted.{finder}
+- Don't raise a problem again that the user accepted. The same kind of problem in another place, \
+or a worse one, is a new finding: give each place its own.{finder}
 
 Finish your reply with this JSON object and nothing after it:
 {{"verdict": "approve" (no finding of medium or above) or "changes_requested",
@@ -262,7 +269,7 @@ def short(state) -> str:
     if risks:
         return f"{risks} security risk{'s' if risks != 1 else ''} accepted by you"
     if record.get("scan_error"):
-        return "secret scan not run"
+        return "secrets not scanned"
     minor = len([f for f in state.by_status("parked") if f.category == CATEGORY])
     if minor:
         return f"{minor} minor security finding{'s' if minor != 1 else ''} left"
@@ -283,7 +290,14 @@ def section(state) -> str:
     still = [f for f in state.ledger.values() if f.key and f.status in present]
     reported = [f for f in problems(state) if not f.key]
     if record.get("scan_error"):
-        lines.append(f"Secrets: **not run** — {record['scan_error']}")
+        lines.append(
+            f"Secrets: **not scanned** — {record['scan_error']}"
+            + (
+                ". You chose to continue without the scan"
+                if record.get("scan_skipped") == record["scan_error"]
+                else ""
+            )
+        )
     elif still:
         lines.append(f"Secrets: {len(still)} found in {files}")
     else:
@@ -305,8 +319,9 @@ def section(state) -> str:
         lines.append("Security review: **not finished**")
     else:
         lines.append(
-            "Security review: not needed. The changes don't touch login, requests, queries, "
-            "packages or similar"
+            "Security review: not run. The app recognised nothing in the changes about login, "
+            "requests, queries, packages or similar. Set **Security check** to Always to run it "
+            "every time"
         )
     fixed = [f.id for f in state.by_status("fixed") if f.category == CATEGORY]
     if fixed:

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
+import os
+
 import pytest
 
 from polyglot_ai.core.review import loop_security as security
@@ -11,14 +14,23 @@ from polyglot_ai.core.review.loop import (
     ReviewReply,
     RoundRecord,
     Stop,
+    accept_risks,
     apply_review,
     apply_security,
     rule_on_dispute,
 )
-from polyglot_ai.core.review.loop_changes import ChangeTracker, Changes, FileChange
+from polyglot_ai.core.review.loop_changes import (
+    ChangeTracker,
+    Changes,
+    FileChange,
+    TrackingError,
+    fingerprint_key,
+)
 from polyglot_ai.core.security import find_secrets, redact_secrets_in_content
 
 BODY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9"
+LINES = f"{BODY}{BODY}\n{BODY}{BODY}=="
+PEM = ("Private key", True)
 
 
 @pytest.mark.parametrize(
@@ -27,7 +39,14 @@ BODY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9"
         ("AKIA" + "Q3R7TZ9WPLM2XN8V", "AWS access key", True),
         (f"sk-ant-api03-{BODY}", "API key", True),
         ("AIza" + BODY + "xY2z", "Google API key", True),
-        ("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7bqk3Zxw9", "Private key", True),
+        (f"-----BEGIN RSA PRIVATE KEY-----\n{LINES}\n-----END RSA PRIVATE KEY-----", *PEM),
+        (f"-----BEGIN PRIVATE KEY-----\n{LINES}", *PEM),
+        (f"-----BEGIN ENCRYPTED PRIVATE KEY-----\n{LINES}", *PEM),
+        (f"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\n{LINES}", *PEM),
+        ('K = "-----BEGIN PRIVATE KEY-----\\n' + BODY + "\\n" + BODY + '\\n"', *PEM),
+        *((f"f('gh{kind}_{BODY}{BODY}')", "GitHub token", True) for kind in "pousr"),
+        ("f('glpat-" + "aB3dE5f_G7hJ9kL1mN3pQ5r')", "GitLab token", True),
+        ("f('glpat-" + "aB3dE5fG7hJ9kL1mN3pQ5_rS7t')", "GitLab token", True),
         ('password = "hunter2pass"', "Password or key", False),
         ("DATABASE_PASSWORD=hunter2pass", "Password or key", False),
         ("postgres://app:s3cretPw9@db/x", "Password in an address", False),
@@ -36,9 +55,10 @@ BODY = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9"
 def test_a_secret_is_found_once_named_and_redacted(text, kind, certain):
     ((_, found, sure, value),) = find_secrets(text)
     assert (found, sure) == (kind, certain)
-    assert redact_secrets_in_content(text) != text
-    if "PRIVATE KEY" not in text:
-        assert value not in redact_secrets_in_content(text)
+    hidden = redact_secrets_in_content(f"before\n{text}\nafter = 1\n")
+    assert value not in hidden and find_secrets(hidden) == []
+    assert hidden.startswith("before\n") and hidden.endswith("\nafter = 1\n")
+    assert hidden.count("\n") == text.count("\n") + 3  # line numbers still fit the file
 
 
 @pytest.mark.parametrize(
@@ -76,6 +96,19 @@ def _changes(path, patch):
     [
         ("app/thing.py", "-    if not user.is_staff:\n", "login and permissions"),
         ("app/thing.py", "+cursor.execute(q)\n", "database queries"),
+        *(
+            ("app/thing.py", f"-    {line}\n", "login and permissions")
+            for line in (
+                "if not user.is_authenticated:",
+                "if check_password(raw):",
+                "user_session = start()",
+                "if user.has_perm('tasks.edit'):",
+                "@staff_member_required",
+                "class Edit(LoginRequiredMixin):",
+                "if task.owner != user:",
+                "if (!isAdmin(user)) return",
+            )
+        ),
         ("web/a.jsx", "+<p dangerouslySetInnerHTML={x} />\n", "HTML output"),
         ("frontend/package.json", '+"left-pad": "1"\n', "packages"),
         ("docker-compose.yml", "+ports:\n", "deployment settings"),
@@ -90,6 +123,10 @@ def test_what_a_change_touches(path, patch, area):
     ("path", "patch"),
     [
         ("src/calc.py", "+total = a + b\n context login\n"),
+        *(
+            ("src/calc.py", f"+{line}\n")
+            for line in ("author = book.author", "log_output(x)", "logInfo(x)", "assigning = 1")
+        ),
         ("README.md", "+Set your password and login\n"),
         ("tests/test_login.py", "+client.login(password='x')\n"),
         ("src/styles.css", "+.author { color: red }\n"),
@@ -178,6 +215,86 @@ def test_the_reviewer_cannot_reopen_a_risk_the_user_accepted():
     apply_review(state, _reply(_hole()), {"a.py"})
     assert not state.blocking() and state.rounds[-1].verdict == "approve"
     assert "a risk you accepted" in state.rounds[-1].reviewer_summary
+
+
+def test_accepting_one_risk_covers_only_that_code_at_that_severity():
+    def after(**other):
+        state = _state()
+        first = _hole(title="SQL injection", line=3, evidence="cursor.execute(query)")
+        apply_security(state, [], _reply(first))
+        accept_risks(state, ["F1"], "local only")
+        return apply_security(state, [], _reply({**first, **other})), state
+
+    assert after()[0] == ""
+    # Quoted with more of the line, or moved by an edit above it: the same.
+    assert after(evidence="+    cursor.execute(query)\n     return rows", line=9)[0] == ""
+    for other in (
+        {"evidence": "cursor.execute(raw)", "line": 90},
+        {"line": 90},
+        {"severity": "critical"},
+        {"severity": "critical", "evidence": ""},
+    ):
+        follows, state = after(**other)
+        assert follows == "fix" and state.ledger["F1"].status == "accepted"
+        assert [f.id for f in state.blocking()] == ["F2"]
+        # The ordinary review keeps to the same rule.
+        state = _state()
+        apply_security(state, [], _reply(_hole(title="SQL injection", evidence="execute(query)")))
+        accept_risks(state, ["F1"], "local only")
+        apply_review(state, _reply(_hole(title="SQL injection", severity="critical")), {"a.py"})
+        assert len(state.blocking()) == 1
+
+
+@pytest.mark.parametrize("fold", ["review", "security"])
+def test_two_places_with_one_title_are_two_findings(fold):
+    state = _state(max_rounds=5)
+    pair = [_hole(line=3, evidence="execute(one)"), _hole(line=90, evidence="execute(two)")]
+    said = _reply(*pair, pair[0], _hole(evidence=""))
+    if fold == "security":
+        apply_security(state, [], said)
+    else:
+        apply_review(state, said, {"a.py"})
+    assert [(f.id, f.line) for f in state.blocking()] == [("F1", 3), ("F2", 90)]
+    if fold == "security":
+        # Both reported as fixed, and both still there: neither replaces the other.
+        for finding in state.ledger.values():
+            finding.status = "fixed"
+        assert apply_security(state, [], _reply(*pair)) == "ask"
+        assert {f.line for f in state.blocking()} == {3, 90}
+
+
+@pytest.mark.parametrize(("mode", "blocks"), [("off", False), ("auto", True)])
+def test_a_high_security_finding_of_the_ordinary_review(mode, blocks):
+    """Off is off: such a finding then follows the floor like any other."""
+    state = _state(floor="critical", security=mode)
+    apply_review(state, _reply(_hole(category="security")), {"a.py"})
+    assert bool(state.blocking()) is blocks
+    state.ledger["F1"].status = "open"
+    assert bool(state.blocking()) is blocks
+
+
+@pytest.mark.asyncio
+async def test_fingerprints_need_a_key_that_is_not_in_the_store(tmp_path):
+    root, store = tmp_path / "p", tmp_path / ("c" * 32)
+    root.mkdir()
+    key = fingerprint_key(tmp_path / "data")
+    assert len(key) == 32 and fingerprint_key(tmp_path / "data") == key
+    if os.name == "posix":
+        assert (tmp_path / "data" / "loop-fingerprints.key").stat().st_mode & 0o077 == 0
+    tracker = await ChangeTracker.open(root, store, key=key)
+    before = await tracker.snapshot()
+    (root / "a.py").write_text('password = "hunter2pass"\n')
+    after = await tracker.snapshot()
+    (row,) = (await tracker.new_secrets(before, after))["rows"]
+    guess = hmac.new(store.name.encode(), b"hunter2pass", "sha256").hexdigest()
+    assert not guess.startswith(row["print"])
+    assert not any(key in f.read_bytes() for f in store.iterdir())
+    # Reopened it compares the same; with another key it says it can't.
+    again = await ChangeTracker.open(root, store, key=key)
+    assert (await again.new_secrets(before, after))["rows"] == [row]
+    other = await ChangeTracker.open(root, store, key=b"x" * 32)
+    with pytest.raises(TrackingError, match="record of the secrets"):
+        await other.new_secrets(before, after)
 
 
 def test_an_unknown_setting_is_automatic_and_an_old_loop_loads():

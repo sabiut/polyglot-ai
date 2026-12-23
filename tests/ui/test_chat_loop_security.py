@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QLabel
 
 from polyglot_ai.core.ai.models import StreamChunk
 from polyglot_ai.core.review.loop import LoopState, Phase, Stop
+from polyglot_ai.core.review.loop_changes import ChangeTracker, TrackingError
 from polyglot_ai.ui.panels import chat_loop_ship, chat_review_loop
 from polyglot_ai.ui.panels.chat_ship_dialog import RiskDialog
 
@@ -267,6 +268,40 @@ async def test_a_check_cut_short_is_not_a_pass_and_resumes_alone(qtbot, project)
 
     assert state.stop == Stop.APPROVED and state.round == 1
     assert len(reviewer.requests) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["Scan again", "Continue without the scan"])
+async def test_a_failed_scan_pauses_and_the_user_decides(qtbot, project, monkeypatch, choice):
+    scan, errors = ChangeTracker.new_secrets, ["The disk is full", "The disk is full"]
+
+    async def failing(self, *trees):
+        if errors:
+            raise TrackingError(errors.pop())
+        return await scan(self, *trees)
+
+    monkeypatch.setattr(ChangeTracker, "new_secrets", failing)
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", SAFE_VIEW), _say("Done.")],
+        [_verdict("approve"), _verdict("approve")],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="auto")
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and state.scan_failed
+    assert len(reviewer.requests) == 1  # no security review was paid for yet
+    assert {"Scan again", "Continue without the scan"} <= set(_buttons(panel))
+    if choice == "Scan again":
+        errors.clear()
+
+    await _press(panel, choice)
+
+    assert state.stop == Stop.APPROVED and state.security["reviewed"]
+    report = chat_review_loop.report(LoopState.from_json(state.to_json()), {})
+    notes = "\n".join(chat_loop_ship._notes(panel, state, project, ["src/views.py"]))
+    skipped = choice != "Scan again"
+    assert ("You chose to continue without the scan" in report) is skipped
+    assert ("You continued without the secret scan" in notes) is skipped
+    assert ("secrets not scanned" in report) is skipped
 
 
 @pytest.mark.asyncio

@@ -1201,14 +1201,16 @@ Reattaching alone sends nothing to either model.
 
 When the reviewer has approved and the project's checks have passed, the loop checks security before it finishes:
 
-1. **Secret scan.** The app looks for passwords, keys and tokens the loop added. Secrets that were there before aren't counted. Obvious placeholders are skipped, and so are passwords in tests, documentation and example files. A real provider key counts everywhere. The value is never shown, saved or sent to a model. Private files such as `.env`, and binary or very large files, can't be scanned, and the report names them.
+1. **Secret scan.** The app looks for passwords, keys and tokens the loop added. Secrets that were there before aren't counted. Obvious placeholders are skipped, and so are passwords in tests, documentation and example files. A real provider key or private key counts everywhere. Anything the scan recognizes is hidden before the changes are saved or sent to the reviewer, and only a keyed fingerprint is kept to tell new from old. Private files such as `.env`, and binary or very large files, can't be scanned, and the report names them.
 2. **Security review.** The reviewer reads the changes once more, looking only for security problems such as one user reaching another user's data. On **Automatic** this runs only when the changes touch something like login, requests, uploads, database queries, packages or deployment files. It uses more of the reviewer's allowance. **Always** runs it for every change.
 
 A problem goes back to the builder like any other finding, and the check runs again after the fix. High and critical problems hold up approval even when **Fix findings** is set to critical only.
 
-If a problem is still there after the last round, or the two models call it settled and the check still finds it, the loop pauses for you. Only you can accept a risk, and you have to give a reason. The reason is kept in the report and shown again before you commit. It isn't added to the pull request.
+If a problem is still there after the last round, or the two models call it settled and the check still finds it, the loop pauses for you. Only you can accept a risk, and you have to give a reason. Accepting one covers that code at that severity: the same kind of problem in another place, or a worse one, is asked about again. The reason is kept in the report and shown again before you commit. It isn't added to the pull request.
 
-A check that was cut short never counts as passed: click **Start security check** to finish it. A clean result means these checks found nothing, not that the code is secure. Vulnerable packages aren't looked up yet.
+A check that was cut short never counts as passed: click **Start security check** to finish it. If the secret scan can't run, the loop pauses: choose **Scan again**, or **Continue without the scan**, which the report and the commit window then say. A loop started in an earlier version may not have what the scan needs, so only the second works there.
+
+With the check **Off**, a security problem the ordinary review finds is treated like any other finding, by what **Fix findings** is set to. A clean result means these checks found nothing, not that the code is secure. Vulnerable packages aren't looked up yet.
 
 ### When it stops
 

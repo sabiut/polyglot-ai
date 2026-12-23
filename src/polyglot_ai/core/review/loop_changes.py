@@ -179,10 +179,32 @@ def prune_stores(parent: Path) -> None:
             shutil.rmtree(folder, ignore_errors=True)
 
 
+def fingerprint_key(folder: Path) -> bytes:
+    """This installation's random key for fingerprints, made on first use."""
+    path = Path(folder) / "loop-fingerprints.key"
+    if path.is_symlink():
+        raise TrackingError("Unsafe fingerprint key path.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # Only the user may read it, from the moment it exists.
+        handle = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
+        )
+    except FileExistsError:
+        key = path.read_bytes()
+        if len(key) == 32:
+            return key
+        path.unlink()  # cut short by a crash
+        return fingerprint_key(folder)
+    with os.fdopen(handle, "wb") as file:
+        file.write(key := os.urandom(32))
+    return key
+
+
 class ChangeTracker:
     private = True
 
-    def __init__(self, root, store, git, *, ignored: bool = False):
+    def __init__(self, root, store, git, *, ignored: bool = False, key: bytes = b""):
         self.root = root
         self.store = store
         self.git = git
@@ -192,11 +214,14 @@ class ChangeTracker:
         #: Submodules, whose files Git can't list for the parent: changes
         #: inside them can't be seen, so the loop says so.
         self.skipped: set[str] = set()
+        #: For the fingerprints of secrets. Kept outside the store, whose
+        #: contents alone then don't let anyone test guesses at a password.
+        self._key = key or os.urandom(32)
         # Hash on every pass, but only scan each distinct text for secrets once.
         self._redacted: dict[str, str] = {}
 
     @classmethod
-    async def open(cls, root: Path, store: Path) -> ChangeTracker:
+    async def open(cls, root: Path, store: Path, *, key: bytes = b"") -> ChangeTracker:
         root = Path(root).resolve()
         if not root.is_dir():
             raise TrackingError(f"The project folder {root.name} doesn't exist.")
@@ -216,7 +241,7 @@ class ChangeTracker:
         # A folder its repository ignores (a project under a home folder
         # kept in Git with "*" in .gitignore) has no files for Git to
         # list, so every change in it used to read as "nothing changed".
-        return cls(root, store, None if ignored else git, ignored=ignored)
+        return cls(root, store, None if ignored else git, ignored=ignored, key=key)
 
     def _paths(self):
         if self.git:
@@ -314,23 +339,28 @@ class ChangeTracker:
                 line,
                 kind,
                 certain,
-                hmac.new(self.store.name.encode(), value.encode(), "sha256").hexdigest()[:16],
+                hmac.new(self._key, value.encode(), "sha256").hexdigest()[:16],
             ]
             for line, kind, certain, value in find_secrets(text)
         ]
         key = self._put(json.dumps(rows).encode())
-        note = self.store / f"{digest}.secrets"
+        note = self._note(digest)
         if not note.is_file():
             note.write_text(key, encoding="ascii")
         return self._put(redact_secrets_in_content(text).encode())
 
+    def _note(self, digest: str) -> Path:
+        # Named for the key as well: fingerprints made with another don't compare.
+        return self.store / f"{digest}.{hashlib.sha256(self._key).hexdigest()[:12]}.marks"
+
     def _secrets_in(self, entry) -> list[list]:
         if not entry or entry[1] != "text":
             return []
-        note = self.store / f"{entry[2]}.secrets"
+        note = self._note(entry[2])
         if note.is_symlink() or not note.is_file():
             raise TrackingError(
-                "this loop began in an earlier version of the app, which kept no record to compare"
+                "the record of the secrets that were there before is missing. The loop may have "
+                "begun in an earlier version of the app"
             )
         return json.loads(self._read(note.read_text(encoding="ascii")))
 

@@ -217,7 +217,10 @@ def _notes(panel: "ChatPanel", state: LoopState, root, paths: list[str]) -> list
             f"Your reason: {finding.accepted}"
         )
     if state.security.get("scan_error"):
-        notes.append("The files were not scanned for secrets: " + state.security["scan_error"])
+        notes.append(
+            "You continued without the secret scan, so nobody looked for passwords or keys: "
+            + state.security["scan_error"]
+        )
     if not state.config.from_commit:
         earlier = sorted(set(paths) & set(state.preexisting_paths))
         if earlier:

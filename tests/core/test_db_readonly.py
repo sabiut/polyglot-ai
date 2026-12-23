@@ -7,9 +7,17 @@ write) only cost an extra approval click. These tests pin both
 directions so neither slips during refactors.
 """
 
+import json
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+
 import pytest
 
+from polyglot_ai.core.ai.tools import ToolRegistry, db_tools
 from polyglot_ai.core.ai.tools.db_tools import is_readonly_query
+from polyglot_ai.core.db_explorer import DatabaseConnection
+from polyglot_ai.core.sandbox import Sandbox
 
 
 class TestIsReadOnlyQuery:
@@ -66,6 +74,125 @@ class TestIsReadOnlyQuery:
     def test_empty_query_is_not_readonly(self):
         assert is_readonly_query("") is False
         assert is_readonly_query("   ") is False
+
+
+class TestMarkersInsideTheOtherKind:
+    """A comment marker in a string is text, and so is a quote in a comment."""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT '/*'; DELETE FROM users -- */",
+            'SELECT "/*"; DELETE FROM users -- */',
+            "SELECT `/*`; DELETE FROM users -- */",
+            "SELECT '/*' INTO backup_users FROM users -- */",
+            "SELECT 1 -- /*\n; DELETE FROM users -- */",
+            "SELECT 1 -- '\n; DELETE FROM users -- '",
+            "SELECT 1 /* ' */; DELETE FROM users -- '",
+        ],
+    )
+    def test_a_hidden_write_is_found(self, sql):
+        assert is_readonly_query(sql) is False
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT '/*' AS a, '*/' AS b",
+            "SELECT '/* DELETE */ -- DROP' AS a -- it's fine",
+            "SELECT 1 /* it's a DELETE */ + 2",
+            "-- don't DROP\nSELECT 1",
+        ],
+    )
+    def test_reads_stay_reads(self, sql):
+        assert is_readonly_query(sql) is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["DELETE FROM users", "SELECT '/*'; DELETE FROM users -- */"],
+    ids=["plain", "hidden"],
+)
+async def test_db_query_cannot_write_to_a_read_only_connection(tmp_path, monkeypatch, sql):
+    path = tmp_path / "app.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE users (id INTEGER)")
+        db.execute("INSERT INTO users VALUES (1)")
+        db.commit()
+    conn = DatabaseConnection("app", "sqlite", str(path), read_only=True)
+    manager = SimpleNamespace(get_connection=lambda _name: conn, connection_names=["app"])
+    monkeypatch.setattr(db_tools, "get_global_db_manager", lambda: manager)
+    try:
+        refused = await db_tools.db_query({"connection": "app", "sql": sql})
+        rows = await db_tools.db_query({"connection": "app", "sql": "SELECT id FROM users"})
+    finally:
+        await conn.disconnect()
+    assert "is read-only" in refused
+    assert "returned 1 row" in rows
+
+
+async def test_the_registry_refuses_a_hidden_write_on_a_writable_connection(tmp_path, monkeypatch):
+    def no_connection():
+        raise AssertionError("the query reached the database")
+
+    monkeypatch.setattr(db_tools, "get_global_db_manager", no_connection)
+    result = await ToolRegistry(Sandbox(tmp_path), None).execute(
+        "db_query",
+        json.dumps({"connection": "app", "sql": "SELECT '/*'; DELETE FROM users -- */"}),
+    )
+    assert "Only read-only queries are allowed" in result
+
+
+class TestQuotingOfOneEngine:
+    """Syntax only some engines have must not hide a write from the check."""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT 1 AS ['] INTO t FROM users --'",
+            r"""SELECT '\'' INTO OUTFILE "/tmp/x" -- '""",
+            "SELECT 1 /*! INTO OUTFILE '/tmp/x' */",
+            "SELECT 1 # '\n INTO OUTFILE \"/tmp/x\" -- '",
+            "SELECT $$'$$ AS a INTO t --'",
+            "SELECT $q$'$q$ AS a INTO t --'",
+            "SELECT 1 AS a /* /* */ ' */ INTO t --'",
+            r"SELECT E'\'' AS a INTO t --'",
+            "SELECT 1 AS a -- x\r INTO t",
+            "SELECT 1 AS a$$ INTO t --$$",
+            "SELECT 5--'1' INTO OUTFILE '/tmp/x'",
+            "SELECT 1 /*!50000INTO OUTFILE '/tmp/x' */",
+            "SELECT q'[']' INTO t FROM dual --'",
+        ],
+        ids=[
+            "mssql-brackets",
+            "mysql-backslash",
+            "mysql-versioned-comment",
+            "mysql-hash-comment",
+            "pg-dollar-quote",
+            "pg-tagged-dollar-quote",
+            "pg-nested-comment",
+            "pg-escape-string",
+            "pg-carriage-return",
+            "pg-dollars-in-a-name",
+            "mysql-dashes-without-a-space",
+            "mysql-versioned-comment-with-number",
+            "oracle-q-quote",
+        ],
+    )
+    def test_a_hidden_write_is_found(self, sql):
+        assert is_readonly_query(sql) is False
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            r"SELECT * FROM files WHERE path = 'C:\temp'",
+            "SELECT [it's] FROM [dbo].[Orders]",
+            "SELECT data #>> '{a,b}' FROM docs",
+            "SELECT $$it's fine$$ AS a",
+            "SELECT ARRAY['a', 'b']",
+        ],
+    )
+    def test_reads_stay_reads(self, sql):
+        assert is_readonly_query(sql) is True
 
 
 class TestPragma:

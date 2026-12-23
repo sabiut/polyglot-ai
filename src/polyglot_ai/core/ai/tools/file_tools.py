@@ -57,7 +57,11 @@ async def file_write(sandbox, file_ops, args: dict) -> str:
     path = args.get("path", "")
     content = args.get("content", "")
 
-    from polyglot_ai.core.file_safety import validate_python_syntax, is_sensitive_path
+    from polyglot_ai.core.file_safety import (
+        check_blocked_file,
+        is_sensitive_path,
+        validate_python_syntax,
+    )
 
     try:
         _resolved, rel = file_ops.project_path(path)
@@ -69,6 +73,11 @@ async def file_write(sandbox, file_ops, args: dict) -> str:
             f"Modifications to this path require explicit user approval "
             f"through the approval dialog."
         )
+    # file_ops.write refuses these too, but only after the backup below
+    # would have copied the secret file.
+    blocked = check_blocked_file(rel)
+    if blocked:
+        return f"Error: {blocked}"
 
     syntax_error = validate_python_syntax(content, path)
     if syntax_error:
@@ -88,7 +97,10 @@ async def file_write(sandbox, file_ops, args: dict) -> str:
 
         await asyncio.to_thread(_create_backup, resolved)
 
-    await asyncio.to_thread(file_ops.write, path, content)
+    try:
+        await asyncio.to_thread(file_ops.write, path, content)
+    except (OSError, ValueError) as exc:  # PermissionError is an OSError
+        return f"Error: {exc}"
     return f"Successfully wrote to {path}"
 
 
@@ -100,7 +112,7 @@ async def file_patch(sandbox, file_ops, args: dict) -> str:
     if not path:
         return "Error: No file path provided"
 
-    from polyglot_ai.core.file_safety import is_sensitive_path
+    from polyglot_ai.core.file_safety import check_blocked_file, is_sensitive_path
 
     # Also refuses symlinks and '..': patch exactly the file named,
     # never a symlink's target (it's read directly below).
@@ -113,6 +125,9 @@ async def file_patch(sandbox, file_ops, args: dict) -> str:
             f"Error: '{path}' is a CI/workflow/hooks config path. "
             f"Modifications require explicit user approval."
         )
+    blocked = check_blocked_file(rel)  # before the backup, as in file_write
+    if blocked:
+        return f"Error: {blocked}"
     if not old_text:
         return "Error: No old_text provided"
     if _adds_placeholders(new_text, old_text):

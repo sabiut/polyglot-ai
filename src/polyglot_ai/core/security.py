@@ -102,9 +102,8 @@ _REDACT_PATTERNS = [
     re.compile(r"\b(sk-(?:proj|ant|svcacct|admin|or)-)[A-Za-z0-9_\-]{20,}"),
     re.compile(r"\b(AIza)[0-9A-Za-z_\-]{30,}"),  # Google API keys
     re.compile(r"(key-)[a-zA-Z0-9]{20,}"),
-    re.compile(r"(ghp_)[a-zA-Z0-9]{36,}"),
-    re.compile(r"(gho_)[a-zA-Z0-9]{36,}"),
-    re.compile(r"(glpat-)[a-zA-Z0-9\-]{20,}"),
+    re.compile(r"(gh[oprsu]_)[a-zA-Z0-9]{36,}"),
+    re.compile(r"(glpat-)[a-zA-Z0-9_\-]{20,}"),
 ]
 
 # ── Allowed MCP server commands ───────────────────────────────────
@@ -145,18 +144,35 @@ def is_secret_file(path: Path) -> bool:
 #: (``API_KEY=`` stays, the value goes), so the model still sees *what*
 #: was there without seeing the secret.
 _SECRET_KEYWORDS = r"(?:SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS?)"
+_KEY_HEAD = r"-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----"
+_KEY_END = r"-----END\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----"
+#: Between a key's lines, also when it is written as a string or shown in a diff.
+_KEY_GAP = r"(?:\\[nr]|[\s\"'+\-|,\\])*"
+_KEY_NOTES = (  # "Proc-Type: 4,ENCRYPTED" and the like, before the key itself
+    r"(?:" + _KEY_GAP + r"(?:Proc-Type|DEK-Info|Version|Comment|Hash):(?:(?!\\n)[^\n])*)*"
+)
+#: The whole key: up to its END line, or as far as the key goes when that is cut off.
+_PRIVATE_KEY = re.compile(
+    _KEY_HEAD
+    + r"(?:[A-Za-z0-9+/=\s\\\"',:.|\-]{0,20000}?"
+    + _KEY_END
+    + r"|"
+    + _KEY_NOTES
+    + r"(?:"
+    + _KEY_GAP
+    + r"[A-Za-z0-9+/=]{16,})+(?:(?:\\n|\n[+\- ]?)[A-Za-z0-9+/=]+(?=\s*(?:$|[\n\"'\\])))?)?"
+)
 _CONTENT_SECRET_PATTERNS = [
+    _PRIVATE_KEY,
     re.compile(r"(?:sk|pk|rk)-[a-zA-Z0-9]{20,}"),  # OpenAI style
     re.compile(r"\bsk-(?:proj|ant|svcacct|admin|or)-[A-Za-z0-9_\-]{20,}"),  # OpenAI, Anthropic
     re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),  # Google
     re.compile(r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),  # Stripe
-    re.compile(r"ghp_[a-zA-Z0-9]{36,}"),  # GitHub PAT
-    re.compile(r"gho_[a-zA-Z0-9]{36,}"),  # GitHub OAuth
+    re.compile(r"gh[oprsu]_[a-zA-Z0-9]{36,}"),  # GitHub: personal, OAuth, app, refresh
     re.compile(r"github_pat_[A-Za-z0-9_]{40,}"),  # GitHub fine-grained PAT
-    re.compile(r"glpat-[a-zA-Z0-9\-]{20,}"),  # GitLab PAT
+    re.compile(r"glpat-[a-zA-Z0-9_\-]{20,}"),  # GitLab PAT
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),  # Slack
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),  # AWS access key (long-lived / session)
-    re.compile(r"-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|DSA\s+)?PRIVATE\s+KEY-----"),
     re.compile(r"-----BEGIN\s+CERTIFICATE-----"),  # Certificates
     # Credentials inside URLs: postgres://user:pass@host → postgres://[…]@host
     re.compile(r"(?<=://)[^\s:/@'\"]+:[^\s@/'\"]+(?=@)"),
@@ -185,7 +201,9 @@ _CONTENT_SECRET_PATTERNS = [
 
 def _redact_match(match: re.Match) -> str:
     keep = match.groupdict().get("keep") or ""
-    return keep + "[SECRET_REDACTED]"
+    # Lines stay where they are: a reviewer's line numbers have to fit the file.
+    gone = match.group()[len(keep) :] if match.group().startswith(keep) else match.group()
+    return keep + "[SECRET_REDACTED]" + "\n" * gone.count("\n")
 
 
 def scan_content_for_secrets(content: str, max_scan: int = 50_000) -> list[str]:
@@ -199,7 +217,7 @@ def scan_content_for_secrets(content: str, max_scan: int = 50_000) -> list[str]:
     for pattern in _CONTENT_SECRET_PATTERNS:
         if pattern.search(sample):
             findings.append(f"Matches secret pattern: {pattern.pattern[:60]}")
-    return findings
+    return findings or sorted({f"Looks like: {kind}" for _, kind, _, _ in find_secrets(sample)})
 
 
 # ── Secrets one by one ───────────────────────────────────────────
@@ -212,14 +230,19 @@ _SECRET_KINDS = [
     (
         "Private key",
         True,
-        r"-----BEGIN\s+(?:[A-Z]+\s+)?PRIVATE\s+KEY-----(?:\\n|\\r|[\s\"'+])*"
-        r"(?P<value>[A-Za-z0-9+/=]{20,})",
+        # All of it: the first line of an OpenSSH key is the same in every key.
+        _KEY_HEAD
+        + _KEY_NOTES
+        + _KEY_GAP
+        + r"(?P<value>[A-Za-z0-9+/=]{20,}(?:"
+        + _KEY_GAP
+        + r"[A-Za-z0-9+/=]{20,})*)",
     ),
     ("API key", True, r"\b(?P<value>sk-(?:proj|ant|svcacct|admin|or)-[A-Za-z0-9_\-]{20,})"),
     ("API key", True, r"\b(?P<value>sk-[A-Za-z0-9]{20,})"),
     ("Google API key", True, r"\b(?P<value>AIza[0-9A-Za-z_\-]{30,})"),
     ("Stripe live key", True, r"\b(?P<value>(?:sk|rk)_live_[A-Za-z0-9]{16,})"),
-    ("GitHub token", True, r"\b(?P<value>(?:gh[opsu]_[A-Za-z0-9]{36,}|github_pat_\w{40,}))"),
+    ("GitHub token", True, r"\b(?P<value>(?:gh[oprsu]_[A-Za-z0-9]{36,}|github_pat_\w{40,}))"),
     ("GitLab token", True, r"\b(?P<value>glpat-[A-Za-z0-9\-_]{20,})"),
     ("Slack token", True, r"\b(?P<value>xox[baprs]-[A-Za-z0-9-]{10,})"),
     ("AWS access key", True, r"\b(?P<value>(?:AKIA|ASIA)[0-9A-Z]{16})\b"),
@@ -256,7 +279,10 @@ _NOT_LITERAL = re.compile(
 
 
 def _is_real(value: str, certain: bool) -> bool:
-    if _PLACEHOLDER.search(value) or len(set(value)) < 6:
+    if len(set(value)) < 6:
+        return False
+    # A long key can spell "fake" by chance.
+    if len(value) < 200 and _PLACEHOLDER.search(value):
         return False
     return certain or bool(
         not _NOT_LITERAL.search(value) and re.search(r"[A-Za-z]", value) and re.search(r"\d", value)
@@ -268,17 +294,22 @@ def find_secrets(text: str) -> list[tuple[int, str, bool, str]]:
 
     The value is for the caller to compare or fingerprint, never to show.
     """
-    found: list[tuple[int, str, bool, str]] = []
-    taken: list[tuple[int, int]] = []
+    return [
+        (text.count("\n", 0, start) + 1, kind, certain, text[start:end])
+        for start, end, kind, certain in _secret_spans(text)
+    ]
+
+
+def _secret_spans(text: str) -> list[tuple[int, int, str, bool]]:
+    taken: list[tuple[int, int, str, bool]] = []
     for kind, certain, pattern in _SECRET_KINDS:
         for match in pattern.finditer(text):
             start, end = match.span("value")
-            if any(start < b and a < end for a, b in taken):
+            if any(start < b and a < end for a, b, _, _ in taken):
                 continue  # already reported by the more exact pattern
             if _is_real(match["value"], certain):
-                taken.append((start, end))
-                found.append((text.count("\n", 0, start) + 1, kind, certain, match["value"]))
-    return sorted(found)
+                taken.append((start, end, kind, certain))
+    return sorted(taken)
 
 
 # ── Cached secret scan for file paths ────────────────────────────
@@ -360,6 +391,11 @@ def redact_secrets_in_content(text: str) -> str:
         return text
     for pattern in _CONTENT_SECRET_PATTERNS:
         text = pattern.sub(_redact_match, text)
+    # Whatever the scan can still find is a secret by its own account: the
+    # two lists can't drift apart into "found, and sent all the same".
+    for start, end, _, _ in reversed(_secret_spans(text)):
+        lines = "\n" * text.count("\n", start, end)
+        text = text[:start] + "[SECRET_REDACTED]" + lines + text[end:]
     return text
 
 

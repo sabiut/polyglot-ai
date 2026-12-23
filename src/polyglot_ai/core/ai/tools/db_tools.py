@@ -86,31 +86,87 @@ _WRITE_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
-# Strip single-quoted, double-quoted, and backtick-quoted strings so keywords
-# inside string literals don't trigger the write-keyword check.
-_STRING_LITERAL_RE = re.compile(
-    r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`",
-    re.DOTALL,
+# Quoted text and comments, whose contents must not trigger the write-keyword
+# check. Engines disagree on what counts: ``[']`` is a name in SQL Server but
+# opens a string in PostgreSQL. So there is one pattern per engine.
+_SINGLE = r"'(?:''|[^'])*'"
+_DOUBLE = r"\"(?:\"\"|[^\"])*\""
+_BACKTICK = r"`(?:``|[^`])*`"
+_BLOCK = r"/\*.*?\*/"
+_NESTED_BLOCK = r"(?P<nested>/\*)"  # _comment_end finds where it closes
+_LINE = r"--[^\n]*"
+
+
+def _syntax(quoted: tuple[str, ...], comments: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(f"(?P<quoted>{'|'.join(quoted)})|{'|'.join(comments)}", re.DOTALL)
+
+
+_SYNTAXES = (
+    # SQLite
+    _syntax((_SINGLE, _DOUBLE, _BACKTICK, r"\[[^\]]*\]"), (_BLOCK, _LINE)),
+    # SQL Server
+    _syntax((_SINGLE, _DOUBLE, r"\[(?:\]\]|[^\]])*\]"), (_NESTED_BLOCK, _LINE)),
+    # PostgreSQL: E'\'' and $tag$...$tag$ strings; \r also ends a line comment.
+    _syntax(
+        (
+            r"(?<![\w$])[eE]'(?:''|\\.|[^'\\])*'",
+            _SINGLE,
+            _DOUBLE,
+            r"(?<![\w$])(?P<tag>\$(?:[^\W\d]\w*)?\$).*?(?P=tag)",
+        ),
+        (_NESTED_BLOCK, r"--[^\r\n]*"),
+    ),
+    # MySQL and MariaDB: backslash escapes, and ``--`` needs a space after it.
+    # The contents of ``/*! ... */`` are run, so only its opening is removed.
+    _syntax(
+        (r"'(?:''|\\.|[^'\\])*'", r"\"(?:\"\"|\\.|[^\"\\])*\"", _BACKTICK),
+        (r"/\*M?!\d*", _BLOCK, r"--(?=[\x00-\x20]|\Z)[^\n]*", r"\#[^\n]*"),
+    ),
+    # Oracle: q'[...]' strings
+    _syntax(
+        (
+            r"(?<![\w$#])[nN]?[qQ]'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>"
+            r"|(?P<delimiter>[^\s\[{(<]).*?(?P=delimiter))'",
+            _SINGLE,
+            _DOUBLE,
+        ),
+        (_BLOCK, _LINE),
+    ),
 )
 
+_COMMENT_MARK_RE = re.compile(r"/\*|\*/")
 
-def _strip_comments_and_strings(sql: str) -> str:
-    """Remove SQL comments and string literals for keyword scanning.
 
-    Strings are stripped **before** line comments because a ``--``
-    sequence is valid content inside a quoted string (e.g.
-    ``SELECT '"; DROP TABLE x--' AS s``). Stripping comments first
-    would consume everything from the inline ``--`` to end-of-line,
-    leaving the opening quote of the literal dangling so the literal
-    no longer matches the string regex — and the bare ``DROP`` then
-    leaks into the keyword scan.
+def _comment_end(sql: str, start: int) -> int | None:
+    """Where the nestable comment opening at *start* ends, if it does."""
+    depth = 0
+    for mark in _COMMENT_MARK_RE.finditer(sql, start):
+        depth += 1 if mark[0] == "/*" else -1
+        if depth == 0:
+            return mark.end()
+    return None
+
+
+def _strip_comments_and_strings(sql: str, syntax: re.Pattern[str]) -> str:
+    """Remove comments and quoted text, as one engine reads them.
+
+    Both are matched in **one** left-to-right pass, so whichever opens
+    first wins, as in the database's own parser. With a pass for each,
+    a marker inside the other kind was taken for a real one: the ``/*``
+    in ``SELECT '/*'; DELETE FROM users -- */`` is only text, but
+    stripping block comments first hid the ``DELETE`` from the scan.
     """
-    sql = _BLOCK_COMMENT_RE.sub(" ", sql)
-    sql = _STRING_LITERAL_RE.sub("''", sql)
-    sql = _LINE_COMMENT_RE.sub(" ", sql)
-    return sql
+    kept = []
+    position = 0
+    while match := syntax.search(sql, position):
+        kept.append(sql[position : match.start()])
+        kept.append("''" if match["quoted"] else " ")
+        position = match.end()
+        if "nested" in syntax.groupindex and match["nested"]:
+            # Never closed: an error in the engine. Keep scanning its text.
+            position = _comment_end(sql, match.start()) or position
+    kept.append(sql[position:])
+    return "".join(kept)
 
 
 def is_readonly_query(sql: str) -> bool:
@@ -122,11 +178,19 @@ def is_readonly_query(sql: str) -> bool:
     - Queries containing any write keyword outside of string literals
     - Queries whose first non-comment token is not in _READONLY_PREFIXES
       (with a special allowance for pure SELECT-only CTEs starting with WITH)
+
+    The engine isn't known here, so the query must pass as each supported
+    engine would read it. Refusing an odd read is the safe mistake.
     """
     if not sql or not sql.strip():
         return False
+    return all(
+        _is_readonly_text(_strip_comments_and_strings(sql, syntax).strip()) for syntax in _SYNTAXES
+    )
 
-    cleaned = _strip_comments_and_strings(sql).strip()
+
+def _is_readonly_text(cleaned: str) -> bool:
+    """The checks of :func:`is_readonly_query`, on SQL already stripped."""
     if not cleaned:
         return False
 

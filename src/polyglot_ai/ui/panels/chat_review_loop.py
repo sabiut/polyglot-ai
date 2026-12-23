@@ -584,6 +584,7 @@ def resume_loop(
     refresh: bool = False,
     waive_checks: bool = False,
     accept: tuple[list[str], str] | None = None,
+    skip_scan: bool = False,
     attachments: tuple[str, list] | None = None,
 ) -> bool:
     """Carry on a stopped loop. ``accept`` is (finding ids, reason): security risks you accept."""
@@ -598,6 +599,8 @@ def resume_loop(
         panel._add_system_message(
             "Reopen the original project to resume this loop. Older loops without a project ID must be restarted."
         )
+        return False
+    if skip_scan and not (state.security_pending and state.scan_failed):
         return False
     if waive_checks and (answer or not state.paused_for_checks):
         return False
@@ -636,6 +639,9 @@ def resume_loop(
     except ImageUnavailable as error:
         panel._add_system_message(str(error))
         return False
+    if skip_scan:
+        # For this error only: a later scan that fails some other way asks again.
+        state.security["scan_skipped"] = state.security["scan_error"]
     if accept is not None or state.stop == Stop.SECURITY:
         if accept is not None:
             taken = accept_risks(state, *accept)
@@ -1109,7 +1115,11 @@ class ReviewLoop:
 
     async def run(self, *, resuming: bool) -> None:
         from polyglot_ai.constants import DATA_DIR
-        from polyglot_ai.core.review.loop_changes import ChangeTracker, TrackingError
+        from polyglot_ai.core.review.loop_changes import (
+            ChangeTracker,
+            TrackingError,
+            fingerprint_key,
+        )
 
         state = self.state
         panel = self.panel
@@ -1132,7 +1142,11 @@ class ReviewLoop:
                 state.finish(Stop.EXPIRED, "Start a new loop to record a fresh baseline.")
                 return
             self.ensure_active()
-            self.tracker = await ChangeTracker.open(panel._get_project_root(), store)
+            self.tracker = await ChangeTracker.open(
+                panel._get_project_root(),
+                store,
+                key=await asyncio.to_thread(fingerprint_key, DATA_DIR),
+            )
             if not state.base_tree:
                 state.base_tree = state.last_tree = await self._baseline()
             if not resuming and state.phase == Phase.BUILD.value:
@@ -1581,12 +1595,21 @@ class ReviewLoop:
             record.update(files=found["files"], unscanned=found["unscanned"])
         except (TrackingError, OSError, ValueError) as error:
             logger.warning("review loop: the secret scan failed", exc_info=True)
-            record["scan_error"] = str(error)[:200] or type(error).__name__
+            record["scan_error"] = str(error)[:300].rstrip(".") or type(error).__name__
+            record["scan_skipped"] = state.security.get("scan_skipped", "")
         self.ensure_active()
         # Saved before the model is asked: a stop from here on is a
         # security check that isn't finished, not a missing review.
         state.security = record
         await self._save()
+        if state.scan_failed:
+            # Before the review, which costs something: not having looked
+            # is no pass, and whether that matters is for the user to say.
+            return (
+                Stop.FAILED,
+                f"The secret scan couldn't run: {record['scan_error']}. Try again, or continue "
+                "without it.",
+            )
         reply = None
         if record["needed"] and not reviewed:
             result = await self._security_review(cumulative, touched)
@@ -3508,7 +3531,10 @@ def security_card(state: LoopState, reply, before: set[str]) -> str:
     return "\n\n".join(lines)
 
 
-def security_problem(finding) -> str:
+def security_problem(finding, state: LoopState) -> str:
+    similar = ", ".join(
+        f.id for f in security.accepted(state) if f.fingerprint == finding.fingerprint
+    )
     where = f"{finding.file}:{finding.line}" if finding.line else finding.file
     parts = [f"**{finding.id}: {finding.title}** ({finding.severity}, `{where}`)", finding.body]
     for label, value in (
@@ -3516,6 +3542,10 @@ def security_problem(finding) -> str:
         ("Who it affects", finding.impact),
         ("Suggested fix", finding.suggestion),
         ("The builder's objection", finding.dispute),
+        (
+            "Not covered by what you accepted before",
+            f"{similar} looks similar, but this is in other code or more severe" if similar else "",
+        ),
     ):
         if value:
             parts.append(f"{label}: {value}")
@@ -3729,7 +3759,7 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         ]
     elif stop == Stop.SECURITY:
         for finding in security.problems(state):
-            panel._add_system_message(security_problem(finding))
+            panel._add_system_message(security_problem(finding, state))
         if state.round < MAX_ROUNDS:
             actions = [("Send to the builder", lambda: resume_loop(panel, state))]
     elif stop == Stop.ROUND_CAP and state.config.max_rounds < MAX_ROUNDS:
@@ -3743,6 +3773,10 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         label, what_next = next_step(state)
         panel._add_system_message(what_next)
         actions = [(label, lambda: resume_loop(panel, state))]
+        if state.security_pending and state.scan_failed:
+            actions.append(
+                ("Continue without the scan", lambda: resume_loop(panel, state, skip_scan=True))
+            )
     elif state.paused_for_checks:
         actions = [("Approve anyway", lambda: resume_loop(panel, state, waive_checks=True))]
     if state.can_accept_risk:
@@ -3777,6 +3811,12 @@ def next_step(state: LoopState) -> tuple[str, str]:
     builder = model_catalog.display_name(state.builder_id)
     reviewer = model_catalog.display_name(state.reviewer_id)
     phase = state.stopped_in or Phase.REVIEW.value
+    if state.security_pending and state.scan_failed:
+        return (
+            "Scan again",
+            "**Next:** the app looks for passwords and keys in the approved changes again. "
+            "**Continue without the scan** goes on without having looked, and the report says so.",
+        )
     if state.security_pending:
         return (
             "Start security check",
@@ -4003,7 +4043,12 @@ class LoopSetup(QFrame):
         for title, value, tip in [
             ("Automatic", "auto", "A security review only when the changes touch such code."),
             ("Always", "always", "A security review of every change."),
-            ("Off", "off", "No secret scan and no security review."),
+            (
+                "Off",
+                "off",
+                "No secret scan and no security review. A security problem the ordinary review "
+                "finds is then treated like any other, by what Fix findings is set to.",
+            ),
         ]:
             self.security.addItem(title, value)
             self.security.setItemData(self.security.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
