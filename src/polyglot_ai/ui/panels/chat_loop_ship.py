@@ -141,13 +141,31 @@ async def show_card(panel: "ChatPanel", state: LoopState, mode: str | None = Non
     if not await still_current(facts):
         return
     pr = None
-    if facts.gh and facts.remote and facts.branch and not facts.on_default:
+    if state.pr_checkout and state.pr_url:
+        pr = (int(state.pr_url.rsplit("/", 1)[1]), state.pr_url)
+    elif (
+        facts.gh
+        and facts.remote
+        and facts.branch
+        and not facts.on_default
+        # A legacy binding has no provider. Only try gh on a known GitHub host.
+        and (not state.pr_checkout or state.pr_checkout["remote"].lower().startswith("github.com/"))
+    ):
         pr = await asyncio.to_thread(ship.open_pr, root, facts.branch)
         # The hosting CLI may take long enough for a checkout change.
         if not await still_current():
             return
     mode = mode or project_mode(panel)
     keys, why = ship.routes(facts, mode, pr)
+    if state.pr_checkout and not why:
+        from polyglot_ai.core.review.pr.workspace import push_problem
+
+        problem = await asyncio.to_thread(push_problem, state.pr_checkout, state.pr_url)
+        if not await still_current():
+            return
+        if problem:
+            panel._add_system_message(problem + " You can still commit locally.")
+            keys, pr = [ship.COMMIT], None
     if why:
         panel._add_system_message(f"**Not committed** · {why}")
         return
@@ -189,7 +207,7 @@ async def show_card(panel: "ChatPanel", state: LoopState, mode: str | None = Non
         f"on {where}. Nothing is committed until you confirm."
     ]
     if pr:
-        lines.append(f"This branch has pull request #{pr[0]}: {pr[1]}")
+        lines.append(f"This branch has {ship.request_name(pr)}: {pr[1]}")
     if facts.behind:
         lines.append(
             f"{facts.upstream} has {facts.behind} commit{'s' if facts.behind != 1 else ''} "
@@ -325,6 +343,16 @@ class _Operation:
                 "The project or conversation changed. Reopen the original project to continue."
             )
 
+    async def verify_request(self):
+        if not self.state.pr_checkout:
+            return
+        from polyglot_ai.core.review.pr.workspace import push_problem
+
+        problem = await asyncio.to_thread(push_problem, self.state.pr_checkout, self.state.pr_url)
+        self.check()
+        if problem:
+            raise ship.ShipError(problem)
+
     async def checkout(self, branch, head):
         self.check()
         facts = await asyncio.to_thread(ship.verify_checkout, self.root, self.facts, branch, head)
@@ -440,6 +468,10 @@ async def run(op: _Operation, route: str, pr, plan: Plan, *, existing=False) -> 
                     + ". Review the changes again before committing."
                 )
                 return
+        if state.pr_checkout and route != ship.COMMIT:
+            if route != ship.PUSH_PR or not pr or pr[1] != state.pr_url:
+                raise ship.ShipError("The selected request does not match the reviewed request.")
+            await op.verify_request()
         if state.pr_checkout and not existing:
             from polyglot_ai.core.review.pr.workspace import checkout_problem
 
@@ -477,6 +509,8 @@ async def run(op: _Operation, route: str, pr, plan: Plan, *, existing=False) -> 
                 f"**Committed** · `{sha[:7]}` on `{branch}`: {plan.message.splitlines()[0]}"
             )
         if route != ship.COMMIT:
+            # A commit hook may take long enough for the request to change.
+            await op.verify_request()
             current = await op.checkout(branch, sha)
             await asyncio.to_thread(
                 ship.push, root, facts.remote, branch, set_upstream=not current.upstream, sha=sha
@@ -487,7 +521,7 @@ async def run(op: _Operation, route: str, pr, plan: Plan, *, existing=False) -> 
             panel._add_system_message(f"**Pushed** · `{branch}` to {facts.remote}.")
         if route == ship.PUSH_PR and pr:
             state.shipped["pr"] = pr[1]
-            panel._add_system_message(f"Pull request #{pr[0]} now has the commit: {pr[1]}")
+            panel._add_system_message(f"Pushed the branch for {ship.request_name(pr)}: {pr[1]}")
         elif route in (ship.COMMIT_PR, ship.BRANCH_PR):
             await _open_pr(op, branch, plan)
         elif facts.on_default and route in (ship.COMMIT, ship.COMMIT_PUSH):

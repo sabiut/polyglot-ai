@@ -386,6 +386,7 @@ def start_loop(
     verification_only: bool = False,
     goals: tuple[str, ...] = (),
     pr_target=None,
+    pr_url="",
     pr_items=(),
     again=None,
 ) -> bool:
@@ -528,6 +529,7 @@ def start_loop(
     state.confirmed_count = len(confirmed)
     if pr_target:
         state.pr_checkout = binding
+        state.pr_url = pr_url
     state.verification_only = verification_only
     state.verification_plan = list(goals) or verification.plan(
         verification.request_text(state), required=config.require_functional
@@ -771,6 +773,32 @@ def unwritable_project(root) -> str:
 def matches_project(panel, state):
     root = panel._get_project_root()
     return bool(root and panel._tool_registry and state.project_key == panel._context_key(root))
+
+
+def action_guard(panel, root):
+    """Bind deferred UI work to the original project, conversation and fix loop."""
+    conversation = panel._current_conversation
+    state = panel._saved_loop
+    binding = state.pr_checkout.copy() if state and state.pr_checkout else None
+
+    def current():
+        if panel._get_project_root() != root or panel._current_conversation is not conversation:
+            return False
+        if not binding:
+            return True
+        if panel._saved_loop is not state or not matches_project(panel, state):
+            return False
+        from polyglot_ai.core.review.pr.workspace import checkout_problem
+
+        if problem := checkout_problem(root, binding):
+            loop = panel._review_loop
+            if loop and loop.state is state:
+                loop.invalidate_checkout(problem)
+            panel._add_system_message(problem)
+            return False
+        return True
+
+    return current
 
 
 def _confirm_extra_round(panel, state):
@@ -1333,6 +1361,10 @@ async def restore(panel: "ChatPanel", conv_id: int) -> None:
 # ── The loop ────────────────────────────────────────────────────────
 
 
+class _CheckoutChanged(Exception):
+    """A reviewer read would cross the saved PR checkout boundary."""
+
+
 class ReviewLoop:
     def __init__(self, panel: "ChatPanel", state: LoopState) -> None:
         self.panel = panel
@@ -1363,16 +1395,29 @@ class ReviewLoop:
         if not self.active():
             raise asyncio.CancelledError
 
+    def invalidate_checkout(self, problem):
+        from polyglot_ai.core.ai.context_budget import RequestPrefix
+
+        self.checkout_error = problem
+        self.excerpts.clear()
+        self.prefix = RequestPrefix()
+
     async def checkout_ready(self) -> bool:
         """Recheck after model/approval waits. A mismatch stops the entire tool batch."""
         if self.state.pr_checkout and not self.checkout_error:
             from polyglot_ai.core.review.pr.workspace import checkout_problem
 
-            self.checkout_error = await asyncio.to_thread(
+            problem = await asyncio.to_thread(
                 checkout_problem, self.panel._get_project_root(), self.state.pr_checkout
             )
             self.ensure_active()
+            if problem:
+                self.invalidate_checkout(problem)
         return not self.checkout_error
+
+    async def _require_checkout(self):
+        if not await self.checkout_ready():
+            raise _CheckoutChanged(self.checkout_error)
 
     async def execute(self, call, arguments):
         self.ensure_active()
@@ -1385,7 +1430,7 @@ class ReviewLoop:
         self.ensure_active()
         from .chat_panel import _REVIEW_TOOLS
 
-        if call.function_name not in _REVIEW_TOOLS and not await self.checkout_ready():
+        if not await self.checkout_ready():
             return self.checkout_error
         # Both snapshotting and checking Git can take long enough for new instructions.
         if call.function_name not in _REVIEW_TOOLS and chat_queue.pending(self.panel):
@@ -1693,6 +1738,8 @@ class ReviewLoop:
                     return
                 state.phase, state.fix_reason = Phase.FIX.value, outcome[1]
                 await self._save()
+        except _CheckoutChanged as error:
+            state.finish(Stop.STOPPED, str(error))
         except ImageUnavailable as error:
             state.image_warning = str(error)
             state.finish(Stop.FAILED, "Visual verification paused.")
@@ -2104,6 +2151,7 @@ class ReviewLoop:
                 loop_changes=loop_changes,
                 max_tool_rounds=DEPTH_TOOL_ROUNDS[state.config.depth],
                 ensure_active=self.ensure_active,
+                check_checkout=self._require_checkout if self.state.pr_checkout else None,
                 on_status=lambda text: panel._set_agent_status(f"Security check · {text}"),
                 result=result,
                 follow_up=lambda reply: evidence_request(reply, floor),
@@ -2404,6 +2452,7 @@ class ReviewLoop:
                 loop_changes=loop_changes,
                 max_tool_rounds=DEPTH_TOOL_ROUNDS[depth],
                 ensure_active=self.ensure_active,
+                check_checkout=self._require_checkout if self.state.pr_checkout else None,
                 on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
                 result=result,
                 requirements=state.requirements,
@@ -2694,6 +2743,7 @@ class ReviewLoop:
                 # An audit reads far more than a review of one change.
                 max_tool_rounds=DEPTH_TOOL_ROUNDS[depth] * 2,
                 ensure_active=self.ensure_active,
+                check_checkout=self._require_checkout if self.state.pr_checkout else None,
                 on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
                 result=result,
                 follow_up=lambda reply: evidence_request(reply, state.floor),

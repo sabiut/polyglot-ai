@@ -23,7 +23,7 @@ from .. import env_template, loop_ship
 from ..loop_changes import fingerprint_key
 from . import github, gitlab, posting, report, snapshot
 from .github import GitHubError
-from .models import PrReview, State
+from .models import PrReview, PullRequest, State
 
 
 def _validate(review):
@@ -82,12 +82,8 @@ def checkout_problem(root, binding, *, facts=None):
     return ""
 
 
-def fix_target(review, root):
-    """Check live authorship, source and local checkout. Never switch branches."""
-    _validate(review)
-    pr = review.pr
-    if not root or pr.branch == pr.base:
-        raise GitHubError("Open your reviewed feature branch as the project first.")
+def _live_source(pr):
+    """Check the provider's open request and its source, including upstream PRs from forks."""
     if pr.provider == "github":
         login = github._json(["api", "--hostname", pr.host, "user"])["login"]
         raw = github._api(pr, f"pulls/{pr.number}")
@@ -101,7 +97,8 @@ def fix_target(review, root):
             and raw["user"]["login"] == login
             and head["ref"] == pr.branch
             and head["sha"] == pr.head
-            and github.freshness(pr)[0] == "current"
+            and not raw.get("merged")
+            and (not pr.base or github.freshness(pr)[0] == "current")
         )
     else:
         login = gitlab._api(pr.host, "user")["username"]
@@ -113,9 +110,10 @@ def fix_target(review, root):
             and live.state == "open"
             and live.author == login
             and live.branch == pr.branch
-            and (live.head, live.base, live.merge_base) == (pr.head, pr.base, pr.merge_base)
+            and live.head == pr.head
+            and (not pr.base or (live.base, live.merge_base) == (pr.base, pr.merge_base))
         )
-    if not valid or not login or login != pr.author:
+    if not valid or not login or (pr.author and login != pr.author):
         raise GitHubError(
             "Fix these requires your own open, current review and a verified source branch."
         )
@@ -125,7 +123,47 @@ def fix_target(review, root):
         raise GitHubError(
             "Fix these requires a feature branch, not the source repository's default branch."
         )
-    target = (root, pr.branch, pr.head, f"{pr.host}/{source}")
+    return f"{pr.host}/{source}"
+
+
+def push_problem(binding, url):
+    """The saved local commit is the expected remote tip until the push succeeds."""
+    if not binding:
+        return ""
+    if not url:
+        return "No saved request link. Review the request again before pushing."
+    try:
+        link = github.parse_link(url)
+        provider = "github" if link else "gitlab"
+        link = link or gitlab.parse_link(url)
+        if not link or link[0].casefold() != binding["remote"].split("/")[0].casefold():
+            return "The request host does not match the original checkout."
+        pr = PullRequest(
+            *link, url, provider=provider, head=binding["head"], branch=binding["branch"]
+        )
+        if _live_source(pr).casefold() == binding["remote"].casefold():
+            return ""
+    except (
+        GitHubError,
+        OSError,
+        subprocess.SubprocessError,
+        AttributeError,
+        TypeError,
+        KeyError,
+        ValueError,
+    ):
+        pass
+    return "Push unavailable. Could not verify the original open request, account, source branch and commit. Review again before pushing."
+
+
+def fix_target(review, root):
+    """Check live authorship, source and local checkout. Never switch branches."""
+    _validate(review)
+    pr = review.pr
+    if not root or not pr.author or not pr.base or pr.branch == pr.base:
+        raise GitHubError("Open your reviewed feature branch as the project first.")
+    source = _live_source(pr)
+    target = (root, pr.branch, pr.head, source)
     check_checkout(*target)
     return target
 
@@ -159,7 +197,7 @@ def _omissions(count):
 
 @dataclass
 class SearchIndex:
-    lines: list[str]
+    lines: list[tuple[str, str]]
     words: dict[str, list[int]]
     limited: bool = False
     omitted: int = 0
@@ -175,20 +213,35 @@ class SearchIndex:
                 if remaining < 0 or len(index.lines) >= 80000:
                     index.limited = True
                     return index
-                for word in set(re.findall(r"\w+", line.casefold())):
+                for word in {word.casefold() for word in re.findall(r"\w+", line)}:
                     index.words.setdefault(word, []).append(len(index.lines))
-                shown = re.sub(r"[\x00-\x08\x0a-\x1f\x85\u2028\u2029]", "", line[:500])
-                index.lines.append(f"{name}:{n}  {shown}")
+                index.lines.append((f"{name}:{n}", line))
         return index
 
+    def _excerpt(self, i, term):
+        location, line = self.lines[i]
+        if len(line) > 500:
+            # Fold each identifier separately so Unicode case expansion does
+            # not move the window away from its original source position.
+            match = next(m for m in re.finditer(r"\w+", line) if m.group().casefold() == term)
+            width = max(500, len(match.group()))
+            start = max(
+                0, min(match.start() - (width - len(match.group())) // 2, len(line) - width)
+            )
+            end = start + width
+            line = ("…" if start else "") + line[start:end] + ("…" if end < len(line) else "")
+        shown = re.sub(r"[\x00-\x08\x0a-\x1f\x85\u2028\u2029]", "", line)
+        return f"{location}  {shown}"
+
     def search(self, query):
-        hits = self.words.get(query.strip().casefold(), [])
+        term = query.strip().casefold()
+        hits = self.words.get(term, [])
         return "\n".join(
             [
                 f"{len(hits)} matching lines · showing up to 100"
                 + (" · partial index" if self.limited or self.omitted else "")
                 + (f" · {_omissions(self.omitted)}" if self.omitted else ""),
-                *(self.lines[i] for i in hits[:100]),
+                *(self._excerpt(i, term) for i in hits[:100]),
             ]
         )
 

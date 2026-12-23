@@ -7496,8 +7496,14 @@ async def test_pr_checkout_protected_through_approval_and_reopen(
     assert not state.shipped
     assert _git(project, "rev-parse", "HEAD").strip() == pr_target[2]
     _git(project, "checkout", "feature")
+    # Older saved loops have no request URL, and discovery may return nothing.
+    from dataclasses import replace
+
+    legacy_read = ui.ship.read_facts
+    monkeypatch.setattr(ui.ship, "read_facts", lambda root: replace(legacy_read(root), gh=True))
     await ui.show_card(panel, state)
-    assert "Commit" in _buttons(panel)
+    assert "Commit" in _buttons(panel) and "Commit and push" not in _buttons(panel)
+    assert "Commit and open PR" not in _buttons(panel)
 
 
 @pytest.mark.asyncio
@@ -7665,3 +7671,258 @@ async def test_separate_answers_replace_one_for_everything(qtbot, project, monke
     panel = _panel(qtbot, project, builder, reviewer)
     state = await _run(panel, "Apply your suggestions")
     assert state.stop == Stop.APPROVED and len(state.requirements) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["builder", "reviewer"])
+@pytest.mark.parametrize("timing", ["before", "during"])
+async def test_pr_stops_without_sending_another_branch_read(
+    qtbot, project, pr_target, role, timing, monkeypatch
+):
+    from polyglot_ai.core.ai.tools import ToolRegistry
+
+    _git(project, "checkout", "-b", "other")
+    marker = "UNRELATED_BRANCH_CONTENT"
+    (project / "other.txt").write_text(marker)
+    _git(project, "add", "other.txt")
+    _git(project, "commit", "-m", "Unrelated work")
+    _git(project, "checkout", "feature")
+    reads = []
+    original = ToolRegistry.execute
+
+    async def read(self, name, arguments):
+        if name == "file_read":
+            reads.append(name)
+            if timing == "during":
+                await asyncio.to_thread(_git, project, "checkout", "other")
+        return await original(self, name, arguments)
+
+    monkeypatch.setattr(ToolRegistry, "execute", read)
+
+    async def switched():
+        if timing == "before":
+            _git(project, "checkout", "other")
+        return _audit_read("other.txt")
+
+    builder = _approved_builder() if role == "reviewer" else _Model("claude_oauth", [switched])
+    reviewer = _Model("openai_oauth", [switched, _verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    assert start_loop(
+        panel, "Repair selected findings", pr_target=pr_target, pr_items=["Limit retries"]
+    )
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    state = panel._saved_loop
+    assert state.stop == Stop.STOPPED and "PR fixes paused" in state.stop_detail
+    assert reads == (["file_read"] if timing == "during" else [])
+    assert len((reviewer if role == "reviewer" else builder).requests) == 1
+    assert marker not in str(builder.requests + reviewer.requests)
+    assert marker not in str(panel._current_conversation.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+@pytest.mark.parametrize(
+    "stage", ["current", "closed", "merged", "new_head", "confirmation", "after_commit"]
+)
+async def test_pr_fix_restores_original_request_and_only_pushes_branch(
+    qtbot, project, pr_target, provider, monkeypatch, stage
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    gitlab = provider == "gitlab"
+    repo = "gitlab.com/team/sub/tool" if gitlab else "github.com/team/tool"
+    url = (
+        "https://gitlab.com/team/sub/tool/-/merge_requests/42"
+        if gitlab
+        else "https://github.com/upstream/tool/pull/42"
+    )
+    _git(project, "remote", "set-url", "origin", f"https://{repo}.git")
+    target = (*pr_target[:3], repo)
+    calls = []
+    from polyglot_ai.core.review.pr import gitlab as gl, github as gh
+    from types import SimpleNamespace
+
+    live = SimpleNamespace(author="sam", fork=False, state="open", branch="feature", head=target[2])
+    monkeypatch.setattr(gh, "_json", lambda *args: {"login": "sam"})
+    monkeypatch.setattr(
+        gh,
+        "_api",
+        lambda *args: dict(
+            state=live.state,
+            merged=live.state == "merged",
+            user=dict(login=live.author),
+            head=dict(
+                ref=live.branch,
+                sha=live.head,
+                repo=dict(full_name="team/tool", default_branch="main"),
+            ),
+        ),
+    )
+    monkeypatch.setattr(gl, "_api", lambda *args: dict(username="sam", default_branch="main"))
+    monkeypatch.setattr(gl, "_read", lambda *args: live)
+    monkeypatch.setattr(ui, "offer", lambda *args: None)
+    monkeypatch.setattr(ui.ship, "open_pr", lambda *args: calls.append("lookup"))
+    monkeypatch.setattr(ui.ship, "create_pr", lambda *args: calls.append("create"))
+    monkeypatch.setattr(
+        ui.ship,
+        "push",
+        lambda root, remote, branch, **kw: calls.append((remote, branch, kw["sha"])),
+    )
+    seen = []
+    _confirming(monkeypatch, seen)
+    verdict = _verdict(
+        "approve",
+        requirements=[
+            dict(
+                id="R1",
+                text="Limit retries",
+                status="met",
+                note="src/upload.py:1 shows retries = 5",
+            )
+        ],
+    )
+    panel = _panel(qtbot, project, _approved_builder(DRAFT), _Model("openai_oauth", [verdict]))
+    assert start_loop(
+        panel, "Repair selected findings", pr_target=target, pr_items=["Limit retries"], pr_url=url
+    )
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    state = panel._saved_loop = LoopState.from_json(panel._saved_loop.to_json())
+    assert state.stop == Stop.APPROVED and state.pr_url == url
+    if stage in ("closed", "merged"):
+        live.state = stage
+    elif stage == "new_head":
+        live.head = "b" * 40
+    elif stage == "confirmation":
+        confirm = ui.confirm
+
+        def close_during_confirmation(*args, **kwargs):
+            live.state = "closed"
+            return confirm(*args, **kwargs)
+
+        monkeypatch.setattr(ui, "confirm", close_during_confirmation)
+    elif stage == "after_commit":
+        commit = ui.ship.commit
+
+        def merge_during_commit(*args, **kwargs):
+            result = commit(*args, **kwargs)
+            live.state = "merged"
+            return result
+
+        monkeypatch.setattr(ui.ship, "commit", merge_during_commit)
+    await ui.show_card(panel, state)
+    label = "Commit and push to MR !42" if gitlab else "Commit and push to PR #42"
+    assert "Commit and open PR" not in _buttons(panel)
+    if stage in ("closed", "merged", "new_head"):
+        assert label not in _buttons(panel) and "Commit" in _buttons(panel)
+        assert not calls
+        return
+    _buttons(panel)[label].click()
+    await _until(lambda: not panel._shipping, timeout=10)
+    if stage in ("confirmation", "after_commit"):
+        assert not calls and not state.shipped.get("pushed")
+        assert bool(state.shipped.get("commit")) == (stage == "after_commit")
+        assert any("Push unavailable" in t for t in _texts(panel))
+        return
+    assert state.shipped["pr"] == url
+    assert calls == [("origin", "feature", state.shipped["commit"])]
+    assert ("merge request !42" if gitlab else "pull request #42") in seen[0]["steps"][-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["Apply", "Run"])
+@pytest.mark.parametrize("stage", ["before", "dialog", "restored", "unchanged"])
+async def test_pr_inline_snippet_rechecks_checkout(
+    qtbot, project, pr_target, db, monkeypatch, action, stage
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from PyQt6.QtCore import QUrl
+    from PyQt6.QtWidgets import QDialog
+    from polyglot_ai.ui.panels.chat_message import ChatMessage
+    from polyglot_ai.core.ai import code_applier
+
+    fence = "`" * 3
+    answer = f"{fence}python src/sample.py\nretries = 6  # Retry transient upload errors.\n{fence}\n\n{fence}bash\necho hello\n{fence}"
+    panel = _panel(
+        qtbot, project, _Model("claude_oauth", [_say(answer)]), _Model("openai_oauth", [])
+    )
+    assert start_loop(panel, "Fix selected items", pr_target=pr_target, pr_items=["Limit retries"])
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    if stage == "restored":
+        conv = await db.create_conversation("Fix", START)
+        await db.insert_message(conv, "assistant", content=answer, model=START)
+        await db.set_review_loop(conv, panel._saved_loop.to_json())
+        panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+        panel._db = db
+        await panel._load_conversation(conv)
+        assert panel._saved_loop.pr_checkout
+    panel.file_explorer = SimpleNamespace(project_root=project)
+    run = AsyncMock(return_value=("ok", 0))
+    monkeypatch.setattr(code_applier, "run_command_safe", run)
+    dialogs = []
+
+    def accept(dialog):
+        dialogs.append(dialog.windowTitle())
+        if stage == "dialog":
+            _git(project, "checkout", "-b", "other")
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", accept)
+    if stage in ("before", "restored"):
+        _git(project, "checkout", "-b", "other")
+    if stage == "restored":
+        # Saved messages have no completion flag. Never re-enable a partial reply.
+        restored = next(
+            m
+            for m in panel.findChildren(ChatMessage)
+            if m._role == "assistant" and "sample.py" in m.content
+        )
+        assert not restored.markdown.actions
+        assert all(v[0] not in ("Apply", "Run") for v in restored.markdown.snippets.values())
+        assert restored.on_apply_code is None and restored.on_run_command is None
+        return
+    msg, key = next(
+        (m, k)
+        for m in panel.findChildren(ChatMessage)
+        for k, v in m.markdown.snippets.items()
+        if v[0] == action
+    )
+    msg._on_link_clicked(QUrl(key))
+    await asyncio.sleep(0)
+    assert bool(dialogs) == (stage in ("dialog", "unchanged"))
+    assert (project / "src/sample.py").exists() == (stage == "unchanged" and action == "Apply")
+    assert run.await_count == int(stage == "unchanged" and action == "Run")
+    if stage != "unchanged":
+        assert any("PR fixes paused" in text for text in _texts(panel))
+
+
+@pytest.mark.asyncio
+async def test_branch_changed_during_auto_context_never_reaches_builder(qtbot, project, pr_target):
+    _git(project, "checkout", "-b", "other")
+    (project / "other.txt").write_text("UNRELATED_BRANCH_CONTENT")
+    _git(project, "add", "other.txt")
+    _git(project, "commit", "-m", "Other work")
+    _git(project, "checkout", "feature")
+    builder = _Model("claude_oauth", [_say("Done")])
+    panel = _panel(qtbot, project, builder, _Model("openai_oauth", []))
+
+    class Context:
+        _project_root = project
+
+        def build_augmented_prompt(self, *args, **kwargs):
+            _git(project, "checkout", "other")
+            return (project / "other.txt").read_text()
+
+    panel._context_builder = Context()
+    assert start_loop(
+        panel, "Repair selected findings", pr_target=pr_target, pr_items=["Limit retries"]
+    )
+    loop = panel._review_loop
+    loop.excerpts["old"] = "old content"
+    old_prefix = loop.prefix
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    assert not builder.requests
+    assert not loop.excerpts and loop.prefix is not old_prefix
+    assert panel._saved_loop.stop == Stop.STOPPED
+    assert "PR fixes paused" in panel._saved_loop.stop_detail
+    assert "UNRELATED_BRANCH_CONTENT" not in str(panel._current_conversation.messages)

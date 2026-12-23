@@ -124,7 +124,12 @@ def _action(panel, review, *, publish):
         review.posted_id = receipt
         if panel._db and conversation and conversation.id:
             try:
-                await panel._db.record_pr_receipt(review.id, conversation.id, receipt)
+                await panel._db.record_pr_receipt(
+                    review.id,
+                    conversation.id,
+                    receipt,
+                    fallback=(pr.repository, pr.number, pr.head, review.to_json()),
+                )
             except Exception:
                 chat.logger.exception("Failed to save GitHub review receipt")
                 if conversation is panel._current_conversation:
@@ -192,11 +197,14 @@ def _action(panel, review, *, publish):
                     or not current()
                 ):
                     return
+                # Keep the original target, including the owner of a fork's upstream PR.
+                route = "pull" if pr.provider == "github" else "-/merge_requests"
                 start_loop(
                     panel,
                     task,
                     overrides={"audit": False, "from_commit": False},
                     pr_target=target,
+                    pr_url=f"https://{pr.host}/{pr.owner}/{pr.repo}/{route}/{pr.number}",
                     pr_items=items,
                     again=lambda: fix(panel, review),
                 )

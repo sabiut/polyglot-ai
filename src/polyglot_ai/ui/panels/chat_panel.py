@@ -2402,6 +2402,10 @@ class ChatPanel(QWidget):
             if self._streaming:
                 self._set_streaming_ui(False, outcome)
 
+    async def _checkout_ready(self):
+        """Gate automatic retrieval and model delivery just like explicit tool calls."""
+        return self._review_loop is None or await self._review_loop.checkout_ready()
+
     async def _stream_turn(self) -> StreamOutcome:
         if not self._provider_manager or not self._current_conversation:
             return StreamOutcome.FAILED
@@ -2437,7 +2441,11 @@ class ChatPanel(QWidget):
                 ),
                 "",
             )
+            if not await self._checkout_ready():
+                return StreamOutcome.PAUSED
             system_prompt = await self._project_prompt(user_text, custom_prompt)
+            if not await self._checkout_ready():
+                return StreamOutcome.PAUSED
         if not system_prompt:
             system_prompt = (
                 "You are Polyglot AI, a helpful general-purpose assistant. "
@@ -2506,8 +2514,7 @@ class ChatPanel(QWidget):
         first_token_received = False
 
         self._current_assistant_msg = self._make_message("assistant", "", model_label)
-        self._current_assistant_msg.on_apply_code = self._approve_and_apply
-        self._current_assistant_msg.on_run_command = self._approve_and_run
+        self._bind_snippet_actions(self._current_assistant_msg)
         self._current_assistant_msg.on_regenerate = lambda: self._regenerate_last()
 
         full_content = ""
@@ -2527,6 +2534,8 @@ class ChatPanel(QWidget):
 
         try:
             request, tools = self._prepare_request(messages, system_prompt, provider, model_id)
+            if not await self._checkout_ready():
+                return StreamOutcome.PAUSED
             async for chunk in provider.stream_chat(
                 messages=request.messages,
                 model=model_id,
@@ -3400,6 +3409,9 @@ class ChatPanel(QWidget):
                 result = f"Error: Open a project to use '{tool_call.function_name}'"
             if self._review_loop:
                 self._review_loop.ensure_active()
+                # Includes MCP. Discard results before logging, display or model delivery.
+                if not await self._review_loop.checkout_ready():
+                    result = self._review_loop.checkout_error
             if isinstance(result, tool_results.DeferredTool):
                 self._defer_tool(tool_call)
                 continue
@@ -3502,8 +3514,7 @@ class ChatPanel(QWidget):
 
         model_label = f"{display_model} ({provider.display_name})"
         self._current_assistant_msg = self._make_message("assistant", "", model_label)
-        self._current_assistant_msg.on_apply_code = self._approve_and_apply
-        self._current_assistant_msg.on_run_command = self._approve_and_run
+        self._bind_snippet_actions(self._current_assistant_msg)
         self._current_assistant_msg.on_regenerate = lambda: self._regenerate_last()
         self._message_layout.addWidget(self._current_assistant_msg)
 
@@ -3524,6 +3535,8 @@ class ChatPanel(QWidget):
             )
             if refreshed or (request.used_notes and self._setting("ai.task_notes") is False):
                 request, tools = self._prepare_request(messages, system_prompt, provider, model_id)
+            if not await self._checkout_ready():
+                return None
             async for chunk in provider.stream_chat(
                 messages=request.messages,
                 model=model_id,
@@ -4322,22 +4335,16 @@ class ChatPanel(QWidget):
         if not blocks and not commands:
             return
 
-        loop = self._saved_loop if self._loop_running else None
-        binding = loop.pr_checkout.copy() if loop and loop.pr_checkout else None
+        from .chat_review_loop import action_guard
+
+        binding = self._saved_loop and self._saved_loop.pr_checkout
+        guard = action_guard(self, project_root)
 
         def current():
-            if self._get_project_root() != project_root:
-                return False
-            if binding:
-                from polyglot_ai.core.review.pr.workspace import checkout_problem
-
-                if self._saved_loop is not loop:
-                    return False
-                if problem := checkout_problem(project_root, binding):
-                    btn_bar.setEnabled(False)
-                    self._add_system_message(problem)
-                    return False
-            return True
+            if guard():
+                return True
+            btn_bar.setEnabled(False)
+            return False
 
         # The generic Changes panel cannot retain a PR checkout binding.
         if blocks and not binding:
@@ -4638,6 +4645,14 @@ class ChatPanel(QWidget):
             attachment_info.append(att)
         return content, message_attachments, attachment_info
 
+    def _bind_snippet_actions(self, widget):
+        from .chat_review_loop import action_guard
+
+        guard = action_guard(self, widget.markdown.root)
+        widget.snippet_guard = guard
+        widget.on_apply_code = self._approve_and_apply
+        widget.on_run_command = lambda cmd: self._approve_and_run(cmd, guard=guard)
+
     def _make_message(self, role, content, model=None):
         root = self._get_project_root()
         msg = ChatMessage(role, content, model=model, project_root=root)
@@ -4658,8 +4673,7 @@ class ChatPanel(QWidget):
         widget.message_db_id = db_id
         widget.on_fork = self._fork_from_message
         if role == "assistant":
-            widget.on_apply_code = self._approve_and_apply
-            widget.on_run_command = self._approve_and_run
+            self._bind_snippet_actions(widget)
             widget.on_regenerate = lambda: self._regenerate_last()
         elif role == "user":
             widget.on_edit = lambda w, c: self._edit_and_resend(w, c)
@@ -5088,6 +5102,8 @@ class ChatPanel(QWidget):
             note_usage = {}
             parts = []
             finished = False
+            if not await self._checkout_ready():
+                return False
             async for chunk in provider.stream_chat(
                 messages=note_request.messages,
                 model=model_id,

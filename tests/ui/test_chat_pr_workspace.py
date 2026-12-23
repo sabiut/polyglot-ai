@@ -99,6 +99,7 @@ async def test_fix_only_confirmed_wording_and_selected_items(monkeypatch):
     args, kwargs = calls[0]
     assert "Keep this wording" in args[1] and "Off by one" not in args[1]
     assert len(kwargs["pr_items"]) == 1 and kwargs["pr_target"][1] == "work"
+    assert kwargs["pr_url"] == r.pr.url
     assert kwargs["overrides"] == {"audit": False, "from_commit": False}
 
 
@@ -143,7 +144,9 @@ async def test_receipt_saved_to_original_conversation_after_navigation(monkeypat
 
     monkeypatch.setattr(ui.posting, "submit", submit)
     await ui.post(p, r)
-    p._db.record_pr_receipt.assert_awaited_once_with(r.id, 45, 987)
+    p._db.record_pr_receipt.assert_awaited_once_with(
+        r.id, 45, 987, fallback=(r.pr.repository, r.pr.number, r.pr.head, r.to_json())
+    )
 
 
 @pytest.mark.asyncio
@@ -196,6 +199,7 @@ async def test_late_github_receipt_recovered_after_timeout_and_restart(
             dict(
                 user=dict(login=account.login),
                 id=82,
+                state="COMMENTED",
                 commit_id=r.pr.head,
                 body=account.posts[0]["body"],
             )
@@ -220,3 +224,64 @@ async def test_late_github_receipt_recovered_after_timeout_and_restart(
     saved = ui.PrReview.from_json(await db.get_pr_review(p._current_conversation.id))
     assert saved.posted_id == 82
     assert ui.post(p, saved) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["missing", "deleted", "edited", "repeat"])
+async def test_delivery_receipt_recovers_only_in_original_conversation(
+    db, monkeypatch, tmp_path, scenario
+):
+    from tests.core.test_pr_workspace import mock_github
+
+    p = panel()
+    p._db = db
+    conv = p._current_conversation = SimpleNamespace(
+        id=await db.create_conversation("Review", "model")
+    )
+    messages = []
+    p._add_system_message = messages.append
+    account = mock_github(monkeypatch)
+    r = account.review
+    monkeypatch.setattr(ui, "DATA_DIR", tmp_path)
+    if scenario != "missing":
+        await chat.save(p, r, conv)
+
+    async def confirm(*args):
+        if scenario == "edited":
+            newer = ui.PrReview.from_json(r.to_json())
+            newer.findings[0].edited = "Keep this newer edit"
+            await chat.save(p, newer, conv)
+        elif scenario == "repeat":
+            await db.record_pr_receipt(r.id, conv.id, 15)
+        elif scenario == "deleted":
+            await db.delete_conversation(conv.id)
+        return "COMMENT"
+
+    monkeypatch.setattr(ui, "confirm", confirm)
+    await ui.post(p, r)
+    await db.close()
+    await db.init()
+    raw = await db.get_pr_review(conv.id)
+    if scenario == "deleted":
+        assert raw is None
+        assert any("Could not save the receipt" in msg for msg in messages)
+        assert not await db.fetchone("SELECT id FROM conversations WHERE id=?", (conv.id,))
+    else:
+        assert ui.PrReview.from_json(raw).posted_id == 15
+        assert not any("Could not save" in msg for msg in messages)
+        if scenario == "edited":
+            assert ui.PrReview.from_json(raw).findings[0].edited == "Keep this newer edit"
+
+
+@pytest.mark.asyncio
+async def test_conflicting_receipt_preserves_the_original(db):
+    conv = SimpleNamespace(id=await db.create_conversation("Review", "model"))
+    p = panel()
+    p._db = db
+    review = ready()
+    await chat.save(p, review, conv)
+    await db.record_pr_receipt(review.id, conv.id, 15)
+    with pytest.raises(ValueError, match="different"):
+        await db.record_pr_receipt(review.id, conv.id, 16)
+    stored = ui.PrReview.from_json(await db.get_pr_review(conv.id))
+    assert stored.posted_id == 15

@@ -248,10 +248,12 @@ def routes(facts: GitFacts, mode: str | None, pr: tuple[int, str] | None = None)
     if not facts.remote:
         return [COMMIT], ""
     if not facts.on_default:
+        if pr:
+            return [PUSH_PR, COMMIT], ""
         if not facts.default:
             # No branch to open a pull request against.
             return [COMMIT_PUSH, COMMIT], ""
-        return ([PUSH_PR] if pr else [COMMIT_PR]) + [COMMIT], ""
+        return [COMMIT_PR, COMMIT], ""
     if mode == TEAM:
         return [BRANCH_PR, COMMIT], ""
     if mode == SOLO:
@@ -259,12 +261,18 @@ def routes(facts: GitFacts, mode: str | None, pr: tuple[int, str] | None = None)
     return [COMMIT_PUSH, BRANCH_PR, COMMIT], ""
 
 
+def request_name(pr: tuple[int, str], *, short=False) -> str:
+    if "/-/merge_requests/" in pr[1]:
+        return f"MR !{pr[0]}" if short else f"merge request !{pr[0]}"
+    return f"PR #{pr[0]}" if short else f"pull request #{pr[0]}"
+
+
 def label(route: str, pr: tuple[int, str] | None = None) -> str:
     return {
         COMMIT: "Commit",
         COMMIT_PUSH: "Commit and push",
         COMMIT_PR: "Commit and open PR",
-        PUSH_PR: f"Commit and push to PR #{pr[0]}" if pr else "Commit and push",
+        PUSH_PR: f"Commit and push to {request_name(pr, short=True)}" if pr else "Commit and push",
         BRANCH_PR: "New branch and PR",
     }[route]
 
@@ -282,7 +290,7 @@ def steps(route: str, facts: GitFacts, files: int, branch: str = "", pr=None) ->
     if route in (COMMIT_PR, BRANCH_PR):
         out.append(f"Open a pull request from {target} into {facts.default}.")
     if route == PUSH_PR and pr:
-        out.append(f"The push updates pull request #{pr[0]}.")
+        out.append(f"The push updates {request_name(pr)}.")
     return out
 
 

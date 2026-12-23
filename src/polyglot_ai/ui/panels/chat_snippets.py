@@ -35,6 +35,9 @@ def handle_snippet(message, action, name, lang, code):
     root = message.markdown.root
     if not root or message.current_root() != root or not message.markdown.actions:
         return
+    guard = message.snippet_guard
+    if guard and not guard():
+        return
     if action == "Run":
         preview = code.strip().removeprefix("$ ")
         title = f"Run in {root}"
@@ -83,7 +86,7 @@ def handle_snippet(message, action, name, lang, code):
     dialog.resize(640, 420)
     accepted = dialog.exec()
     dialog.deleteLater()
-    if accepted and message.current_root() == root:
+    if accepted and message.current_root() == root and (not guard or guard()):
         if action == "Run" and message.on_run_command:
             message.on_run_command(preview)
         elif action == "Apply" and message.on_apply_code and project_path(root, name) == path:

@@ -588,13 +588,36 @@ class Database:
             (review_id, conv_id, repository, number, head, state),
         )
 
-    async def record_pr_receipt(self, review_id: str, conv_id: int, receipt: int) -> None:
-        """Merge the receipt without replacing edits made while posting."""
-        await self.execute(
+    async def record_pr_receipt(
+        self, review_id: str, conv_id: int, receipt: int, *, fallback=None
+    ) -> None:
+        """Save delivery without replacing newer edits or reviving a deleted conversation."""
+        if fallback is not None:
+            repository, number, head, state = fallback
+            # Initial review persistence might have failed. Insert only if the
+            # parent still exists. A concurrent save always keeps its own edits.
+            await self.execute(
+                "INSERT INTO pr_reviews (id, conversation_id, repository, number, head, state)"
+                " SELECT ?, id, ?, ?, ?, json_set(?, '$.posted_id', ?) FROM conversations"
+                " WHERE id=? ON CONFLICT(id) DO NOTHING",
+                (review_id, repository, number, head, state, receipt, conv_id),
+            )
+        cursor = await self.execute(
             "UPDATE pr_reviews SET state=json_set(state,'$.posted_id',?), updated_at=datetime('now')"
             " WHERE id=? AND conversation_id=? AND json_extract(state,'$.posted_id') IS NULL",
             (receipt, review_id, conv_id),
         )
+        if cursor.rowcount:
+            return
+        row = await self.fetchone(
+            "SELECT json_extract(state,'$.posted_id') AS receipt FROM pr_reviews"
+            " WHERE id=? AND conversation_id=?",
+            (review_id, conv_id),
+        )
+        if not row:
+            raise LookupError("The original review or conversation is missing.")
+        if row["receipt"] != receipt:
+            raise ValueError("The saved review has a different GitHub receipt.")
 
     async def get_task_notes(self, conv_id: int) -> dict | None:
         """The saved task notes of a conversation: ``task``, ``content`` and ``covers``."""

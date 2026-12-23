@@ -172,7 +172,13 @@ def test_lost_receipt_never_reposts(api, monkeypatch, tmp_path, delivered):
         api.posts.append(payload)
         if delivered:
             api.reviews.append(
-                dict(user=dict(login=api.login), id=92, commit_id=pr.head, body=payload["body"])
+                dict(
+                    user=dict(login=api.login),
+                    id=92,
+                    state="COMMENTED",
+                    commit_id=pr.head,
+                    body=payload["body"],
+                )
             )
         raise github.GitHubError("timeout")
 
@@ -650,3 +656,77 @@ def test_changed_and_unchanged_lfs_pointers_are_missing_from_search_and_tests(tm
             assert {"old.dat", "new.dat"}.isdisjoint(tar.getnames())
     finally:
         copy.close()
+
+
+@pytest.mark.parametrize(
+    "kind", ["pending", "unknown", "quoted", "inline", "trailing", "wrong_user", "wrong_commit"]
+)
+def test_receipt_requires_published_review_with_exact_footer(api, kind):
+    review = api.review
+    body = posting.prepare(review).body
+    row = dict(
+        id=99, state="COMMENTED", user=dict(login=api.login), commit_id=review.pr.head, body=body
+    )
+    if kind == "pending":
+        row["state"] = "PENDING"
+    elif kind == "unknown":
+        row.pop("state")
+    elif kind == "quoted":
+        row["body"] = "\n".join("> " + line for line in body.splitlines())
+    elif kind == "inline":
+        row["body"] = "See " + posting.marker(review)
+    elif kind == "trailing":
+        row["body"] += "\nOther text"
+    elif kind == "wrong_user":
+        row["user"]["login"] = "other"
+    else:
+        row["commit_id"] = "c" * 40
+    api.reviews.append(row)
+    assert posting.receipt(review, api.login) is None
+    assert not review.posted_id
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"])
+def test_receipt_accepts_published_github_footer_with_crlf(api, state):
+    review = api.review
+    body = posting.prepare(review).body.replace("\n", "\r\n") + "\r\n"
+    api.reviews.append(
+        dict(id=91, state=state, user=dict(login=api.login), commit_id=review.pr.head, body=body)
+    )
+    with pytest.raises(posting.AlreadyPosted) as found:
+        posting.prepare(review)
+    assert found.value.receipt_id == 91 and not api.posts
+
+
+@pytest.mark.parametrize("prefix,suffix", [(0, 700), (700, 700), (700, 0)])
+def test_search_excerpt_centers_the_matched_identifier(tmp_path, prefix, suffix):
+    line = "ß " * prefix + "TargetName" + " x" * suffix
+    (tmp_path / "long.py").write_text("one\n" + line, encoding="utf-8")
+    index = workspace.SearchIndex.build(tmp_path)
+    excerpt = index.search("targetname").splitlines()[1].removeprefix("long.py:2  ")
+    assert "TargetName" in excerpt and len(excerpt) <= 502
+    assert excerpt.startswith("…") == bool(prefix)
+    assert excerpt.endswith("…") == bool(suffix)
+
+
+@pytest.mark.parametrize("change", ["source", "branch", "account", "default", "offline"])
+def test_push_requires_verified_original_source(api, monkeypatch, change):
+    pr = api.review.pr
+    api.login = pr.author
+    binding = dict(remote="github.com/team/tool", branch=pr.branch, head=pr.head)
+    assert workspace.push_problem(binding, pr.url) == ""
+    if change == "source":
+        api.raw["head"]["repo"]["full_name"] = "team/other"
+    elif change == "branch":
+        api.raw["head"]["ref"] = "other"
+    elif change == "account":
+        api.login = "other"
+    elif change == "default":
+        api.raw["head"]["repo"]["default_branch"] = pr.branch
+    else:
+
+        def offline(*args):
+            raise github.GitHubError("offline")
+
+        monkeypatch.setattr(github, "_api", offline)
+    assert "Push unavailable" in workspace.push_problem(binding, pr.url)

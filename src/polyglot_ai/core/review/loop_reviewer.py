@@ -219,6 +219,7 @@ async def run_review(
     max_tokens: int = 8000,
     max_tool_rounds: int = MAX_TOOL_ROUNDS,
     ensure_active: Callable[[], None] | None = None,
+    check_checkout: Callable[[], Awaitable[None]] | None = None,
     on_status: Callable[[str], None] | None = None,
     result: ReviewRound | None = None,
     follow_up: Callable[[ReviewReply], str] | None = None,
@@ -265,6 +266,8 @@ async def run_review(
         # some providers refuse a history of tool calls without them.
         if ensure_active:
             ensure_active()
+        if check_checkout:
+            await check_checkout()
         fitted = compact_request(
             prepare(messages, system_prompt, tools, model_id, max_tokens, prefix=prefix)
         )
@@ -300,7 +303,13 @@ async def run_review(
             for call in calls:
                 if on_status:
                     on_status(_status(call))
+                # Check outside _run_tool: a checkout change stops the round,
+                # it must never be converted into a tool result for the model.
+                if check_checkout:
+                    await check_checkout()
                 output = await _run_tool(call, allowed, execute, loop_changes)
+                if check_checkout:
+                    await check_checkout()
                 if on_delivery:
                     pending.append((call, output))
                 result.tool_log.append(

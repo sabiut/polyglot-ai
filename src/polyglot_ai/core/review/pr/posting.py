@@ -12,6 +12,7 @@ from . import github, report
 from .github import GitHubError
 from .models import PrReview, Quote, State
 
+_DISCLOSURE = "_Prepared with the help of AI models._"
 EVENTS = {"COMMENT": "Comment", "APPROVE": "Approve", "REQUEST_CHANGES": "Request changes"}
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
@@ -37,7 +38,10 @@ def receipt(review, login):
     stamp = marker(review)
     for row in _pages(review.pr, "reviews"):
         if (
-            stamp in (row.get("body") or "")
+            row.get("state") in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}
+            and (row.get("body") or "").rstrip().splitlines()[-3:] == [_DISCLOSURE, "", stamp]
+            and type(row.get("id")) is int
+            and row["id"] > 0
             and row.get("commit_id") == review.pr.head
             and (row.get("user") or {}).get("login", "").casefold() == login.casefold()
         ):
@@ -170,7 +174,7 @@ def prepare(review: PrReview) -> Preview:
             inline.append((f.file, side, f.line, text))
         else:
             body.append(f"{report._location(f)} ({side})\n{text}" if f.edited else text)
-    body.extend(["_Prepared with the help of AI models._", marker(review)])
+    body.extend([_DISCLOSURE, marker(review)])
     return Preview(
         pr.url,
         json.dumps(pr.checks, sort_keys=True),

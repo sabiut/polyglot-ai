@@ -344,6 +344,8 @@ class LoopState:
     pause_tree: str = ""
     project_key: str = ""
     pr_checkout: dict = field(default_factory=dict)
+    # The review destination can differ from the push remote for a fork.
+    pr_url: str = ""
     waiting_for_user: bool = False
     # Preserve the pending question across interruption of a mixed-result review.
     deferred_blockers: list[str] = field(default_factory=list)
@@ -700,6 +702,7 @@ class LoopState:
             "pause_tree",
             "project_key",
             "pr_checkout",
+            "pr_url",
             "waiting_for_user",
             "deferred_blockers",
             "deferred_rulings",
@@ -899,6 +902,16 @@ def _checked(name: str, value, default):
             return value
     elif name == "phase":
         if isinstance(value, str) and value in {p.value for p in Phase}:
+            return value
+    elif name == "pr_url":
+        if value == "" or (
+            isinstance(value, str)
+            and re.fullmatch(
+                r"https://[A-Za-z0-9.-]+/(?:[\w.-]+/)+(?:pull|-/merge_requests)/[1-9]\d{0,9}",
+                value,
+                re.ASCII,
+            )
+        ):
             return value
     elif name == "pr_checkout":
         if isinstance(value, dict) and (

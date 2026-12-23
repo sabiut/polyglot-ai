@@ -231,6 +231,7 @@ class ChatMessage(QWidget):
             outer.addLayout(content_col, stretch=1)
 
         # Callbacks set by the chat panel
+        self.snippet_guard = None
         self.on_apply_code = None
         self.on_run_command = None
         self.on_regenerate = None
