@@ -154,7 +154,7 @@ def _panel(qtbot, project, builder_model: _Model, reviewer_model: _Model, **conf
     )
     panel._model_picker.select(START)
     settings = {
-        "review_loop.config": {"require_checks": False, **config},
+        "review_loop.config": {"require_checks": False, "security": "off", **config},
         chat_review_loop.CONFIRMED_KEY + "." + panel._context_key(project).split(".")[-1]: [
             "claude_oauth",
             "openai_oauth",
@@ -4270,7 +4270,8 @@ async def test_reopen_rebinds_task_and_answer_then_recovers_missing_image(qtbot,
         task = _screenshot(tmp_path, "task.png")
         answer = _screenshot(tmp_path, "answer.png")
         state = LoopState(
-            config=chat_review_loop.LoopConfig(require_checks=False), task="Check layout"
+            config=chat_review_loop.LoopConfig(require_checks=False, security="off"),
+            task="Check layout",
         )
         state.store = "a" * 32
         state.builder_id = "openai_oauth:gpt-5.6-sol"
@@ -4524,8 +4525,11 @@ async def test_with_a_remote_the_default_branch_asks_how_the_project_works(
     _buttons(panel)["New branch and PR"].click()
     await _until(lambda: state.shipped.get("pushed"), timeout=10.0)
     await _until(lambda: any("Pull request not opened" in t for t in _texts(panel)), timeout=5.0)
-    assert seen[0]["route"] == "branch_pr" and state.shipped["branch"] == "loop/add-a-retry-limit"
-    assert _git(bare, "log", "-1", "--format=%s", "loop/add-a-retry-limit").strip() == (
+    assert (
+        seen[0]["route"] == "branch_pr"
+        and state.shipped["branch"] == "loop/limit-upload-retries-to-five"
+    )
+    assert _git(bare, "log", "-1", "--format=%s", "loop/limit-upload-retries-to-five").strip() == (
         "Limit upload retries to five"
     )
     # main itself is untouched, here and on the remote.
@@ -6694,3 +6698,35 @@ async def test_an_audit_counts_a_file_whose_text_starts_like_an_error(qtbot, pro
     panel = _panel(qtbot, project, _Model("claude_oauth", []), reviewer)
     state = await _audit(panel)
     assert state.stop == Stop.AUDIT, state.stop_detail
+
+
+@pytest.mark.parametrize("width", [900, 420])
+def test_action_buttons_line_up_with_the_text_and_never_run_off(qtbot, width):
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtWidgets import QTextBrowser
+
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    panel.resize(width, 600)
+    panel._welcome.hide()
+    panel._add_system_message("**Approved**")
+    side = ["Copy report", "View changes", "Run verification", "Fix remaining findings"]
+    for labels in (side, ["Commit and push", "Commit", "New branch and PR"]):
+        chat_review_loop._add_actions(panel, [(label, lambda: None) for label in labels])
+    panel.show()
+    area = panel._message_widget
+    buttons = panel.findChildren(QPushButton, "reviewLoopAction")
+    qtbot.waitUntil(lambda: buttons[-1].mapTo(area, QPoint()).y() > 0 and buttons[-1].width() > 20)
+
+    def left(widget):
+        return widget.mapTo(area, QPoint()).x()
+
+    text = panel.findChild(ChatMessage).findChild(QTextBrowser)
+    # The browser keeps a margin of its own around the words.
+    words = left(text) + int(text.document().documentMargin())
+    assert left(buttons[0]) == left(buttons[4]) == words
+    assert len({b.height() for b in buttons}) == 1
+    assert all(left(b) + b.width() <= area.width() for b in buttons)
+    # One filled button, and it is the next step.
+    filled = [b.text() for b in buttons if "background-color: transparent" not in b.styleSheet()]
+    assert filled == ["Commit and push"]

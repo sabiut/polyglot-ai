@@ -43,7 +43,7 @@ from polyglot_ai.ui.panels.chat_attachments import AttachmentManager
 from polyglot_ai.ui.panels.chat_commands import SLASH_COMMANDS, handle_slash_command
 from polyglot_ai.ui.panels.chat_input import ChatInput
 from polyglot_ai.core.review.loop_verification import compact_request, request_metrics
-from polyglot_ai.ui.panels.chat_message import ChatMessage
+from polyglot_ai.ui.panels.chat_message import TEXT_LEFT, ChatMessage
 from polyglot_ai.ui.panels.chat_markdown import project_path
 from polyglot_ai.ui.panels.database_widgets import ElidedLabel
 from polyglot_ai.ui.panels.chat_transcript import (
@@ -1614,7 +1614,7 @@ class ChatPanel(QWidget):
         notice.setObjectName("agentSummaryNotice")
         notice.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(notice)
-        layout.setContentsMargins(42, 4, 8, 4)
+        layout.setContentsMargins(TEXT_LEFT, 4, 8, 4)
         layout.setSpacing(6)
 
         label = QLabel("<br>".join(lines))
@@ -2763,7 +2763,7 @@ class ChatPanel(QWidget):
         error_widget = QWidget()
         error_widget.setStyleSheet("background: transparent;")
         error_layout = QVBoxLayout(error_widget)
-        error_layout.setContentsMargins(42, 4, 8, 4)
+        error_layout.setContentsMargins(TEXT_LEFT, 4, 8, 4)
         error_layout.setSpacing(6)
 
         error_label = QLabel(error_text)
@@ -3043,7 +3043,7 @@ class ChatPanel(QWidget):
         notice.setObjectName("agentPauseNotice")
         notice.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(notice)
-        layout.setContentsMargins(42, 4, 8, 4)
+        layout.setContentsMargins(TEXT_LEFT, 4, 8, 4)
         layout.setSpacing(6)
 
         label = QLabel(reason)
@@ -4304,7 +4304,7 @@ class ChatPanel(QWidget):
         btn_bar = QWidget()
         btn_bar.setStyleSheet("background: transparent;")
         btn_layout = QHBoxLayout(btn_bar)
-        btn_layout.setContentsMargins(42, 2, 8, 6)
+        btn_layout.setContentsMargins(TEXT_LEFT, 2, 8, 6)
         btn_layout.setSpacing(8)
 
         if blocks:

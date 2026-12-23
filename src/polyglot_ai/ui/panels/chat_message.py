@@ -24,6 +24,11 @@ from PyQt6.QtWidgets import (
 from polyglot_ai.ui import theme_colors as tc
 
 
+#: Where a message's text starts, from the transcript's edge. Buttons and
+#: notes under a message start there too.
+TEXT_LEFT = 10
+
+
 class AvatarWidget(QWidget):
     """Small colored circle with an initial letter."""
 

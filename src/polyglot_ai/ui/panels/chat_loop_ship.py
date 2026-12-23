@@ -20,18 +20,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from PyQt6.QtWidgets import (
-    QDialog,
-    QDialogButtonBox,
-    QFormLayout,
-    QLabel,
-    QLineEdit,
-    QPlainTextEdit,
-    QVBoxLayout,
-)
+from PyQt6.QtWidgets import QDialog
 
 from polyglot_ai.core.review import loop_ship as ship
 from polyglot_ai.core.review.loop import LoopState, Stop, checks_summary
+from polyglot_ai.ui.panels.chat_ship_dialog import ShipDialog
 
 if TYPE_CHECKING:
     from polyglot_ai.ui.panels.chat_panel import ChatPanel
@@ -39,8 +32,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MODE_KEY = "review_loop.ship"
-#: At most this many file names in the confirmation; the rest are counted.
-_SHOWN_FILES = 25
 
 
 def mode_key(panel: "ChatPanel") -> str | None:
@@ -220,6 +211,13 @@ def _notes(panel: "ChatPanel", state: LoopState, root, paths: list[str]) -> list
         notes.append(
             f"Only the selected scope passed. The reviewer still requested changes for declined findings {state.rounds[-1].declined_only}."
         )
+    for finding in state.by_status("accepted"):
+        notes.append(
+            f"You accepted a security risk: {finding.title} in {finding.file}. "
+            f"Your reason: {finding.accepted}"
+        )
+    if state.security.get("scan_error"):
+        notes.append("The files were not scanned for secrets: " + state.security["scan_error"])
     if not state.config.from_commit:
         earlier = sorted(set(paths) & set(state.preexisting_paths))
         if earlier:
@@ -253,58 +251,29 @@ def confirm(
     existing: bool = False,
 ) -> Plan | None:
     """Ask before doing anything; the edited message (and branch and PR text), or None."""
-    dialog = QDialog(panel)
-    dialog.setWindowTitle(ship.label(route).replace(" #", " "))
-    dialog.setMinimumWidth(560)
-    layout = QVBoxLayout(dialog)
-    intro = QLabel("\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1)))
-    intro.setWordWrap(True)
-    layout.addWidget(intro)
-    form = QFormLayout()
-    branch_edit = None
-    if route == ship.BRANCH_PR:
-        branch_edit = QLineEdit(branch)
-        form.addRow("Branch", branch_edit)
-    message = None
-    if not existing:
-        message = QPlainTextEdit(draft.message)
-        message.setMinimumHeight(110)
-        form.addRow("Commit message", message)
-    title_edit = body_edit = None
-    if route in (ship.COMMIT_PR, ship.BRANCH_PR):
-        title_edit = QLineEdit(draft.pr_title or draft.subject)
-        body_edit = QPlainTextEdit(pr_body)
-        body_edit.setMinimumHeight(160)
-        form.addRow("Pull request", title_edit)
-        form.addRow("Description", body_edit)
-    layout.addLayout(form)
-    shown = files[:_SHOWN_FILES]
-    listing = "\n".join(shown) + (
-        f"\n… and {len(files) - len(shown)} more" if len(files) > len(shown) else ""
+    with_pr = route in (ship.COMMIT_PR, ship.BRANCH_PR)
+    dialog = ShipDialog(
+        panel,
+        ship.label(route),
+        steps,
+        [] if existing else files,
+        notes,
+        message=None if existing else draft.message,
+        branch=branch if route == ship.BRANCH_PR else None,
+        pr_title=(draft.pr_title or draft.subject) if with_pr else None,
+        pr_body=pr_body,
     )
-    file_label = QLabel(listing)
-    file_label.setWordWrap(True)
-    if not existing:
-        layout.addWidget(QLabel(f"Files ({len(files)})"))
-        layout.addWidget(file_label)
-    for note in notes:
-        label = QLabel(note)
-        label.setWordWrap(True)
-        layout.addWidget(label)
-    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-    go = buttons.addButton(ship.label(route), QDialogButtonBox.ButtonRole.AcceptRole)
-    go.setDefault(True)
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
-    layout.addWidget(buttons)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return None
-    return Plan(
-        message=message.toPlainText().strip() if message else "",
-        branch=branch_edit.text().strip() if branch_edit else "",
-        pr_title=title_edit.text().strip() if title_edit else "",
-        pr_body=body_edit.toPlainText().strip() if body_edit else "",
-    )
+    try:
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return Plan(
+            message=dialog.message_edit.toPlainText().strip() if dialog.message_edit else "",
+            branch=dialog.branch_edit.text().strip() if dialog.branch_edit else "",
+            pr_title=dialog.title_edit.text().strip() if dialog.title_edit else "",
+            pr_body=dialog.body_edit.toPlainText().strip() if dialog.body_edit else "",
+        )
+    finally:
+        dialog.deleteLater()
 
 
 def pr_body(panel: "ChatPanel", state: LoopState, draft: ship.Draft) -> str:
@@ -379,7 +348,10 @@ def start(panel, state, route, facts, pr, *, conversation=None, existing=False) 
         draft = draft_of(state)
         branch = ""
         if route == ship.BRANCH_PR:
-            branch = ship.branch_name(state.task.split("\n", 1)[0], ship.local_branches(op.root))
+            # The builder's summary of the work reads better than the request,
+            # which may be a question or misspelt.
+            about = draft.subject if draft.by_builder else state.task.split("\n", 1)[0]
+            branch = ship.branch_name(about, ship.local_branches(op.root))
         steps = ship.steps(route, facts, len(paths), branch, pr)
         if existing:
             steps = [f"Create {branch} at commit {state.shipped['commit'][:12]}.", *steps[2:]]

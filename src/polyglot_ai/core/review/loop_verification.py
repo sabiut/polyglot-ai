@@ -768,7 +768,8 @@ def efficiency(state):
         rows = [
             u
             for u in state.usage
-            if (u.get("phase", "").startswith(("review", "audit"))) == (role == "Reviewer")
+            if (u.get("phase", "").startswith(("review", "audit", "security")))
+            == (role == "Reviewer")
             and u.get("request")
         ]
         if not rows:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import hashlib
+import hmac
 import json
 import subprocess
 import time
@@ -17,7 +18,7 @@ from pathlib import Path
 
 from pathspec import GitIgnoreSpec
 
-from polyglot_ai.core.security import is_secret_file, redact_secrets_in_content
+from polyglot_ai.core.security import find_secrets, is_secret_file, redact_secrets_in_content
 
 from polyglot_ai.core.file_safety import check_blocked_file, resolve_project_path
 
@@ -301,6 +302,68 @@ class ChangeTracker:
             os.replace(tmp.name, dest)
         return key
 
+    def _keep_text(self, digest: str, data: bytes) -> str:
+        """Store a file's text without its secrets, and where those were.
+
+        Their values are kept only as keyed fingerprints, to tell a new
+        secret from one that was there before.
+        """
+        text = data.decode("utf-8", "replace")
+        rows = [
+            [
+                line,
+                kind,
+                certain,
+                hmac.new(self.store.name.encode(), value.encode(), "sha256").hexdigest()[:16],
+            ]
+            for line, kind, certain, value in find_secrets(text)
+        ]
+        key = self._put(json.dumps(rows).encode())
+        note = self.store / f"{digest}.secrets"
+        if not note.is_file():
+            note.write_text(key, encoding="ascii")
+        return self._put(redact_secrets_in_content(text).encode())
+
+    def _secrets_in(self, entry) -> list[list]:
+        if not entry or entry[1] != "text":
+            return []
+        note = self.store / f"{entry[2]}.secrets"
+        if note.is_symlink() or not note.is_file():
+            raise TrackingError(
+                "this loop began in an earlier version of the app, which kept no record to compare"
+            )
+        return json.loads(self._read(note.read_text(encoding="ascii")))
+
+    def _new_secrets(self, old: str, new: str) -> dict:
+        before, after = json.loads(self._read(old)), json.loads(self._read(new))
+        changed = [name for name, entry in after.items() if before.get(name) != entry]
+        # A secret moved out of one changed file into another is not new.
+        touched = {*changed, *(before.keys() - after.keys())}
+        known = {row[3] for name in touched for row in self._secrets_in(before.get(name))}
+        rows, seen = [], set()
+        for name in sorted(changed):
+            for line, kind, certain, mark in self._secrets_in(after[name]):
+                if mark not in known and (name, mark) not in seen:
+                    seen.add((name, mark))
+                    rows.append(
+                        {
+                            "file": name,
+                            "line": line,
+                            "kind": kind,
+                            "certain": certain,
+                            "print": mark,
+                        }
+                    )
+        return {
+            "rows": rows,
+            "files": sum(after[name][1] == "text" for name in changed),
+            "unscanned": sorted(name for name in changed if after[name][1] != "text"),
+        }
+
+    async def new_secrets(self, old: str, new: str) -> dict:
+        """Secrets in snapshot ``new`` that ``old`` didn't have, without their values."""
+        return await asyncio.to_thread(self._new_secrets, old, new)
+
     def _snapshot(self):
         entries = {}
         for name in self._paths():
@@ -347,8 +410,7 @@ class ChangeTracker:
             else:
                 digest = hashlib.sha256(data).hexdigest()
                 if digest not in self._redacted:
-                    safe = redact_secrets_in_content(data.decode("utf-8", "replace"))
-                    self._redacted[digest] = self._put(safe.encode())
+                    self._redacted[digest] = self._keep_text(digest, data)
                 info.extend(["text", digest, self._redacted[digest]])
         return info
 
@@ -367,8 +429,7 @@ class ChangeTracker:
         else:
             digest = hashlib.sha256(data).hexdigest()
             if digest not in self._redacted:
-                safe = redact_secrets_in_content(data.decode("utf-8", "replace"))
-                self._redacted[digest] = self._put(safe.encode())
+                self._redacted[digest] = self._keep_text(digest, data)
             info.extend(["text", digest, self._redacted[digest]])
         return info
 

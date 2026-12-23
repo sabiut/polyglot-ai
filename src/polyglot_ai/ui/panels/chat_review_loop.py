@@ -52,6 +52,7 @@ from PyQt6.QtWidgets import (
 
 from polyglot_ai.core.ai import model_resolver, tool_results
 from polyglot_ai.core.sandbox import SandboxBlocked, env_command
+from polyglot_ai.core.review import loop_security as security
 from polyglot_ai.core.review import loop_verification as verification
 from polyglot_ai.core.review.loop import (
     CHECKS_LEFT_TEXT,
@@ -62,13 +63,16 @@ from polyglot_ai.core.review.loop import (
     MAX_LOOP_IMAGES,
     MAX_LOOP_BYTES,
     RESUMABLE,
+    SEVERITY_ORDER,
     LoopConfig,
     LoopState,
     Phase,
     STOP_TEXT,
     Stop,
+    accept_risks,
     apply_builder,
     apply_review,
+    apply_security,
     audit_request,
     audit_system_prompt,
     checks_summary,
@@ -86,6 +90,8 @@ from polyglot_ai.core.review.loop import (
     rule_on_dispute,
 )
 from polyglot_ai.ui import theme_colors as tc
+from polyglot_ai.ui.panels.arduino_widgets import FlowLayout
+from polyglot_ai.ui.panels.chat_message import TEXT_LEFT
 from polyglot_ai.ui.panels import chat_queue
 
 if TYPE_CHECKING:
@@ -138,6 +144,7 @@ def save_config(panel: "ChatPanel", config: LoopConfig) -> None:
             "fix_minor": config.fix_minor,
             "from_commit": config.from_commit,
             "depth": config.depth,
+            "security": config.security,
         },
     )
 
@@ -194,6 +201,7 @@ def parse_loop_command(arg: str) -> tuple[str, dict]:
         "--rounds": "max_rounds",
         "--floor": "floor",
         "--depth": "depth",
+        "--security": "security",
     }
 
     flags = {"--from-commit": "from_commit", "--audit": "audit"}
@@ -575,8 +583,10 @@ def resume_loop(
     answer: str = "",
     refresh: bool = False,
     waive_checks: bool = False,
+    accept: tuple[list[str], str] | None = None,
     attachments: tuple[str, list] | None = None,
 ) -> bool:
+    """Carry on a stopped loop. ``accept`` is (finding ids, reason): security risks you accept."""
     if (
         panel._streaming
         or panel._workflow_running
@@ -591,9 +601,14 @@ def resume_loop(
         return False
     if waive_checks and (answer or not state.paused_for_checks):
         return False
-    if state.waiting_for_user != bool(answer or waive_checks) or refresh != (
+    if accept is not None:
+        if answer or not state.can_accept_risk or not accept[0] or not accept[1].strip():
+            return False
+    elif state.waiting_for_user != bool(answer or waive_checks) or refresh != (
         state.stop == Stop.CHANGED
     ):
+        return False
+    if state.stop == Stop.SECURITY and accept is None and state.round >= MAX_ROUNDS:
         return False
     problem = unwritable_project(panel._get_project_root())
     if problem:
@@ -621,7 +636,24 @@ def resume_loop(
     except ImageUnavailable as error:
         panel._add_system_message(str(error))
         return False
-    if state.stop == Stop.DISAGREEMENT:
+    if accept is not None or state.stop == Stop.SECURITY:
+        if accept is not None:
+            taken = accept_risks(state, *accept)
+            panel._add_system_message(
+                "**Risk accepted** · " + ", ".join(f"{f.id} {f.title}" for f in taken)
+            )
+            state.waiting_for_user = False
+        # What you didn't accept goes to the builder. With nothing left,
+        # the app compares the files again and finishes the approval; a
+        # reviewer that hadn't approved yet gets to see your decision.
+        left = bool(state.blocking())
+        state.phase = Phase.FIX.value if left else Phase.REVIEW.value
+        state.fix_reason, state.phase_started = "findings", False
+        if left:
+            state.pending_tree = ""
+        if left or not state.only_checks_left:
+            state.config.max_rounds = max(state.config.max_rounds, min(MAX_ROUNDS, state.round + 1))
+    elif state.stop == Stop.DISAGREEMENT:
         rule_on_dispute(state, builder_is_right=ruling)
         _, why = decide_after_review(state)
         if why == Stop.DISAGREEMENT:
@@ -1236,9 +1268,10 @@ class ReviewLoop:
                         state.checks_waived == tree and not verification.invalidated(state)
                     ):
                         state.pending_tree = ""
-                        await self._approved(cumulative)
-                        state.finish(Stop.APPROVED)
-                        return
+                        if await self._settle(cumulative):
+                            return
+                        resuming = False
+                        continue
                     state.pending_tree = ""
                     state.pause_tree = tree
                     state.phase, state.fix_reason = Phase.FIX.value, "checks"
@@ -1289,15 +1322,15 @@ class ReviewLoop:
                         "Verification found problems. Start a build loop to fix them.",
                     )
                     return
+                if outcome == ("done", Stop.APPROVED):
+                    if await self._settle(cumulative):
+                        return
+                    continue
                 if outcome[0] == "done":
-                    if outcome[1] == Stop.APPROVED:
-                        await self._approved(cumulative)
                     if outcome[1] == Stop.ROUND_CAP:
                         state.phase = Phase.FIX.value
                         state.fix_reason = "findings" if state.blocking() else "checks"
-                    state.finish(
-                        Stop(outcome[1]), state.stop_detail if outcome[1] != Stop.APPROVED else ""
-                    )
+                    state.finish(Stop(outcome[1]), state.stop_detail)
                     return
                 state.phase, state.fix_reason = Phase.FIX.value, outcome[1]
                 await self._save()
@@ -1314,6 +1347,26 @@ class ReviewLoop:
                 await self._save()
             finally:
                 self._end()
+
+    async def _settle(self, cumulative) -> bool:
+        """What comes between the reviewer's approval and the loop's.
+
+        True when the loop is over (approved, or paused); False when the
+        security check gave the builder something to fix first.
+        """
+        state = self.state
+        stop = await self._security(cumulative)
+        if stop is None:
+            await self._approved(cumulative)
+            state.finish(Stop.APPROVED)
+            return True
+        if stop[0]:
+            state.finish(*stop)
+            return True
+        state.phase, state.fix_reason = Phase.FIX.value, "findings"
+        state.phase_started = False
+        await self._save()
+        return False
 
     # ── Phases ──
 
@@ -1494,6 +1547,144 @@ class ReviewLoop:
             state.waiting_for_user = True
             return Stop.NEEDS_YOU, "Send your answer to continue this loop."
         return None
+
+    async def _security(self, cumulative):
+        """The security check of the files the reviewer approved (``loop_security``).
+
+        None: nothing holds up approval. ``(Stop, detail)``: the loop
+        stops. ``(None, "")``: the builder has findings to fix.
+        """
+        from polyglot_ai.core.review.loop_changes import TrackingError
+
+        panel, state = self.panel, self.state
+        if state.verification_only or state.config.security == "off":
+            state.security = {}
+            return None
+        tree = state.last_tree
+        # On the very same files only the scan runs again: the two models
+        # can agree that a key it found is harmless, but not settle it.
+        done = state.security_done and bool(state.security)
+        reviewed = done and bool(state.security.get("reviewed"))
+        panel._set_streaming_ui(True)
+        panel._set_agent_status("Security check · looking for secrets...")
+        touched = security.areas(cumulative)
+        record: dict = {
+            "tree": tree,
+            "areas": touched,
+            "needed": bool(touched) or state.config.security == "always",
+            "reviewed": reviewed,
+        }
+        scan = []
+        try:
+            found = await self.tracker.new_secrets(state.base_tree, tree)
+            scan = security.secret_findings(found["rows"])
+            record.update(files=found["files"], unscanned=found["unscanned"])
+        except (TrackingError, OSError, ValueError) as error:
+            logger.warning("review loop: the secret scan failed", exc_info=True)
+            record["scan_error"] = str(error)[:200] or type(error).__name__
+        self.ensure_active()
+        # Saved before the model is asked: a stop from here on is a
+        # security check that isn't finished, not a missing review.
+        state.security = record
+        await self._save()
+        reply = None
+        if record["needed"] and not reviewed:
+            result = await self._security_review(cumulative, touched)
+            if isinstance(result, tuple):
+                return result
+            reply = result
+            if await self.tracker.snapshot() != tree:
+                state.security = {}
+                return (
+                    Stop.CHANGED,
+                    "Files changed during the security check. Review the updated files before "
+                    "approval.",
+                )
+            self.ensure_active()
+        before = set(state.ledger)
+        what_next = apply_security(state, scan, reply)
+        if what_next == "unclear":
+            return (
+                Stop.FAILED,
+                "The security check objected without showing a problem. Run it again.",
+            )
+        state.security = {**record, "reviewed": reviewed or reply is not None}
+        if what_next or not done:
+            add_review_card(
+                panel,
+                security_card(state, reply, before),
+                model_name(panel, state.reviewer_id) if reply else "Polyglot AI",
+            )
+        await self._save()
+        if what_next == "ask":
+            return Stop.SECURITY, state.stop_detail
+        return (None, "") if what_next == "fix" else None
+
+    async def _security_review(self, cumulative, touched: list[str]):
+        """The reviewer's ``ReviewReply`` on security alone, or ``(Stop, detail)``."""
+        from polyglot_ai.core.ai.tools.definitions import TOOL_DEFINITIONS
+        from polyglot_ai.core.review.loop_reviewer import (
+            ReviewerFailed,
+            ReviewRound,
+            run_review,
+            tool_definitions,
+        )
+
+        panel, state = self.panel, self.state
+        reviewer = model_name(panel, state.reviewer_id)
+        found = (
+            panel._provider_manager.get_provider_for_model(state.reviewer_id)
+            if panel._provider_manager
+            else None
+        )
+        if not found or f"{found[0].name}:{found[1]}" != state.reviewer_id:
+            return Stop.FAILED, f"The reviewer, {reviewer}, is no longer available."
+        provider, model_id = found
+        panel._add_system_message(
+            f"**Security check** · {reviewer}"
+            + (f" · the changes touch {', '.join(touched)}" if touched else "")
+        )
+        panel._set_agent_status(f"Security check · {reviewer}...")
+        execute, related, _indexer = self._reading_tools(state.config.depth)
+
+        def loop_changes(path, scope="cumulative"):
+            if not path:
+                return cumulative.summary()
+            return cumulative.for_path(path) or f"{path} did not change."
+
+        budget = DIFF_CHARS if model_id.lower().startswith(("claude", "gpt-5", "gemini")) else 36000
+        result = ReviewRound(reply=None, text="")
+        # A medium finding goes back to the builder at most floors, a high
+        # one at all of them: either needs the lines that show it.
+        floor = max(state.floor, security.FLOOR, key=lambda s: SEVERITY_ORDER.index(s))
+        try:
+            await run_review(
+                provider,
+                model_id,
+                security.system_prompt(related_files=related),
+                security.request(
+                    state, cumulative.render(budget), cumulative.summary()[:3000], touched
+                ),
+                tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
+                execute=execute,
+                loop_changes=loop_changes,
+                max_tool_rounds=DEPTH_TOOL_ROUNDS[state.config.depth],
+                ensure_active=self.ensure_active,
+                on_status=lambda text: panel._set_agent_status(f"Security check · {text}"),
+                result=result,
+                follow_up=lambda reply: evidence_request(reply, floor),
+            )
+        except ReviewerFailed as error:
+            if error.kind in LIMIT_KINDS:
+                return Stop.LIMIT, f"{reviewer}: {error.kind.replace('_', ' ')}."
+            return Stop.FAILED, f"The security check's request failed: {str(error)[:300]}"
+        finally:
+            self._record_requests(
+                f"security {state.round}", state.reviewer_id, result.requests, result.metrics
+            )
+        if result.reply is None:
+            return Stop.FAILED, "The security check's reply had no verdict the app could read."
+        return result.reply
 
     async def _approved(self, cumulative) -> None:
         """Record what the reviewer approved, and ask the builder for a commit message.
@@ -3177,7 +3368,7 @@ def _add_audit_choice(panel: "ChatPanel", state: LoopState) -> None:
     box.setObjectName("reviewLoopAuditChoice")
     box.setStyleSheet("background: transparent;")
     layout = QVBoxLayout(box)
-    layout.setContentsMargins(42, 2, 8, 2)
+    layout.setContentsMargins(TEXT_LEFT, 2, 8, 2)
     layout.setSpacing(4)
     ticks: list[tuple[str, QCheckBox]] = []
     for finding in findings:
@@ -3283,6 +3474,71 @@ def review_card(state: LoopState, result) -> str:
     return "\n\n".join(lines)
 
 
+def security_card(state: LoopState, reply, before: set[str]) -> str:
+    """What the security check found, as shown in the chat."""
+    found = [
+        f
+        for f in state.ledger.values()
+        if f.category == security.CATEGORY
+        and (f.id not in before or f.status in ("open", "disputed"))
+    ]
+    held = security.problems(state)
+    title = (
+        f"{len(held)} problem{'s' if len(held) != 1 else ''} to settle"
+        if held
+        else "nothing that holds up approval"
+    )
+    lines = [f"**Security check — {title}**"]
+    if reply and reply.summary:
+        lines.append(reply.summary)
+    if found:
+        lines.append(
+            "| | Severity | Where | Problem | Status |\n|---|---|---|---|---|\n"
+            + "\n".join(
+                f"| {f.id} | {f.severity} | `{f.file}{':' + str(f.line) if f.line else ''}` | "
+                f"{f.title.replace('|', '/')} | {f.status}"
+                + (f" ({f.parked_because})" if f.parked_because else "")
+                + " |"
+                for f in found
+            )
+        )
+    lines.append(security.section(state))
+    if reply and reply.checked:
+        lines.append(f"Looked at: {reply.checked}")
+    return "\n\n".join(lines)
+
+
+def security_problem(finding) -> str:
+    where = f"{finding.file}:{finding.line}" if finding.line else finding.file
+    parts = [f"**{finding.id}: {finding.title}** ({finding.severity}, `{where}`)", finding.body]
+    for label, value in (
+        ("How it could be abused", finding.reproduce),
+        ("Who it affects", finding.impact),
+        ("Suggested fix", finding.suggestion),
+        ("The builder's objection", finding.dispute),
+    ):
+        if value:
+            parts.append(f"{label}: {value}")
+    return "\n\n".join(part for part in parts if part)
+
+
+def _accept_risk(panel: "ChatPanel", state: LoopState) -> bool:
+    from polyglot_ai.ui.panels.chat_ship_dialog import RiskDialog
+
+    if panel._saved_loop is not state or not state.can_accept_risk:
+        return False
+    chosen = ask_about_risks(panel, security.problems(state), RiskDialog)
+    return bool(chosen) and resume_loop(panel, state, accept=chosen)
+
+
+def ask_about_risks(panel, findings, dialog_type) -> tuple[list[str], str] | None:
+    dialog = dialog_type(panel, findings)
+    try:
+        return dialog.answer() if dialog.exec() else None
+    finally:
+        dialog.deleteLater()
+
+
 # ── The end of a loop ───────────────────────────────────────────────
 
 
@@ -3298,6 +3554,7 @@ def end_notification(state: LoopState, reviewer: str = "") -> tuple[str, str, bo
     waiting = state.waiting_for_user or stop in (
         Stop.NEEDS_YOU,
         Stop.DISAGREEMENT,
+        Stop.SECURITY,
         Stop.CHANGED,
         Stop.ROUND_CAP,
         Stop.AUDIT,
@@ -3470,6 +3727,11 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
             ("Builder is right", lambda: resume_loop(panel, state, ruling=True)),
             ("Reviewer is right", lambda: resume_loop(panel, state, ruling=False)),
         ]
+    elif stop == Stop.SECURITY:
+        for finding in security.problems(state):
+            panel._add_system_message(security_problem(finding))
+        if state.round < MAX_ROUNDS:
+            actions = [("Send to the builder", lambda: resume_loop(panel, state))]
     elif stop == Stop.ROUND_CAP and state.config.max_rounds < MAX_ROUNDS:
         actions = [("One more round", lambda: resume_loop(panel, state, more=True))]
     elif stop == Stop.CHANGED:
@@ -3483,6 +3745,8 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         actions = [(label, lambda: resume_loop(panel, state))]
     elif state.paused_for_checks:
         actions = [("Approve anyway", lambda: resume_loop(panel, state, waive_checks=True))]
+    if state.can_accept_risk:
+        actions.append(("Accept risk…", lambda: _accept_risk(panel, state)))
     from PyQt6.QtWidgets import QApplication
 
     summary = report(state, names)
@@ -3491,16 +3755,15 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         # Only when the loop changed something: otherwise the button
         # opened an empty Changes tab, which looked like a lost edit.
         actions.append(("View changes", lambda: _open_changes(panel)))
-    _add_actions(panel, actions)
     if stop == Stop.APPROVED:
+        actions.append(("Run verification", lambda: _follow_up(panel, state, fix=False)))
+        if _minor_findings(state):
+            actions.append(("Fix remaining findings", lambda: _follow_up(panel, state, fix=True)))
+    _add_actions(panel, actions)
+    if stop == Stop.APPROVED and not state.verification_only:
         from polyglot_ai.ui.panels.chat_loop_ship import offer
 
-        follow = [("Run verification", lambda: _follow_up(panel, state, fix=False))]
-        if _minor_findings(state):
-            follow.append(("Fix remaining findings", lambda: _follow_up(panel, state, fix=True)))
-        _add_actions(panel, follow)
-        if not state.verification_only:
-            offer(panel, state)
+        offer(panel, state)
 
 
 def next_step(state: LoopState) -> tuple[str, str]:
@@ -3514,6 +3777,12 @@ def next_step(state: LoopState) -> tuple[str, str]:
     builder = model_catalog.display_name(state.builder_id)
     reviewer = model_catalog.display_name(state.reviewer_id)
     phase = state.stopped_in or Phase.REVIEW.value
+    if state.security_pending:
+        return (
+            "Start security check",
+            f"**Next:** {reviewer} checks the approved changes for security problems. Click "
+            "**Start security check**.",
+        )
     if state.awaiting_snapshot_confirmation:
         return (
             "Confirm reviewed files",
@@ -3550,31 +3819,47 @@ def _open_changes(panel: "ChatPanel") -> None:
         show(None)
 
 
+#: Useful at any time, and never the next step: no filled button for these.
+_SIDE_ACTIONS = (
+    "Copy report",
+    "View changes",
+    "Run verification",
+    "Fix remaining findings",
+    "Accept risk…",
+)
+
+
 def _add_actions(panel: "ChatPanel", actions) -> None:
+    """A row of buttons under the report. The first is the next step, if it is one."""
     row = QWidget()
     row.setObjectName("reviewLoopActions")
     row.setStyleSheet("background: transparent;")
-    layout = QHBoxLayout(row)
-    layout.setContentsMargins(42, 2, 8, 6)
-    layout.setSpacing(8)
+    # Wraps where the panel is narrow, instead of cutting buttons off.
+    layout = FlowLayout(8)
+    row.setLayout(layout)
+    layout.setContentsMargins(TEXT_LEFT, 6, 8, 10)
     buttons = []
     for index, (label, callback) in enumerate(actions):
         button = QPushButton(label)
         button.setObjectName("reviewLoopAction")
         button.setCursor(Qt.CursorShape.PointingHandCursor)
-        primary = index == 0 and label != "View changes"
+        primary = index == 0 and label not in _SIDE_ACTIONS
         button.setStyleSheet(f"""
             QPushButton {{
                 font-size: {tc.FONT_MD}px; padding: 5px 14px;
                 border-radius: {tc.RADIUS_MD}px;
                 background-color: {tc.get("accent_primary") if primary else "transparent"};
                 color: {"white" if primary else tc.get("text_primary")};
-                border: {"none" if primary else "1px solid " + tc.get("border_primary")};
+                border: 1px solid {tc.get("accent_primary" if primary else "border_input")};
             }}
             QPushButton:hover {{
                 background-color: {tc.get("accent_primary_hover") if primary else tc.get("bg_hover")};
             }}
-            QPushButton:disabled {{ background-color: {tc.get("bg_hover")}; color: {tc.get("text_muted")}; }}
+            QPushButton:focus {{ border-color: {tc.get("text_primary" if primary else "border_focus")}; }}
+            QPushButton:disabled {{
+                background-color: {tc.get("bg_hover")}; color: {tc.get("text_muted")};
+                border-color: {tc.get("bg_hover")};
+            }}
         """)
 
         def clicked(_=False, callback=callback, label=label):
@@ -3586,7 +3871,6 @@ def _add_actions(panel: "ChatPanel", actions) -> None:
         button.clicked.connect(clicked)
         buttons.append(button)
         layout.addWidget(button)
-    layout.addStretch()
     panel._message_layout.addWidget(row)
     panel._scroll_to_bottom()
 
@@ -3715,6 +3999,22 @@ class LoopSetup(QFrame):
             self.floor.addItem(label, value)
         self.floor.setCurrentIndex(max(0, self.floor.findData(config.floor)))
         form.addRow("Fix findings:", self.floor)
+        self.security = QComboBox()
+        for title, value, tip in [
+            ("Automatic", "auto", "A security review only when the changes touch such code."),
+            ("Always", "always", "A security review of every change."),
+            ("Off", "off", "No secret scan and no security review."),
+        ]:
+            self.security.addItem(title, value)
+            self.security.setItemData(self.security.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        self.security.setCurrentIndex(max(0, self.security.findData(config.security)))
+        self.security.setToolTip(
+            "After the reviewer approves, the app looks for passwords and keys the loop added. "
+            "On Automatic, the reviewer also checks security when the changes touch login, "
+            "requests, uploads, database queries, packages or deployment. That check uses more "
+            "of the reviewer's allowance."
+        )
+        form.addRow("Security check:", self.security)
         self.checks = _LoopCheckBox("Approve only when the project's checks pass")
         self.checks.setChecked(config.require_checks)
         form.addRow("", self.checks)
@@ -3780,6 +4080,7 @@ class LoopSetup(QFrame):
         self.depth.currentIndexChanged.connect(self._depth_changed)
         self.rounds.valueChanged.connect(self._changed)
         self.floor.currentIndexChanged.connect(self._changed)
+        self.security.currentIndexChanged.connect(self._changed)
         self.checks.toggled.connect(self._changed)
         self.from_commit.toggled.connect(self._changed)
         self.ship_mode.currentIndexChanged.connect(self._ship_mode_changed)
@@ -3818,6 +4119,7 @@ class LoopSetup(QFrame):
             fix_minor=self.fix_minor.isChecked(),
             from_commit=self.from_commit.isChecked(),
             depth=self.depth.currentData() or "standard",
+            security=self.security.currentData() or "auto",
         )
 
     def _depth_changed(self, *_):

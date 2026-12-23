@@ -25,6 +25,8 @@ never taken for one that converged:
 * circles — a fixed finding comes back, or the open findings stop going
   down;
 * round cap — the last round ended with findings still open;
+* security — only a security finding is left, and the user decides
+  whether it is fixed or its risk accepted (``loop_security``);
 * needs you, stopped, provider limit, failed — from the driver.
 
 Research behind the shape: models
@@ -45,6 +47,7 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 
 from polyglot_ai.core.review.models import Severity
+from polyglot_ai.core.review import loop_security as security
 from polyglot_ai.core.review import loop_verification as verification
 
 # ── Configuration ───────────────────────────────────────────────────
@@ -89,6 +92,8 @@ class LoopConfig:
     require_functional: bool = False
     require_evidence: bool = False
     fix_minor: bool = False
+    #: off | auto | always: see ``loop_security``.
+    security: str = "auto"
 
     def __post_init__(self) -> None:
         try:
@@ -101,6 +106,8 @@ class LoopConfig:
             self.floor = Severity.MEDIUM.value
         if self.depth not in DEPTHS:
             self.depth = "standard"
+        if self.security not in security.MODES:
+            self.security = "auto"
 
     @property
     def floor_severity(self) -> Severity:
@@ -123,6 +130,7 @@ class LoopConfig:
                 "policy",
                 "from_commit",
                 "depth",
+                "security",
             )
             if k in data
         }
@@ -156,6 +164,8 @@ class Stop(StrEnum):
     CHANGED = "changed"
     EXPIRED = "expired"
     VERIFICATION_FAILED = "verification_failed"
+    #: A security finding is left that only the user can accept or send back.
+    SECURITY = "security"
     #: An audit of the existing code is done; the user chooses what gets fixed.
     AUDIT = "audit"
 
@@ -170,6 +180,7 @@ RESUMABLE = frozenset(
         Stop.LIMIT,
         Stop.FAILED,
         Stop.DISAGREEMENT,
+        Stop.SECURITY,
     }
 )
 
@@ -186,6 +197,7 @@ STOP_TEXT = {
     Stop.CHANGED: "Review invalidated by edits",
     Stop.EXPIRED: "Review snapshots expired",
     Stop.VERIFICATION_FAILED: "Verification stopped without approval",
+    Stop.SECURITY: "Paused: a security problem needs your decision",
     Stop.AUDIT: "Audit finished: choose what to fix",
 }
 
@@ -211,7 +223,7 @@ class Finding:
     impact: str = ""
     test: str = ""
     category: str = "other"
-    #: open | fixed | disputed | withdrawn | parked
+    #: open | fixed | disputed | withdrawn | parked | accepted
     status: str = "open"
     opened: int = 1
     closed: int | None = None
@@ -231,9 +243,16 @@ class Finding:
     evidence_impact: str = ""
     evidence_checks: str = ""
     evidence_reason: str = ""
+    #: Identity of a finding of the app's secret scan, so that accepting one
+    #: secret doesn't cover the next one in the same file.
+    key: str = ""
+    #: Why the user accepted this security risk.
+    accepted: str = ""
 
     @property
     def fingerprint(self) -> str:
+        if self.key:
+            return self.key
         if self.requirement_id:
             return self.requirement_id
         return fingerprint(self.file, self.title)
@@ -241,7 +260,12 @@ class Finding:
     def blocks(self, floor: Severity) -> bool:
         """Still to be dealt with before the loop can approve."""
         return self.status in ("open", "disputed") and (
-            self.chosen or at_or_above(Severity(self.severity), floor)
+            self.chosen
+            or at_or_above(Severity(self.severity), floor)
+            or (
+                self.category == security.CATEGORY
+                and at_or_above(Severity(self.severity), security.FLOOR)
+            )
         )
 
 
@@ -353,6 +377,44 @@ class LoopState:
     verification_only: bool = False
     evidence_verified: bool = False
     repeated_reads: int = 0
+    #: The last security check: tree, files, unscanned, scan_error, areas,
+    #: needed, reviewed. Empty before one, or when it is turned off.
+    security: dict = field(default_factory=dict)
+
+    @property
+    def security_done(self) -> bool:
+        """The security check has nothing left to do on the approved files."""
+        return self.config.security == "off" or bool(
+            self.security.get("tree")
+            and self.security.get("tree") == self.last_tree
+            and (self.security.get("reviewed") or not self.security.get("needed"))
+        )
+
+    @property
+    def security_pending(self) -> bool:
+        """Stopped with everything settled except the security check."""
+        return (
+            self.stop in (Stop.STOPPED, Stop.LIMIT, Stop.FAILED)
+            and self.stopped_in == Phase.REVIEW.value
+            and bool(self.security)
+            and self.only_checks_left
+            and self.pending_tree == ""
+            and (self.waived or not self.needs_checks())
+            and not self.security_done
+        )
+
+    @property
+    def can_accept_risk(self) -> bool:
+        """Only security findings hold this loop up, and it waits for the user."""
+        return security.only_problems(self) and (
+            self.stop == Stop.SECURITY
+            or (
+                self.stop == Stop.NEEDS_YOU
+                and self.waiting_for_user
+                and self.stopped_in == Phase.FIX.value
+                and self.fix_reason == "findings"
+            )
+        )
 
     def needs_checks(self) -> bool:
         if verification.invalidated(self):
@@ -518,6 +580,7 @@ class LoopState:
             "verification_only",
             "evidence_verified",
             "repeated_reads",
+            "security",
         ):
             if name in data:
                 setattr(state, name, _checked(name, data[name], getattr(state, name)))
@@ -549,6 +612,7 @@ class LoopState:
                 "disputed",
                 "withdrawn",
                 "parked",
+                "accepted",
             ):
                 raise ValueError(f"A saved finding has an unknown severity or status: {key}")
             if finding.evidence_impact not in (
@@ -719,6 +783,17 @@ def _checked(name: str, value, default):
     elif name in ("draft", "shipped"):
         if isinstance(value, dict) and all(
             isinstance(key, str) and (item is None or isinstance(item, (str, int, bool)))
+            for key, item in value.items()
+        ):
+            return value
+    elif name == "security":
+        if isinstance(value, dict) and all(
+            isinstance(key, str)
+            and (
+                isinstance(item, (str, int, bool))
+                or isinstance(item, list)
+                and all(isinstance(x, str) for x in item)
+            )
             for key, item in value.items()
         ):
             return value
@@ -1193,6 +1268,8 @@ def ledger_text(state: LoopState, *, for_reviewer: bool = False) -> str:
             line += f"\n   builder disputes: {f.dispute}"
         if f.reviewer_note:
             line += f"\n   prior reviewer: {f.reviewer_note}"
+        if f.status == "accepted":
+            line += "\n   the user accepted this risk: don't raise it again"
         lines.append(line)
     return "\n".join(lines) or "(empty)"
 
@@ -1439,7 +1516,7 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
                 finding.requirement_id = matches[0]
     for entry in reply.previous:
         finding = state.ledger.get(str(entry.get("id", "")).strip().upper())
-        if finding is None or finding.status == "withdrawn":
+        if finding is None or finding.status in ("withdrawn", "accepted"):
             continue
         if finding.status == "parked" and not (
             finding.evidence_impact == "potentially_affected"
@@ -1472,6 +1549,7 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
     opened = 0
     left_out: list[str] = []  # audit findings the user declined, raised again
     others = 0
+    accepted_again: list[str] = []
     state.reopened = False
     known = set(changed_paths) | {f.file for f in state.ledger.values() if f.file}
     auditing = state.audit and state.round == 1
@@ -1511,6 +1589,9 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             if len(seen) > AUDIT_FINDINGS[state.config.depth]:
                 omitted += 1
                 continue
+        if taken := _accepted_risk(state, finding):
+            accepted_again.append(taken.id)
+            continue  # the user has decided this one
         if not auditing:
             verification.assess_finding(finding, raw, sources)
         repeated = next(
@@ -1660,6 +1741,13 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
         summary = (
             f"{summary} " if summary else ""
         ) + f"(It still raises {declined_only}, which you left out after the audit.)"
+    if accepted_again and not others and not left_out and not blocking:
+        if verdict == "changes_requested":
+            # Its only objection is a risk the user has accepted.
+            verdict = "approve"
+            summary = (f"{summary} " if summary else "") + (
+                f"(It still raises {', '.join(accepted_again)}, a risk you accepted.)"
+            )
     state.rounds.append(
         RoundRecord(
             round=state.round,
@@ -1674,6 +1762,90 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             checks=checks_text(state),
         )
     )
+
+
+def _accepted_risk(state: LoopState, finding: Finding) -> Finding | None:
+    return next(
+        (
+            f
+            for f in state.ledger.values()
+            if f.status == "accepted" and f.fingerprint == finding.fingerprint
+        ),
+        None,
+    )
+
+
+def apply_security(state: LoopState, scan: list[dict], reply: ReviewReply | None) -> str:
+    """Fold a security check into the ledger. What follows it:
+
+    ``""`` nothing holds up approval; ``"fix"`` the builder has work;
+    ``"ask"`` the user has to decide; ``"unclear"`` the reviewer objected
+    without showing anything.
+    """
+    known = {f.file for f in state.ledger.values() if f.file}
+    again: list[str] = []
+    unsupported = False
+    for raw in [*scan, *(reply.findings if reply else [])]:
+        own = bool(raw.get("key"))
+        finding = Finding(
+            id="",
+            severity=_severity(raw.get("severity")),
+            file=str(raw["file"]) if own else normal_path(str(raw.get("file") or ""), known),
+            line=_line(raw.get("line")),
+            title=str(raw.get("title") or "").strip()[:200] or "(untitled)",
+            body=str(raw.get("body") or "").strip()[:2000],
+            suggestion=str(raw.get("suggestion") or "").strip()[:2000],
+            evidence=_evidence(raw.get("evidence")),
+            reproduce=str(raw.get("reproduce") or "").strip()[:1000],
+            impact=str(raw.get("impact") or "").strip()[:1000],
+            test=str(raw.get("test") or "").strip()[:1000],
+            category=security.CATEGORY,
+            opened=state.round,
+            key=str(raw.get("key") or ""),
+        )
+        if _accepted_risk(state, finding):
+            continue
+        earlier = next(
+            (f for f in state.ledger.values() if f.fingerprint == finding.fingerprint), None
+        )
+        if earlier is not None and earlier.status in ("open", "disputed"):
+            continue
+        serious = finding.blocks(state.floor)
+        if earlier is not None and not serious:
+            continue
+        if not serious:
+            finding.status, finding.parked_because = "parked", "below the floor"
+        elif not finding.evidence and finding.severity != Severity.CRITICAL.value:
+            finding.status, finding.parked_because = "parked", "no evidence given"
+            unsupported = True
+        elif earlier is not None and earlier.status in ("fixed", "withdrawn"):
+            # The models had settled it between them, and it is still there.
+            finding.dispute = earlier.dispute
+            finding.reviewer_note = earlier.reviewer_note
+            again.append(earlier.id)
+        finding.id = earlier.id if earlier is not None else _next_id(state)
+        state.ledger[finding.id] = finding
+    if not state.blocking():
+        objected = reply is not None and reply.verdict != "approve"
+        return "unclear" if objected and (unsupported or not reply.findings) else ""
+    if again:
+        state.stop_detail = (
+            f"The security check still finds {', '.join(again)} after it was reported as settled."
+        )
+        return "ask"
+    if state.round >= state.config.max_rounds:
+        state.stop_detail = "The security check found a problem after the last review round."
+        return "ask"
+    return "fix"
+
+
+def accept_risks(state: LoopState, ids: list[str], reason: str) -> list[Finding]:
+    """The user takes responsibility for these security findings. Returns those accepted."""
+    chosen = [f for f in security.problems(state) if f.id in ids]
+    for finding in chosen:
+        finding.status, finding.closed = "accepted", state.round
+        finding.accepted = " ".join(reason.split())[:500]
+    return chosen
 
 
 def decide_after_review(state: LoopState) -> tuple[str, str]:
@@ -1712,14 +1884,18 @@ def decide_after_review(state: LoopState) -> tuple[str, str]:
             # Running checks on already approved files costs no review round.
             return "fix", "checks"
         return "done", Stop.APPROVED
+    # Where only security findings are left, the user can also accept them.
+    asks = security.only_problems(state) and not state.verification_only
     if state.reopened:
         state.stop_detail = "A finding that had been fixed came back."
-        return "done", Stop.CIRCLES
+        return "done", Stop.SECURITY if asks else Stop.CIRCLES
     if state.stalled >= 2:
         state.stop_detail = "The open findings haven't gone down for two rounds."
-        return "done", Stop.CIRCLES
+        return "done", Stop.SECURITY if asks else Stop.CIRCLES
     if state.round >= state.config.max_rounds:
-        return "done", Stop.ROUND_CAP
+        if asks:
+            state.stop_detail = "It is still open after the last review round."
+        return "done", Stop.SECURITY if asks else Stop.ROUND_CAP
     return "fix", "findings"
 
 
@@ -1815,6 +1991,9 @@ def fix_message(state: LoopState, reviewer_name: str, why: str) -> str:
         f"{reviewer_name} audited the project before any change was made, and the user chose "
         "these findings to be fixed. They are"
         if state.audit and state.round == 1
+        else f"The review passed, but the security check after round {state.round} did not. "
+        "These are"
+        if security.only_problems(state) and state.security.get("tree") == state.last_tree
         else f"Review round {state.round} by {reviewer_name}. These are"
     )
     return (
@@ -1892,6 +2071,10 @@ def rule_on_dispute(state: LoopState, builder_is_right: bool) -> None:
         return
     if builder_is_right:
         finding.status, finding.closed = "withdrawn", state.round
+        if finding.category == security.CATEGORY:
+            # Also settled for the security check, which would raise it again.
+            finding.status = "accepted"
+            finding.accepted = f"you agreed with the builder: {finding.dispute}"
         for i, row in enumerate(state.requirements, 1):
             if finding.requirement_id == f"R{i}":
                 row.update(status="withdrawn", note=finding.dispute)
@@ -1925,6 +2108,12 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
     builder = names.get(state.builder_id, state.builder_id)
     reviewer = names.get(state.reviewer_id, state.reviewer_id)
     rounds = f"{state.round} review round{'s' if state.round != 1 else ''}"
+    if state.stop == Stop.SECURITY:
+        return (
+            f"{builder} built it in {rounds}. It isn't approved while the security problem is open."
+        )
+    if state.security_pending:
+        return f"{reviewer} approved it after {rounds}. The security check hasn't finished."
     if state.awaiting_snapshot_confirmation:
         if state.scoped_approval:
             return "The selected scope passed on the saved version. The current files still need confirmation."
@@ -1994,6 +2183,8 @@ def approval_line(state: LoopState) -> str:
         if state.files is not None or state.approved
         else "file count unavailable",
     ]
+    if checked := security.short(state):
+        parts.append(checked)
     shipped = state.shipped
     if shipped.get("commit"):
         done = (
@@ -2011,6 +2202,7 @@ def approval_line(state: LoopState) -> str:
 
 def _findings_table(state: LoopState) -> str:
     rows = []
+    risks = bool(state.by_status("accepted"))
     for severity in SEVERITY_ORDER:
         items = [f for f in state.ledger.values() if f.severity == severity.value]
         if not items:
@@ -2022,9 +2214,14 @@ def _findings_table(state: LoopState) -> str:
         rows.append(
             f"| {severity.value} | {len(items)} | {count['fixed']} | "
             f"{count['open'] + count['disputed']} | {count['parked']} | {count['withdrawn']} |"
+            + (f" {sum(f.status == 'accepted' for f in items)} |" if risks else "")
         )
     return (
-        "| Severity | Found | Fixed | Open | Not sent back | Withdrawn |\n|---|---|---|---|---|---|\n"
+        "| Severity | Found | Fixed | Open | Not sent back | Withdrawn |"
+        + (" Accepted |" if risks else "")
+        + "\n|---|---|---|---|---|---|"
+        + ("---|" if risks else "")
+        + "\n"
         + "\n".join(rows)
     )
 
@@ -2089,6 +2286,9 @@ def report(
             )
         )
 
+    if checked := security.section(state):
+        boundaries.append(("Security check", len(lines)))
+        lines.append(checked)
     boundaries.append(
         (
             f"Findings · {len(state.ledger)} total · {len(state.by_status('parked'))} parked",
@@ -2098,7 +2298,8 @@ def report(
     if state.ledger:
         lines.append(_findings_table(state))
     counts = {
-        s: len(state.by_status(s)) for s in ("fixed", "open", "disputed", "withdrawn", "parked")
+        s: len(state.by_status(s))
+        for s in ("fixed", "open", "disputed", "withdrawn", "parked", "accepted")
     }
     lines.append(
         "Findings: " + ", ".join(f"{n} {s}" for s, n in counts.items() if n)

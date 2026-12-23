@@ -79,7 +79,7 @@ later in a message or for a path such as `/home/me/notes.txt`.
 | `/commit [message]` | Stage changes and commit; generates a message if omitted |
 | `/git [command]` | Run a git command (no arg → current status) |
 | `/workflow …` | Run a multi-step workflow — see [Workflows](#workflows) below |
-| `/loop [task] [--builder M] [--reviewer M] [--rounds N] [--floor S] [--depth D] [--from-commit] [--audit]` | One model builds, another reviews, until approved — see [Review loop](#review-loop). No task opens its setup |
+| `/loop [task] [--builder M] [--reviewer M] [--rounds N] [--floor S] [--depth D] [--security M] [--from-commit] [--audit]` | One model builds, another reviews, until approved — see [Review loop](#review-loop). No task opens its setup |
 | `/audit [what to look at]` | The reviewer reads the code as it is and lists what it finds; you choose which findings the builder fixes — see [Reviewing a project you already have](#reviewing-a-project-you-already-have). Takes the same options as `/loop` |
 
 ### Each command in detail
@@ -1073,6 +1073,7 @@ Click **Loop** beside **Agent** to save defaults. Enable **Use the review loop f
 - **Review depth** sets how far the reviewer looks beyond the changed code. **Quick** checks the changed code against your request and the tests for it. **Standard**, the default, also reads what depends on the changed code and the related tests. **Deep** follows each change through the rest of the project: other components, saved data, failure and concurrency paths. Deeper reviews read more files and use more of the reviewer's allowance. Choosing a depth sets its usual number of rounds (two, three, five), which you can then change. For one loop, add `--depth quick`, `--depth standard` or `--depth deep` to `/loop`; that leaves the number of rounds as it is.
 - **Review rounds** defaults to three. **One more round** extends a capped run by one, up to ten completed reviews.
 - **Fix findings** defaults to medium and above. Lower severities appear as parked findings.
+- **Security check** looks for security problems after the reviewer approves. Choose **Automatic** (the default), **Always** or **Off**, or add `--security always` to one `/loop`. See [Security check](#security-check).
 - **Fix straightforward low findings** is off by default. Turn it on to send an isolated low-severity issue back when the reviewer flags it as straightforward, supplies evidence and a suggested fix, and points to a file changed in that round. The reviewer must check the fix again. Audit selection still controls the scope of an audit.
 - **Require evidence for requirements** is off by default. The reviewer must cite a passing check ID such as `C2` or an added line in the diff such as `src/upload.py:42` for each met requirement. The loop checks that the reference exists. The reviewer judges whether it supports the claim. A missing or unverified requirement prevents approval. The reviewer gets a chance to correct missing citations. Audit-first loops use the selected findings instead of a requirements checklist.
 - **Require functional verification** is off by default. Turn it on to require all planned steps and passing checks on the final files, even when the ordinary check option is off. Missing steps trigger a verification pass before the first review. If steps remain outstanding after a retry, the loop pauses for your reply. **Approve anyway** is unavailable in this mode.
@@ -1196,6 +1197,19 @@ lists the affected files. Attach those original images in the order
 shown, click **Reattach images**, then resume or answer the loop.
 Reattaching alone sends nothing to either model.
 
+### Security check
+
+When the reviewer has approved and the project's checks have passed, the loop checks security before it finishes:
+
+1. **Secret scan.** The app looks for passwords, keys and tokens the loop added. Secrets that were there before aren't counted. Obvious placeholders are skipped, and so are passwords in tests, documentation and example files. A real provider key counts everywhere. The value is never shown, saved or sent to a model. Private files such as `.env`, and binary or very large files, can't be scanned, and the report names them.
+2. **Security review.** The reviewer reads the changes once more, looking only for security problems such as one user reaching another user's data. On **Automatic** this runs only when the changes touch something like login, requests, uploads, database queries, packages or deployment files. It uses more of the reviewer's allowance. **Always** runs it for every change.
+
+A problem goes back to the builder like any other finding, and the check runs again after the fix. High and critical problems hold up approval even when **Fix findings** is set to critical only.
+
+If a problem is still there after the last round, or the two models call it settled and the check still finds it, the loop pauses for you. Only you can accept a risk, and you have to give a reason. The reason is kept in the report and shown again before you commit. It isn't added to the pull request.
+
+A check that was cut short never counts as passed: click **Start security check** to finish it. A clean result means these checks found nothing, not that the code is secure. Vulnerable packages aren't looked up yet.
+
 ### When it stops
 
 | Result | What to do |
@@ -1203,6 +1217,7 @@ Reattaching alone sends nothing to either model.
 | **Audit finished: choose what to fix** | Tick the findings you want fixed and click **Fix selected**; see [Reviewing a project you already have](#reviewing-a-project-you-already-have). Nothing has been changed. |
 | **Approved by *reviewer*** | The reviewer explicitly approved, no blocking finding remains, and required checks passed (or you chose **Approve anyway**, which the report says). Inspect the result with **View changes**, then commit it from the card below the report; see [After approval](#after-approval). |
 | **The models disagree** | Read both arguments and choose which one to accept. A ruling alone cannot approve the task. |
+| **A security problem needs your decision** | Click **Send to the builder** to have it fixed, which adds a review round if none is left, or **Accept risk…** to leave it and say why. See [Security check](#security-check). |
 | **Going in circles** | A fixed issue returned or the blocking count stalled twice. Inspect the findings before starting another task. |
 | **Round limit** | Use **One more round** if available. A capped run has not converged. |
 | **The builder needs an answer** | Send a reply in this chat; from 0.18.39 it can carry a screenshot or a file, see [Screenshots and files](#screenshots-and-files). The report says what the builder needs: a decision, a blocker, work it couldn't finish or checks that still fail. A question, rejected tool or unresolved fix keeps the same task and baseline. So does a first build that changed no files: the builder was blocked or thinks nothing is needed, and its last message says which. Your reply goes to the builder and the loop carries on. |
@@ -1270,6 +1285,7 @@ The first time a loop is approved on a project's default branch, the chat asks h
 Every choice opens a confirmation first. It lists the steps and the files, and lets you edit the message, the branch name and the pull request text. The app writes a **Review** section into the pull request: who built and reviewed it, the rounds, the findings fixed, withdrawn and not sent back, the checks, and what the review couldn't verify.
 
 - **Use the original project and conversation.** While Git is working, wait for it to finish before starting another task. The app checks the checkout, branch, HEAD and remote against the confirmation. If they change, check the repository and confirm the new action separately.
+- **The confirmation lists each step before anything runs.** Anything left out or worth checking is highlighted. You can edit the commit message and, for a pull request, the branch name, title and description. The suggested branch name comes from the builder's commit subject. The steps follow the branch name as you type, and the main button stays off until every required field is valid. Press **Ctrl+Enter** to confirm from a text box.
 - **Only the selected files go into the commit.** The commit takes the files the loop changed and nothing else. Staged changes to other files stay staged. The confirmation counts other uncommitted files. A file the reviewer couldn't read (one that looks like a secret) is never committed by the loop.
 - **Changed files and symlinks.** A changed file or a path that now goes through a symbolic link stops the commit. Start a new review or inspect the changes in **Source Control**.
 - **Before publication**, the app checks the local commit’s parent, changed paths, file types and contents. If a hook or Git conversion changes the result, the local commit remains for inspection. The app stops before pushing or offering a release. A push sends the verified commit by its exact ID.

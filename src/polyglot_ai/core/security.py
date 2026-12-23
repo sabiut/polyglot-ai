@@ -147,6 +147,8 @@ def is_secret_file(path: Path) -> bool:
 _SECRET_KEYWORDS = r"(?:SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS?)"
 _CONTENT_SECRET_PATTERNS = [
     re.compile(r"(?:sk|pk|rk)-[a-zA-Z0-9]{20,}"),  # OpenAI style
+    re.compile(r"\bsk-(?:proj|ant|svcacct|admin|or)-[A-Za-z0-9_\-]{20,}"),  # OpenAI, Anthropic
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),  # Google
     re.compile(r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),  # Stripe
     re.compile(r"ghp_[a-zA-Z0-9]{36,}"),  # GitHub PAT
     re.compile(r"gho_[a-zA-Z0-9]{36,}"),  # GitHub OAuth
@@ -198,6 +200,85 @@ def scan_content_for_secrets(content: str, max_scan: int = 50_000) -> list[str]:
         if pattern.search(sample):
             findings.append(f"Matches secret pattern: {pattern.pattern[:60]}")
     return findings
+
+
+# ── Secrets one by one ───────────────────────────────────────────
+# Redaction may hide too much: the cost is a word the model can't read.
+# Telling someone their code holds a secret needs more care, so these
+# say what was found and how sure it is, and leave placeholders out.
+
+#: (what it is, whether the format alone proves it, pattern with a ``value`` group)
+_SECRET_KINDS = [
+    (
+        "Private key",
+        True,
+        r"-----BEGIN\s+(?:[A-Z]+\s+)?PRIVATE\s+KEY-----(?:\\n|\\r|[\s\"'+])*"
+        r"(?P<value>[A-Za-z0-9+/=]{20,})",
+    ),
+    ("API key", True, r"\b(?P<value>sk-(?:proj|ant|svcacct|admin|or)-[A-Za-z0-9_\-]{20,})"),
+    ("API key", True, r"\b(?P<value>sk-[A-Za-z0-9]{20,})"),
+    ("Google API key", True, r"\b(?P<value>AIza[0-9A-Za-z_\-]{30,})"),
+    ("Stripe live key", True, r"\b(?P<value>(?:sk|rk)_live_[A-Za-z0-9]{16,})"),
+    ("GitHub token", True, r"\b(?P<value>(?:gh[opsu]_[A-Za-z0-9]{36,}|github_pat_\w{40,}))"),
+    ("GitLab token", True, r"\b(?P<value>glpat-[A-Za-z0-9\-_]{20,})"),
+    ("Slack token", True, r"\b(?P<value>xox[baprs]-[A-Za-z0-9-]{10,})"),
+    ("AWS access key", True, r"\b(?P<value>(?:AKIA|ASIA)[0-9A-Z]{16})\b"),
+    (
+        "AWS secret key",
+        True,
+        r"(?i:aws_secret_access_key['\"]?\s*[=:]\s*['\"]?)(?P<value>[A-Za-z0-9/+=]{40})\b",
+    ),
+    ("Password in an address", False, r"://[^\s:/@'\"]+:(?P<value>[^\s@/'\"]{6,})@"),
+    (
+        "Password or key",
+        False,
+        r"(?i:(?:password|passwd|pwd|secret|token|api_?key|access_key|private_key|secret_key)"
+        r"['\"]?\s*[=:]\s*)['\"](?P<value>[^'\"\n]{8,})['\"]",
+    ),
+    (
+        "Password or key",
+        False,
+        r"(?m)(?:^|(?<=[\s\"'\[,{(]))(?:export\s+)?[A-Z0-9_]*"
+        + _SECRET_KEYWORDS
+        + r"[A-Z0-9_]*\s*[=:]\s*(?P<value>(?![\"'])[^\s#\"',]{8,})",
+    ),
+]
+_SECRET_KINDS = [(kind, certain, re.compile(p)) for kind, certain, p in _SECRET_KINDS]
+_PLACEHOLDER = re.compile(
+    r"example|placeholder|change.?me|replace|your[-_ ]|dummy|fake|redacted|xxxx|1234567890"
+    r"|abcdefghij",
+    re.IGNORECASE,
+)
+#: In a value that only its name makes a secret: read from elsewhere, or a path.
+_NOT_LITERAL = re.compile(
+    r"[\s$<>(){}\[\]]|^[/.]|^https?:|environ|\benv\b|test|sample", re.IGNORECASE
+)
+
+
+def _is_real(value: str, certain: bool) -> bool:
+    if _PLACEHOLDER.search(value) or len(set(value)) < 6:
+        return False
+    return certain or bool(
+        not _NOT_LITERAL.search(value) and re.search(r"[A-Za-z]", value) and re.search(r"\d", value)
+    )
+
+
+def find_secrets(text: str) -> list[tuple[int, str, bool, str]]:
+    """``(line, what it is, certain, value)`` for each secret written into ``text``.
+
+    The value is for the caller to compare or fingerprint, never to show.
+    """
+    found: list[tuple[int, str, bool, str]] = []
+    taken: list[tuple[int, int]] = []
+    for kind, certain, pattern in _SECRET_KINDS:
+        for match in pattern.finditer(text):
+            start, end = match.span("value")
+            if any(start < b and a < end for a, b in taken):
+                continue  # already reported by the more exact pattern
+            if _is_real(match["value"], certain):
+                taken.append((start, end))
+                found.append((text.count("\n", 0, start) + 1, kind, certain, match["value"]))
+    return sorted(found)
 
 
 # ── Cached secret scan for file paths ────────────────────────────

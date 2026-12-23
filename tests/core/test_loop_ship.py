@@ -142,6 +142,10 @@ def test_steps_say_what_happens():
 def test_branch_names_come_from_the_task_and_are_not_reused():
     assert ship.branch_name("Fix the login, please!") == "loop/fix-the-login-please"
     assert ship.branch_name("") == "loop/changes"
+    assert (
+        ship.branch_name("Add optional due dates to tasks and restyle the task list")
+        == "loop/add-optional-due-dates-to-tasks"
+    )
     taken = {"loop/add-retries", "loop/add-retries-2"}
     assert ship.branch_name("Add retries", taken) == "loop/add-retries-3"
     assert len(ship.branch_name("word " * 40)) <= 45

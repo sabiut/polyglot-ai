@@ -294,6 +294,8 @@ def branch_name(task: str, existing=frozenset()) -> str:
         if len(slug) + len(word) + 1 > 40:
             break
         slug = f"{slug}-{word}" if slug else word
+    # Cut short, it can end on a word that leads nowhere: "due-dates-and".
+    slug = re.sub(r"(?:-(?:a|an|and|as|at|by|for|from|in|of|on|or|so|the|to|with))+$", "", slug)
     name = "loop/" + (slug or "changes")
     candidate, n = name, 2
     while candidate in existing:
