@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -333,6 +334,8 @@ class _Fake:
         for step in self.attempts.pop(0):
             if isinstance(step, float):
                 await asyncio.sleep(step)
+            elif callable(step):
+                step()
             else:
                 yield step
 
@@ -434,12 +437,13 @@ async def test_metadata_does_not_keep_an_idle_tool_request_alive(monkeypatch, no
 
 
 async def test_buffered_metadata_cannot_starve_the_timeout(monkeypatch):
-    # No sleep between chunks, even after the deadline has elapsed.
-    monkeypatch.setattr(stream_guard, "WORKING_LIMIT", 1e-9)
+    # Time passes, but the event loop never gets a turn between chunks. In
+    # steps Windows' clock can see: it moves about every 16 ms.
+    monkeypatch.setattr(stream_guard, "WORKING_LIMIT", 0.1)
     fake = _Fake(
         [
             _ASKS,
-            *[StreamChunk(usage={"total_tokens": 7})] * 50,
+            *[lambda: time.sleep(0.04), StreamChunk(usage={"total_tokens": 7})] * 10,
             StreamChunk(finish_reason="tool_calls"),
         ],
         [StreamChunk(finish_reason="stop")],

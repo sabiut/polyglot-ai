@@ -2222,10 +2222,9 @@ async def test_one_nobody_used_is_stopped_after_a_while(cli, monkeypatch, ahead)
     client = GeminiOAuthClient(EventBus())
 
     client.warm_up("gemini-4-neon-xhigh", _APP_TOOLS)
-    await asyncio.sleep(0.05)
-    await _settle()
+    await _until(lambda: waiting.killed, "the unused CLI to be stopped")
 
-    assert waiting.killed and client._warm is None
+    assert client._warm is None
 
 
 async def test_the_tool_listing_lasts_as_long_as_the_cli_waiting_for_it(cli, monkeypatch, ahead):

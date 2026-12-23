@@ -95,7 +95,10 @@ def _while_busy(panel_of, text, then):
 async def _settled(panel):
     for _ in range(500):
         await asyncio.sleep(0.01)
-        if not panel._streaming and not panel._message_queue.items:
+        # The task too: a queued message leaves the queue a moment before
+        # its reply starts streaming.
+        replying = panel._stream_task is not None and not panel._stream_task.done()
+        if not replying and not panel._streaming and not panel._message_queue.items:
             return
     raise AssertionError("still busy")
 
