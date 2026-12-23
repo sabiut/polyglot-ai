@@ -7,7 +7,11 @@ from pathlib import Path
 
 from polyglot_ai.constants import EVT_INDEX_READY
 from polyglot_ai.core.async_utils import safe_task
-from polyglot_ai.startup.services import register_ai_providers, sync_cli_subscriptions
+from polyglot_ai.startup.services import (
+    keep_checking_sign_ins,
+    register_ai_providers,
+    sync_cli_subscriptions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -285,6 +289,7 @@ def wire_settings_dialog(
             # off the UI thread.
             await sync_cli_subscriptions(provider_manager, event_bus)
             await chat.populate_models()
+            keep_checking_sign_ins(provider_manager, event_bus, chat.populate_models)
 
         safe_task(_refresh_models(), name="populate_models")
 

@@ -21,7 +21,7 @@ from polyglot_ai.core.ai.tools.definitions import (
 )
 from polyglot_ai.constants import EVT_FILE_SAVED
 from polyglot_ai.core.file_ops import FileOperations
-from polyglot_ai.core.sandbox import Sandbox
+from polyglot_ai.core.sandbox import SHELL_OPERATORS, Sandbox
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +94,33 @@ def parse_arguments(arguments: str) -> dict | None:
     return args if isinstance(args, dict) else None
 
 
+#: Tools whose missing profile/region come from the AWS panel's selection.
+_AWS_CONTEXT_TOOLS = frozenset({"aws_cli", "aws_logs_tail"})
+
+
+def _several_calls_problem(tool_name: str, arguments: str) -> str | None:
+    """Why ``{…}{…}`` arguments can't run as one call of this tool, or ``None``.
+
+    Some models send several calls' arguments run together. That is fine
+    for a tool that never asks, but an approval card shows one call: it
+    could not read these and showed an empty command. Nor can the AWS
+    panel's profile and region be pinned into them.
+    """
+    if tool_name in AUTO_APPROVE and tool_name not in _AWS_CONTEXT_TOOLS:
+        return None
+    if not ToolRegistry._split_concat_json(arguments or ""):
+        return None
+    return (
+        f"{tool_name} was sent several JSON objects in one call, so nothing was run. "
+        "Make a separate call for each one."
+    )
+
+
 def prepare_arguments(tool_name: str, arguments: str) -> str:
     """Pin context-dependent defaults into a tool call's arguments.
+
+    Raises ``ValueError``, with a message for the model, when the call
+    can't be shown for approval as what would run.
 
     Callers run this once, before asking for approval, and use the
     result for both the approval card and :meth:`execute`. The AWS
@@ -111,7 +136,10 @@ def prepare_arguments(tool_name: str, arguments: str) -> str:
         # Keep unknown names for the tool's help message. If no sidebar
         # is open, pin that too so a later switch cannot reveal data.
         return json.dumps({"panel": resolve_panel(args) or args.get("panel", "")})
-    if tool_name not in ("aws_cli", "aws_logs_tail"):
+    problem = _several_calls_problem(tool_name, arguments)
+    if problem:
+        raise ValueError(problem)
+    if tool_name not in _AWS_CONTEXT_TOOLS:
         return arguments
     try:
         args = json.loads(arguments) if arguments else {}
@@ -440,6 +468,11 @@ class ToolRegistry:
         cmd = (args.get("command") or "").strip()
         if not cmd:
             return False
+        # The sandbox refuses these when the command runs. The approval
+        # rule must not lean on that: anything beyond one plain command
+        # is not the install the safelist describes.
+        if any(op in cmd for op in (*SHELL_OPERATORS, "&", "\n", "\r")):
+            return False
 
         import shlex
 
@@ -619,6 +652,10 @@ class ToolRegistry:
         try:
             args = json.loads(arguments) if arguments else {}
         except json.JSONDecodeError:
+            # Checked here too, for callers that skip prepare_arguments.
+            problem = _several_calls_problem(tool_name, arguments)
+            if problem:
+                return f"Error: {problem}"
             parsed = self._split_concat_json(arguments)
             if parsed:
                 results = []

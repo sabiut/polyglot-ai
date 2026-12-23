@@ -236,6 +236,118 @@ def parse_loop_command(arg: str) -> tuple[str, dict]:
     return task, overrides
 
 
+#: Sign-ins held by a CLI: what each is called, and the CLI that answers for it.
+_CLI_SIGN_INS = {
+    "claude_oauth": ("Claude", "Claude Code"),
+    "gemini_oauth": ("Google", "Antigravity"),
+}
+
+
+def _missing_sign_ins(panel: "ChatPanel", specs) -> list[str]:
+    """CLI-held sign-ins that ``specs`` need and that aren't connected."""
+    from polyglot_ai.core.ai import model_catalog
+
+    manager = panel._provider_manager
+    registered = getattr(manager, "get_provider", None)
+    if registered is None:
+        return []
+    missing = []
+    options = panel._model_picker.options()
+    for spec in specs:
+        family = (model_resolver.parse(spec) or ("",))[0]
+        if family and model_resolver.resolve(spec, options, needs_tools=True):
+            continue  # "Latest Claude" is served by another provider
+        asked_for = model_catalog.provider_of(spec)
+        missing += [
+            name
+            for name in _CLI_SIGN_INS
+            if registered(name) is None
+            and (
+                name == asked_for
+                or (family and family == model_catalog.provider_family(name))
+                or (not asked_for and name in manager.unanswered)
+            )
+        ]
+    return list(dict.fromkeys(missing))
+
+
+def _recheck_sign_ins(panel: "ChatPanel", specs, again) -> bool:
+    """Ask once more about a sign-in ``specs`` need, before refusing.
+
+    True when it is being asked about: the caller starts nothing, and
+    ``again`` is called if it turns out to be connected. The app may
+    have asked at a busy moment, or you signed in since.
+    """
+    import asyncio
+
+    from polyglot_ai.core.async_utils import safe_task
+    from polyglot_ai.core.bridge import EventBus
+
+    missing = _missing_sign_ins(panel, specs)
+    if not missing:
+        return False
+    if panel._checking_sign_in:
+        panel._add_system_message("Still checking your sign-in. This can take a few seconds.")
+        return True
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    manager, root = panel._provider_manager, panel._get_project_root()
+    conversation = panel._current_conversation
+
+    def told(names) -> str:
+        return " and ".join(_CLI_SIGN_INS[name][0] for name in names)
+
+    async def check() -> None:
+        from polyglot_ai.startup.services import recheck_sign_ins
+
+        try:
+            await recheck_sign_ins(manager, panel._event_bus or EventBus(), missing)
+            # Also when it was connected in the background meanwhile.
+            if any(manager.get_provider(name) for name in missing):
+                await panel.populate_models()
+        finally:
+            panel._checking_sign_in = False
+        silent = [n for n in missing if not manager.get_provider(n) and n in manager.unanswered]
+        signed_out = [n for n in missing if not manager.get_provider(n) and n not in silent]
+        if silent:
+            tools = " and ".join(_CLI_SIGN_INS[name][1] for name in silent)
+            panel._add_system_message(
+                f"**Couldn't check your {told(silent)} sign-in**: {tools} didn't answer. You may "
+                "still be signed in; the connection or the computer may be busy. The review loop "
+                "is waiting."
+            )
+            _add_actions(panel, [("Try again", lambda: _recheck_sign_ins(panel, specs, again))])
+        elif signed_out:
+            needed = ", ".join(
+                dict.fromkeys(
+                    model_resolver.label(s) for s in specs if _missing_sign_ins(panel, [s])
+                )
+            )
+            panel._add_system_message(
+                f"You're not signed in to {told(signed_out)}, which {needed} needs. Sign in at "
+                "Settings → Accounts, or choose another model in the loop's setup."
+            )
+        elif (
+            conversation is not panel._current_conversation
+            or root != panel._get_project_root()
+            or panel._streaming
+            or panel._workflow_running
+        ):
+            panel._add_system_message(
+                f"Your {told(missing)} sign-in is connected. The review loop did not go on, "
+                "because you moved on meanwhile. Send it again when ready."
+            )
+        else:
+            again()
+
+    panel._checking_sign_in = True
+    panel._add_system_message(f"Checking your {told(missing)} sign-in before the loop goes on…")
+    safe_task(check(), name="recheck_sign_in")
+    return True
+
+
 def start_loop(
     panel: "ChatPanel",
     task: str,
@@ -244,11 +356,14 @@ def start_loop(
     attachments: tuple[str, list] | None = None,
     verification_only: bool = False,
     goals: tuple[str, ...] = (),
+    again=None,
 ) -> bool:
     """Start a loop on ``task``. False, with a message, when it can't start.
 
     ``attachments`` is ``(text, images)`` from the chat input: text files
     pasted in (added to the task) and images (``Attachment``).
+    ``again`` starts it once a sign-in it needs is found to be connected,
+    in place of the same call.
     """
     from polyglot_ai.core.ai.models import Conversation
 
@@ -260,6 +375,23 @@ def start_loop(
         panel._add_system_message("Wait for the current reply or workflow to finish first.")
         return False
     root = panel._get_project_root()
+    wanted = {**asdict(load_config(panel)), **(overrides or {})}
+    if root and _recheck_sign_ins(
+        panel,
+        (wanted["builder"], wanted["reviewer"]),
+        again
+        or (
+            lambda: start_loop(
+                panel,
+                task,
+                overrides,
+                attachments=attachments,
+                verification_only=verification_only,
+                goals=goals,
+            )
+        ),
+    ):
+        return False
     named = mentioned_extra_folders(panel, task) if root else {}
     if named:
         # Asked before anything is sent: a build aimed at a folder the
@@ -586,6 +718,7 @@ def resume_loop(
     accept: tuple[list[str], str] | None = None,
     skip_scan: bool = False,
     attachments: tuple[str, list] | None = None,
+    again=None,
 ) -> bool:
     """Carry on a stopped loop. ``accept`` is (finding ids, reason): security risks you accept."""
     if (
@@ -621,6 +754,26 @@ def resume_loop(
     if state.stop == Stop.DISAGREEMENT and ruling is None:
         return False
     if state.stop == Stop.ROUND_CAP and (not more or state.config.max_rounds >= MAX_ROUNDS):
+        return False
+    if _recheck_sign_ins(
+        panel,
+        (state.builder_id, state.reviewer_id),
+        again
+        or (
+            lambda: resume_loop(
+                panel,
+                state,
+                ruling=ruling,
+                more=more,
+                answer=answer,
+                refresh=refresh,
+                waive_checks=waive_checks,
+                accept=accept,
+                skip_scan=skip_scan,
+                attachments=attachments,
+            )
+        ),
+    ):
         return False
     if not confirm_providers(
         panel, [state.builder_id, state.reviewer_id], from_commit=state.config.from_commit
@@ -3347,6 +3500,12 @@ def fix_chosen(panel: "ChatPanel", state: LoopState, chosen: list[str]) -> bool:
     problem = unwritable_project(panel._get_project_root())
     if problem:
         panel._add_system_message("Nothing was sent to the builder. " + problem)
+        return False
+    if _recheck_sign_ins(
+        panel,
+        (state.builder_id, state.reviewer_id),
+        lambda: fix_chosen(panel, state, chosen),
+    ):
         return False
     if not confirm_providers(
         panel, [state.builder_id, state.reviewer_id], from_commit=state.config.from_commit

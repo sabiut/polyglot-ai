@@ -197,6 +197,29 @@ class TestBootstrapMode:
                 f"'{cmd}' should not be auto-approved"
             )
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "npm install lodash && echo pwned",
+            "npm install lodash; echo pwned",
+            "npm install lodash || echo pwned",
+            "npm install lodash | sh",
+            "npm install lodash & echo pwned",
+            "npm install lodash\necho pwned",
+            "npm install lodash > package.json",
+            "pip install $(id)",
+            "pip install `id`",
+            "pip install ${PKG}",
+            "mkdir a && rm -r b",
+        ],
+    )
+    def test_bootstrap_rejects_shell_operators(self, command):
+        """They were read as ordinary arguments of the safelisted install."""
+        reg = self._registry()
+        reg.enable_bootstrap_mode(duration_seconds=60)
+        assert reg.needs_approval("shell_exec", {"command": command}) is True
+        assert reg.is_auto_approved("shell_exec", {"command": command}) is False
+
     def test_bootstrap_requires_known_subcommand(self):
         """``npm run foo`` and ``cargo run`` are code-exec, not safe installs."""
         reg = self._registry()

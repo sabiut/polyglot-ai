@@ -329,10 +329,11 @@ def _status() -> tuple[bool | None, str]:
     return True, (found.group(0).lower() if found else "")
 
 
-def _sign_in() -> tuple[bool, str]:
+def _sign_in() -> tuple[bool | None, str]:
     """Ask Antigravity who is signed in. Blocks briefly.
 
-    Returns ``(signed in, account)``. ``account`` is a fingerprint of
+    Returns ``(signed in, account)``. The first is None when Antigravity
+    gave no answer, which is not the same as signed out. ``account`` is a fingerprint of
     the address on the status line, or ``""`` when the CLI doesn't give
     one. The address itself is not kept: the fingerprint is enough to
     tell two accounts apart, and it is all that reaches the
@@ -342,7 +343,9 @@ def _sign_in() -> tuple[bool, str]:
 
     signed_in, address = _status()
     who = model_availability.fingerprint("antigravity", address) if address else ""
-    return bool(signed_in), who
+    if signed_in is None and not _find_cli():
+        signed_in = False  # nothing to be signed in with
+    return signed_in, who
 
 
 def _parse_models(text: str) -> list[tuple[str, str]]:
@@ -636,6 +639,10 @@ def _forget_refusals() -> None:
     _SESSION = secrets.token_hex(16)
 
 
+_NOT_CHECKED = (
+    "Couldn't check your Google sign-in: Antigravity didn't answer, so your message was "
+    "not sent. The connection may be slow. Please try again."
+)
 _NOT_SIGNED_IN = (
     "Not signed in. Sign in to Antigravity with your Google account "
     "(Settings → Accounts → Sign in with Google)."
@@ -886,6 +893,8 @@ class GeminiOAuthClient(AIProvider):
             tools=True,
             vision=False,
         )
+        #: The last check got no answer. ``is_authenticated`` is then what was known before.
+        self.sign_in_unknown = False
         if check:
             self.reload_tokens()
 
@@ -897,10 +906,12 @@ class GeminiOAuthClient(AIProvider):
     def reload_tokens(self) -> None:
         """Ask Antigravity whether a Google account is signed in. Blocks."""
         self._status_generation += 1
-        status = (False, "") if _DISABLED.exists() else _sign_in()
-        self._apply_status(*status)
+        self._apply_status(*((False, "") if _DISABLED.exists() else _sign_in()))
 
-    def _apply_status(self, signed_in: bool, who: str) -> None:
+    def _apply_status(self, signed_in: bool | None, who: str) -> None:
+        self.sign_in_unknown = signed_in is None
+        if signed_in is None:
+            return  # No answer changes nothing: a slow moment is not a sign-out.
         self.is_authenticated = signed_in
         self._named = signed_in and bool(who)
         # The list can arrive after the first chat refusal. Keep its account
@@ -949,9 +960,10 @@ class GeminiOAuthClient(AIProvider):
     async def _check_sign_in(self) -> bool:
         """Ask who is signed in, and say whether the answer is the one in force.
 
-        False when a later check, or Disconnect, began while this one
-        was out: its answer was discarded, and what is known about the
-        sign-in is then no newer than before the call.
+        False when Antigravity gave no answer (``sign_in_unknown``), or
+        a later check, or Disconnect, began while this one was out: its
+        answer was discarded. What is known about the sign-in is then no
+        newer than before the call.
         """
         self._status_generation += 1
         generation = self._status_generation
@@ -960,6 +972,8 @@ class GeminiOAuthClient(AIProvider):
         if generation != self._status_generation:
             return False
         self._apply_status(*status)
+        if self.sign_in_unknown:
+            return False
         self._vouch_for_waiting(asked_at)
         return True
 
@@ -1070,7 +1084,10 @@ class GeminiOAuthClient(AIProvider):
         if not self.is_cli_available():
             return False, "Not signed in. The Antigravity CLI (agy) is not installed."
         if await self.refresh():
-            return True, "Signed in through Antigravity"
+            if not self.sign_in_unknown:
+                return True, "Signed in through Antigravity"
+        if self.sign_in_unknown:
+            return False, "Couldn't check the Google sign-in: Antigravity didn't answer. Try again."
         return False, "Not signed in. Sign in to Antigravity with your Google account."
 
     def logout(self) -> str:
@@ -1078,6 +1095,7 @@ class GeminiOAuthClient(AIProvider):
         _DISABLED.parent.mkdir(parents=True, exist_ok=True)
         _DISABLED.touch()
         self._status_generation += 1
+        self.sign_in_unknown = False
         # Stops a CLI started ahead, and withholds the prompt from one
         # that is still starting for a message already sent.
         self._apply_status(False, "")
@@ -1319,6 +1337,11 @@ class GeminiOAuthClient(AIProvider):
         # in minutes ago, and only this says whether the same Google
         # account is still the one signed in. A change stops it.
         checked = bool(cli) and await self._check_sign_in()
+        if cli and self.sign_in_unknown:
+            checked = await self._check_sign_in()
+            if self.sign_in_unknown:
+                # Still nothing says whose account this would go to.
+                raise CliError(_NOT_CHECKED)
         if not cli or not self.is_authenticated:
             raise ValueError(_NOT_SIGNED_IN)
         # Without an answer of its own (a newer check is still out),

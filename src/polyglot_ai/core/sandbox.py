@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 _OWN_GROUP: dict = {"start_new_session": True} if os.name == "posix" else {}
 
 
+#: Shell syntax refused in every command, approved or not. Commands run
+#: without a shell, so these would only ever be passed on as plain words.
+SHELL_OPERATORS = (";", "&&", "||", "`", "$(", "${", "|", ">>", ">", "<")
+
+
 class SandboxBlocked(ToolFailure):
     """A policy refusal from the execution boundary. Child output is always plain text."""
 
@@ -155,8 +160,7 @@ class Sandbox:
         # Block shell composition operators — must check BEFORE shlex.split
         # so we catch raw shell syntax even if quoting is odd.
         # Always enforced even for approved commands.
-        dangerous_chars = [";", "&&", "||", "`", "$(", "${", "|", ">>", ">", "<"]
-        for char in dangerous_chars:
+        for char in SHELL_OPERATORS:
             if char in command:
                 return False, f"Shell operator '{char}' is not allowed"
 

@@ -1234,3 +1234,52 @@ async def test_a_used_up_plan_during_a_request_is_not_asked_again(cli, monkeypat
 async def test_a_request_too_long_for_the_reply_is_not_asked_again(cli, monkeypatch):
     chunks, started = await _broken(monkeypatch, *_HALF, _message_ends("max_tokens"), hang=True)
     assert started == 1 and "smaller steps" in chunks[-1].delta_content
+
+
+# ── Claude Code doesn't answer ──────────────────────────────────────
+
+
+def _answers(monkeypatch, status, *first) -> None:
+    """``first`` one per check (raised, or printed), then ``status`` for good."""
+    waiting = list(first)
+
+    def run(args, **kw):
+        said = waiting.pop(0) if waiting else json.dumps(status)
+        if isinstance(said, Exception):
+            raise said
+        return subprocess.CompletedProcess(args, 0, said)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@pytest.mark.parametrize(
+    "said", [subprocess.TimeoutExpired("claude", 10), OSError("busy"), "", "[]", "{}"]
+)
+async def test_no_answer_is_not_signed_out(cli, monkeypatch, said):
+    client = ClaudeOAuthClient(EventBus())
+    _answers(monkeypatch, cli, said, said)
+
+    assert await client.refresh() and client.sign_in_unknown
+    assert client.account_label == "Claude Max"
+    ok, message = await client.test_connection()
+    assert not ok and "Couldn't check" in message
+    cli["loggedIn"] = False
+    assert not await client.refresh() and not client.sign_in_unknown
+
+
+@pytest.mark.parametrize("silent", [1, 2])
+async def test_a_message_is_sent_only_once_the_sign_in_is_known(cli, monkeypatch, silent):
+    client = ClaudeOAuthClient(EventBus())
+    spawn = _spawn(monkeypatch, _Process([_INIT, _delta("Hello."), _result("Hello.")]))
+    _answers(monkeypatch, cli, *[subprocess.TimeoutExpired("claude", 10)] * silent)
+
+    messages = [{"role": "user", "content": "private text"}]
+    chunks = [c async for c in client.stream_chat(messages, model="claude-opus-4-8")]
+    said = "".join(c.delta_content or "" for c in chunks)
+
+    assert client.is_authenticated
+    if silent == 1:
+        assert said == "Hello."
+    else:
+        spawn.assert_not_called()
+        assert "Couldn't check your Claude sign-in" in said

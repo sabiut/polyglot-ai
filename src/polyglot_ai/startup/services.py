@@ -199,13 +199,72 @@ async def sync_cli_subscriptions(provider_manager, event_bus) -> bool:
     return any(changed)
 
 
+#: Sign-ins held by a CLI, and how each is brought up to date.
+CLI_SIGN_INS = {
+    "claude_oauth": sync_claude_subscription,
+    "gemini_oauth": sync_gemini_subscription,
+}
+
+#: Seconds to wait before each further try at a sign-in that didn't answer.
+_TRY_AGAIN_AFTER = (5, 15, 45, 120, 300)
+
+
+async def recheck_sign_ins(provider_manager, event_bus, names) -> bool:
+    """Ask again about ``names`` only. True when one was added or removed."""
+    import asyncio
+
+    checks = [CLI_SIGN_INS[name](provider_manager, event_bus) for name in names]
+    return any(await asyncio.gather(*checks))
+
+
+def keep_checking_sign_ins(provider_manager, event_bus, on_change):
+    """Ask again, in the background, about sign-ins that gave no answer.
+
+    A CLI can be too slow to answer while the computer or the network is
+    busy, at startup above all. Without this, the provider was missing
+    until Settings was opened. ``on_change`` is awaited when one is added.
+    Returns the task, or None when there is nothing to ask about.
+    """
+    import asyncio
+
+    from polyglot_ai.core.async_utils import safe_task
+
+    if not provider_manager.unanswered:
+        return None
+
+    async def keep_checking():
+        for delay in _TRY_AGAIN_AFTER:
+            await asyncio.sleep(delay)
+            names = sorted(provider_manager.unanswered)
+            if not names:
+                return
+            if await recheck_sign_ins(provider_manager, event_bus, names):
+                logger.info("A sign-in that gave no answer before is connected now")
+                await on_change()
+
+    return safe_task(keep_checking(), name="keep_checking_sign_ins")
+
+
 async def _sync_cli_sign_in(provider_manager, client) -> bool:
-    was_registered = provider_manager.get_provider(client.name) is not None
+    name = client.name
+    turn = provider_manager.sign_in_checks.get(name, 0) + 1
+    provider_manager.sign_in_checks[name] = turn
     try:
         signed_in = await client.refresh()
+        unknown = client.sign_in_unknown
     except Exception:
         logger.exception("Could not check the %s sign-in", client.display_name)
-        signed_in = False
+        signed_in, unknown = False, True
+    if turn != provider_manager.sign_in_checks[name]:
+        return False  # Asked again meanwhile, perhaps after a sign-out: that answer counts.
+    was_registered = provider_manager.get_provider(name) is not None
+    if unknown:
+        # No answer is not "signed out": what is connected stays, and what
+        # isn't is asked about again (keep_checking_sign_ins).
+        if not was_registered:
+            provider_manager.unanswered.add(name)
+        return False
+    provider_manager.unanswered.discard(name)
     if signed_in:
         # A fresh client each time: after signing in as someone else the
         # old one would still hold the previous account's model list.

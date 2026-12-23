@@ -118,7 +118,7 @@ class TestClaudeSubscription:
         assert changed is True
         assert manager.get_provider("claude_oauth") is None
 
-    async def test_a_check_that_blows_up_counts_as_signed_out(self, monkeypatch):
+    async def test_a_check_that_blows_up_registers_nothing(self, monkeypatch):
         async def refresh(self):
             raise OSError("claude: permission denied")
 
@@ -327,3 +327,84 @@ class TestGoogleSignIn:
         # A model named outright under the key still goes to the key.
         provider, model = manager.get_provider_for_model("google:gemini-3.1-pro-preview")
         assert (provider.name, model) == ("google", "gemini-3.1-pro-preview")
+
+
+class TestNoAnswer:
+    """A CLI that doesn't answer has not said "signed out"."""
+
+    @pytest.fixture(params=["claude_oauth", "gemini_oauth"])
+    def asked(self, request, monkeypatch):
+        """``(name, answers)``: what the CLI says at each check, None for nothing."""
+        from polyglot_ai.core.ai import gemini_oauth
+
+        answers: list = []
+        client = {
+            "claude_oauth": claude_oauth.ClaudeOAuthClient,
+            "gemini_oauth": gemini_oauth.GeminiOAuthClient,
+        }[request.param]
+
+        async def refresh(self):
+            said = answers.pop(0)
+            if hasattr(said, "wait"):
+                await said.wait()
+                said = True
+            self.sign_in_unknown = said is None
+            return said is True
+
+        monkeypatch.setattr(client, "refresh", refresh)
+        monkeypatch.setattr(services, "_TRY_AGAIN_AFTER", (0, 0, 0))
+        return request.param, answers
+
+    async def test_what_is_connected_stays(self, asked):
+        name, answers = asked
+        answers += [True, None, False]
+        manager, check = ProviderManager(), services.CLI_SIGN_INS[name]
+        await check(manager, EventBus())
+        connected = manager.get_provider(name)
+
+        assert await check(manager, EventBus()) is False
+        assert manager.get_provider(name) is connected and not manager.unanswered
+        assert await check(manager, EventBus()) is True  # a clear "signed out"
+        assert manager.get_provider(name) is None and not manager.unanswered
+
+    async def test_it_is_asked_again_until_it_answers(self, asked):
+        name, answers = asked
+        answers += [None, None, True, "never asked"]
+        manager, told = ProviderManager(), []
+
+        async def on_change():
+            told.append(manager.get_provider(name))
+
+        await services.CLI_SIGN_INS[name](manager, EventBus())
+        assert manager.unanswered == {name}
+        await services.keep_checking_sign_ins(manager, EventBus(), on_change)
+
+        assert told == [manager.get_provider(name)] and told[0] is not None
+        assert answers == ["never asked"] and not manager.unanswered
+
+    async def test_it_stops_asking_in_the_end_and_when_signed_out(self, asked):
+        name, answers = asked
+        manager = ProviderManager()
+        answers += [None] * 5
+        await services.CLI_SIGN_INS[name](manager, EventBus())
+        await services.keep_checking_sign_ins(manager, EventBus(), None)
+        assert len(answers) == 1  # one check and three more
+        answers[:] = [False, "never asked"]
+        await services.keep_checking_sign_ins(manager, EventBus(), None)
+        assert answers == ["never asked"]
+        assert services.keep_checking_sign_ins(manager, EventBus(), None) is None
+
+    async def test_a_late_answer_does_not_undo_a_newer_one(self, asked):
+        """Asked, then disconnected in Settings while the first was still out."""
+        import asyncio
+
+        name, answers = asked
+        late = asyncio.Event()
+        answers += [late, False]
+        manager, check = ProviderManager(), services.CLI_SIGN_INS[name]
+        first = asyncio.create_task(check(manager, EventBus()))
+        await asyncio.sleep(0)
+        await check(manager, EventBus())
+        late.set()
+        assert await first is False
+        assert manager.get_provider(name) is None

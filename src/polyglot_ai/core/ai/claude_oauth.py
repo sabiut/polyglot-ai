@@ -163,8 +163,14 @@ def _is_temperature_deprecated_error(error_text: str) -> bool:
     return "`temperature`" in lower and "deprecated" in lower
 
 
-def _status() -> dict:
-    """Leave credential storage, refresh and keychain access to Claude Code."""
+_STATUS_TIMEOUT = 10
+
+
+def _status() -> dict | None:
+    """The sign-in as Claude Code reports it: ``{}`` for none, None for no answer.
+
+    Leaves credential storage, refresh and keychain access to Claude Code.
+    """
     cli = shutil.which("claude")
     if not cli:
         return {}
@@ -172,19 +178,18 @@ def _status() -> dict:
         result = subprocess.run(
             [cli, "auth", "status", "--json"],
             capture_output=True,
-            timeout=5,
+            timeout=_STATUS_TIMEOUT,
             cwd=tempfile.gettempdir(),
         )
         data = json.loads(result.stdout)
-        if (
-            result.returncode == 0
-            and isinstance(data, dict)
-            and data.get("loggedIn") is True
-            and data.get("authMethod") == "claude.ai"
-        ):
-            return data
     except (OSError, ValueError, subprocess.TimeoutExpired):
         logger.warning("Could not check Claude Code sign-in")
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("loggedIn"), bool):
+        logger.warning("Could not read Claude Code's sign-in status")
+        return None
+    if data["loggedIn"] and data.get("authMethod") == "claude.ai":
+        return data if result.returncode == 0 else None
     return {}
 
 
@@ -495,6 +500,8 @@ class ClaudeOAuthClient(AIProvider):
         """
         super().__init__(event_bus)
         self.is_authenticated = False
+        #: The last check got no answer. ``is_authenticated`` is then what was known before.
+        self.sign_in_unknown = False
         self._subscription_type: str | None = None
         self._account = ""
         self._model_cache = ModelListCache(DEFAULT_MODELS, self.display_name, keep_order=True)
@@ -510,10 +517,13 @@ class ClaudeOAuthClient(AIProvider):
         self._apply_status(self._read_status())
 
     @staticmethod
-    def _read_status() -> dict:
+    def _read_status() -> dict | None:
         return {} if _DISABLED.exists() else _status()
 
-    def _apply_status(self, status: dict) -> None:
+    def _apply_status(self, status: dict | None) -> None:
+        self.sign_in_unknown = status is None
+        if status is None:
+            return  # No answer changes nothing: a slow moment is not a sign-out.
         self.is_authenticated = bool(status)
         self._subscription_type = status.get("subscriptionType")
         # Signing in to Claude Code as someone else, or moving to another
@@ -678,14 +688,17 @@ class ClaudeOAuthClient(AIProvider):
 
     async def test_connection(self) -> tuple[bool, str]:
         """Is a Claude subscription signed in to Claude Code? (No chat request.)"""
-        if await self.refresh():
+        if await self.refresh() and not self.sign_in_unknown:
             return True, "Signed in through Claude Code"
+        if self.sign_in_unknown:
+            return False, "Couldn't check the Claude sign-in: Claude Code didn't answer. Try again."
         return False, "Not signed in. Sign in to Claude Code with a Claude subscription."
 
     def logout(self) -> str:
         _DISABLED.parent.mkdir(parents=True, exist_ok=True)
         _DISABLED.touch()
         self.is_authenticated = False
+        self.sign_in_unknown = False
         self._subscription_type = None
         self._account = ""
         self._featured = {}
@@ -725,7 +738,17 @@ class ClaudeOAuthClient(AIProvider):
         # Checked before every request, not remembered: if Claude Code
         # has been switched to an API key since the last message, this
         # request must not be billed to that key.
-        if not cli or not await self.refresh():
+        if cli:
+            await self.refresh()
+            if self.sign_in_unknown:
+                await self.refresh()
+            if self.sign_in_unknown:
+                # Still nothing says this wouldn't be billed to an API key.
+                raise CliError(
+                    "Couldn't check your Claude sign-in: Claude Code didn't answer, so your "
+                    "message was not sent. Please try again."
+                )
+        if not cli or not self.is_authenticated:
             raise ValueError(
                 "Not signed in. Sign in with Claude in Settings, check `claude auth status` "
                 "and make sure Claude Code is using your subscription."

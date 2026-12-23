@@ -402,6 +402,7 @@ class ChatPanel(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._provider_manager: ProviderManager | None = None
+        self._checking_sign_in = False  # before a loop that needs it starts
         self._db: Database | None = None
         self._context_builder: ContextBuilder | None = None
         self._current_conversation: Conversation | None = None
@@ -2228,11 +2229,27 @@ class ChatPanel(QWidget):
         self._input.clear()
         self._welcome.hide()
         if len(accepted) == len(self._attachments.pending) and start_loop(
-            self, task, overrides=overrides, attachments=(extra, images)
+            self,
+            task,
+            overrides=overrides,
+            attachments=(extra, images),
+            again=lambda: self._send_unchanged(
+                original, lambda: self._start_loop_from_input(task, original, overrides)
+            ),
         ):
             self._attachments.clear()
         else:
             self._input.setPlainText(original)
+
+    def _send_unchanged(self, text: str, send) -> None:
+        """Send what was held back while a sign-in was checked, if it is still what you wrote."""
+        if self._input.toPlainText().strip() == text.strip():
+            send()
+        else:
+            self._add_system_message(
+                "Your sign-in is connected. Your message changed meanwhile, so it was not sent. "
+                "Send it when ready."
+            )
 
     def _on_send(self) -> None:
         text = self._input.toPlainText().strip()
@@ -2253,7 +2270,13 @@ class ChatPanel(QWidget):
                 return
             # An image alone is an answer too.
             answer = text or ("See the attached file." if attached else "")
-            if resume_loop(self, self._saved_loop, answer=answer, attachments=(extra, images)):
+            if resume_loop(
+                self,
+                self._saved_loop,
+                answer=answer,
+                attachments=(extra, images),
+                again=lambda: self._send_unchanged(text, self._on_send),
+            ):
                 self._input.clear()
                 self._attachments.clear()
             return

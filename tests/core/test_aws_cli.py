@@ -386,6 +386,37 @@ class TestPanelContextForTheAiTools:
         assert prepare_arguments("aws_cli", "not json") == "not json"
         assert prepare_arguments("aws_cli", "[1]") == "[1]"
 
+    @pytest.mark.parametrize(
+        "tool, raw",
+        [
+            ("aws_cli", '{"command": "s3 ls"}{"command": "sts get-caller-identity"}'),
+            ("aws_logs_tail", '{"log_group": "/a"} {"log_group": "/b"}'),
+            ("shell_exec", '{"command": "ls"}{"command": "rm -r build"}'),
+        ],
+    )
+    def test_several_calls_in_one_are_refused(self, tool, raw, monkeypatch):
+        """They ran without the panel's profile, behind a card with no command on it."""
+        import asyncio
+
+        from polyglot_ai.core import panel_state
+        from polyglot_ai.core.ai.tools import ToolRegistry, prepare_arguments
+
+        ran = []
+        monkeypatch.setattr(aws_cli, "run", lambda argv, **kw: ran.append(argv) or ("{}", 0))
+        panel_state.set_aws_context("staging", "eu-west-1")
+        with pytest.raises(ValueError, match="separate call"):
+            prepare_arguments(tool, raw)
+        # ...and by the registry itself, for a caller that didn't prepare them.
+        result = asyncio.run(ToolRegistry().execute(tool, raw))
+        assert result.startswith("Error:") and "separate call" in result
+        assert ran == []
+
+    def test_tools_that_never_ask_still_take_several_calls(self):
+        from polyglot_ai.core.ai.tools import prepare_arguments
+
+        raw = '{"path": "a.py"}{"path": "b.py"}'
+        assert prepare_arguments("file_read", raw) == raw
+
     def test_approval_card_shows_the_profile_and_region(self):
         from polyglot_ai.ui.panels.inline_approval_card import _describe
 

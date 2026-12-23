@@ -204,6 +204,41 @@ class TestConfirmationsNameTheAccount:
         assert "Account" not in self.asked[0] and "signed in" not in self.asked[0]
 
 
+class TestAddToKubeconfig:
+    """The status said "added" as soon as the command was started."""
+
+    @pytest.fixture
+    def panel(self, qapp, monkeypatch):
+        self.gate = threading.Event()
+        self.answer = ("Updated context prod", 0)
+
+        def run(argv, **kw):
+            assert argv == ["eks", "update-kubeconfig", "--name", "prod"]
+            self.gate.wait(3)
+            return self.answer
+
+        monkeypatch.setattr(aws_cli, "run", run)
+        monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
+        panel = AwsPanel()
+        monkeypatch.setattr(panel, "_confirm", lambda title, text: True)
+        panel._profile, panel._region = "work", "eu-west-1"
+        yield panel
+        self.gate.set()
+
+    def test_success_is_reported_once_it_has_happened(self, panel):
+        panel._eks_update_kubeconfig("prod")
+        assert "added to kubeconfig" not in panel._status_label.text()
+        self.gate.set()
+        assert _pump_until(lambda: "prod added to kubeconfig" in panel._status_label.text())
+
+    def test_a_failure_is_not_reported_as_added(self, panel):
+        self.answer = ("Access denied", 255)
+        panel._eks_update_kubeconfig("prod")
+        self.gate.set()
+        assert _pump_until(lambda: "Access denied" in panel._details.toPlainText())
+        assert "added to kubeconfig" not in panel._status_label.text()
+
+
 # ── What the AI is shown ─────────────────────────────────────────────
 
 FUNCTION = {

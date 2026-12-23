@@ -39,6 +39,11 @@ class ProviderManager:
 
     def __init__(self) -> None:
         self._providers: dict[str, AIProvider] = {}
+        #: Sign-ins held by a CLI that didn't answer when asked, and so aren't
+        #: registered: neither signed in nor signed out, as far as anyone knows.
+        self.unanswered: set[str] = set()
+        #: How many times each has been asked about; only the last answer counts.
+        self.sign_in_checks: dict[str, int] = {}
 
     def register(self, provider: AIProvider) -> None:
         self._let_go(self._providers.get(provider.name), provider)

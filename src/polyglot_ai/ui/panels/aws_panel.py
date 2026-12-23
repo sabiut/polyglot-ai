@@ -1523,13 +1523,14 @@ class AwsPanel(QWidget):
             f"the current context?\n\nThis runs: aws eks update-kubeconfig --name {cluster}",
         ):
             return
+        # Said only once the command has succeeded; a failure shows in the details.
         self._show_in_details(
             f"KUBECONFIG — {cluster}",
             ["eks", "update-kubeconfig", "--name", cluster],
             json_output=False,
-        )
-        self._status_label.setText(
-            f"  {cluster} added to kubeconfig — open the Kubernetes panel (Ctrl+Shift+8) to browse it"
+            after=lambda: self._status_label.setText(
+                f"  {cluster} added to kubeconfig — open the Kubernetes panel (Ctrl+Shift+8) to browse it"
+            ),
         )
 
     def _tail_lambda_logs(self, function: dict) -> None:

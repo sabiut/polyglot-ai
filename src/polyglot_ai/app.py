@@ -592,14 +592,21 @@ def main() -> None:
         # running their CLIs (Claude Code, Antigravity). Awaited on
         # worker threads, after onboarding (which may have just signed
         # in), so the window never waits on them.
-        from polyglot_ai.startup.services import sync_cli_subscriptions
+        from polyglot_ai.startup.services import keep_checking_sign_ins, sync_cli_subscriptions
 
         await sync_cli_subscriptions(provider_manager, event_bus)
         startup_timer.mark("post-show: CLI sign-in checks")
 
         await chat.populate_models()
         startup_timer.mark("post-show: model list")
-        if not provider_manager.has_providers:
+        if not measuring:
+            keep_checking_sign_ins(provider_manager, event_bus, chat.populate_models)
+        if provider_manager.unanswered and not provider_manager.has_providers:
+            # Not "nothing is set up": it is being asked about again.
+            window.statusBar().showMessage(
+                "Couldn't check your AI sign-in yet. Trying again in the background…", 15_000
+            )
+        elif not provider_manager.has_providers:
             # No providers configured — user either skipped
             # onboarding or has no keys / OAuth tokens. Without
             # this nudge the chat panel just sits there with an

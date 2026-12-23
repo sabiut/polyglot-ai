@@ -310,6 +310,27 @@ async def test_a_text_reply_that_ended_whole_completes_the_step():
     assert plan.status == PlanStatus.COMPLETED
 
 
+async def test_several_calls_in_one_pause_the_plan_with_the_reason():
+    """The arguments were replaced by ``{}`` and the tool was run with those."""
+    turn = _tool_call_turn('{"path": "a.py"}{"path": "b.py"}', call_id="call_1")
+    registry = FakeRegistry(auto_approved=False)
+    asked: list = []
+
+    async def on_tool_approval(tool_name, arguments):
+        asked.append(arguments)
+        return True
+
+    plan = _plan()
+    await _executor(FakeProvider([turn, _text_turn()]), registry).execute(
+        plan, on_tool_approval=on_tool_approval
+    )
+
+    assert asked == [] and registry.executed == []
+    assert plan.steps[0].status == PlanStepStatus.FAILED
+    assert "separate call" in plan.steps[0].result
+    assert plan.status == PlanStatus.PAUSED
+
+
 @pytest.mark.parametrize("raw", ['{"panel":"docker"}{"panel":"database"}', '{"panel":"database"}'])
 async def test_plan_cannot_read_database_without_approval(raw):
     from polyglot_ai.core.ai.tools import ToolRegistry

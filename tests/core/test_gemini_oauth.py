@@ -2929,3 +2929,52 @@ async def test_warm_prompt_is_written_in_the_same_turn_as_authorization(cli, mon
     await _chat(client, tools=_APP_TOOLS)
     await _settle()
     assert order == ["authorized", "write", "logout"]
+
+
+# ── Antigravity doesn't answer ──────────────────────────────────────
+
+
+def _silent(monkeypatch, cli, times: int) -> None:
+    """The next ``times`` sign-in checks time out."""
+    left = [times]
+
+    def run(args, **kw):
+        if args[1:] == ["login", "--status"] and left[0]:
+            left[0] -= 1
+            raise subprocess.TimeoutExpired(args, kw["timeout"])
+        return cli.run(args, **kw)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+async def test_no_answer_is_not_signed_out(cli, monkeypatch):
+    client = GeminiOAuthClient(EventBus())
+    account = client.account_key
+    _silent(monkeypatch, cli, 2)
+
+    assert await client.refresh() and client.sign_in_unknown
+    assert client.account_key == account
+    ok, message = await client.test_connection()
+    assert not ok and "Couldn't check" in message and "Not signed in" not in message
+    assert await client.refresh() and not client.sign_in_unknown
+
+    fresh = GeminiOAuthClient(EventBus(), check=False)
+    _silent(monkeypatch, cli, 1)
+    assert not await fresh.refresh() and fresh.sign_in_unknown
+
+
+@pytest.mark.parametrize("silent", [1, 2])
+async def test_a_message_is_sent_only_once_the_account_is_known(cli, monkeypatch, silent):
+    client = GeminiOAuthClient(EventBus())
+    process = _Waiting(_REPLY)
+    starts = _spawn_each(monkeypatch, process)
+    _silent(monkeypatch, cli, silent)
+
+    chunks = await _chat(client)
+
+    assert client.is_authenticated
+    if silent == 1:
+        assert _said(chunks) == "Hello."
+    else:
+        assert not starts and process.stdin.data == b""
+        assert "Couldn't check your Google sign-in" in chunks[-1].delta_content
