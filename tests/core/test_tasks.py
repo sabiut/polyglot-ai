@@ -160,15 +160,13 @@ def test_store_full_field_round_trip(store, tmp_path):
 
 def test_store_defaults_for_missing_workflow_json(store, tmp_path):
     """Opening a pre-v2 row (workflow_json NULL) falls back cleanly."""
-    import sqlite3
 
     t = Task.new(str(tmp_path), TaskKind.CHORE, "legacy")
     store.save(t)
     # Simulate an old row that was written before the v2 migration
     # by nulling out the workflow column directly.
-    with sqlite3.connect(store._path) as c:
+    with store._conn() as c:
         c.execute("UPDATE tasks SET workflow_json = NULL WHERE id = ?", (t.id,))
-        c.commit()
 
     loaded = store.get(t.id)
     assert loaded is not None
@@ -180,15 +178,13 @@ def test_store_defaults_for_missing_workflow_json(store, tmp_path):
 
 def test_store_old_notes_without_source_and_category(store, tmp_path):
     """An older row with a note missing the new fields should load."""
-    import sqlite3
 
     t = Task.new(str(tmp_path), TaskKind.BUGFIX, "legacy notes")
     store.save(t)
     # Overwrite notes_json with a v1-style payload lacking source/category.
     legacy_note = '[{"timestamp": 1.0, "kind": "committed", "text": "old", "data": {}}]'
-    with sqlite3.connect(store._path) as c:
+    with store._conn() as c:
         c.execute("UPDATE tasks SET notes_json = ? WHERE id = ?", (legacy_note, t.id))
-        c.commit()
 
     loaded = store.get(t.id)
     assert loaded is not None
@@ -240,11 +236,9 @@ def test_store_corrupt_json_falls_back(store, tmp_path):
     """A corrupt JSON column should not crash the loader."""
     t = Task.new(str(tmp_path), TaskKind.FEATURE, "x")
     store.save(t)
-    import sqlite3
 
-    with sqlite3.connect(store._path) as c:
+    with store._conn() as c:
         c.execute("UPDATE tasks SET notes_json = ? WHERE id = ?", ("not-json", t.id))
-        c.commit()
     loaded = store.get(t.id)
     assert loaded is not None and loaded.notes == []
 
@@ -397,7 +391,6 @@ def test_store_list_orders_by_updated_at_desc(store, tmp_path):
 )
 def test_store_corrupt_json_every_column_falls_back(store, tmp_path, column):
     """A garbled JSON blob in any column must not crash list_tasks."""
-    import sqlite3
 
     task = Task.new(str(tmp_path), TaskKind.FEATURE, "x")
     task.plan = [PlanStep(text="s")]
@@ -406,9 +399,8 @@ def test_store_corrupt_json_every_column_falls_back(store, tmp_path, column):
     task.modified_files = ["a.py"]
     store.save(task)
 
-    with sqlite3.connect(store._path) as c:
+    with store._conn() as c:
         c.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", ("not-json", task.id))
-        c.commit()
 
     # list_tasks should still work and the task should still load.
     listed = store.list_tasks(str(tmp_path))
@@ -417,7 +409,6 @@ def test_store_corrupt_json_every_column_falls_back(store, tmp_path, column):
 
 def test_store_row_to_task_unknown_enum_does_not_crash_list(store, tmp_path):
     """A row with an unknown TaskKind/TaskState value is skipped, not fatal."""
-    import sqlite3
 
     good = Task.new(str(tmp_path), TaskKind.FEATURE, "good")
     store.save(good)
@@ -425,9 +416,8 @@ def test_store_row_to_task_unknown_enum_does_not_crash_list(store, tmp_path):
     # Insert a second row with an invalid state value directly.
     bad_task = Task.new(str(tmp_path), TaskKind.FEATURE, "bad")
     store.save(bad_task)
-    with sqlite3.connect(store._path) as c:
+    with store._conn() as c:
         c.execute("UPDATE tasks SET state = ? WHERE id = ?", ("not_a_state", bad_task.id))
-        c.commit()
 
     listed = store.list_tasks(str(tmp_path))
     # Good row survives; bad row is skipped, not a crash.

@@ -487,3 +487,53 @@ def test_part_file_name_does_not_hide_the_compression_choice(tmp_path):
     result = run_backup(source, tmp_path / "copy.db", method="copy")
     assert result.path.read_bytes().startswith(b"SQLite format 3\x00")
     assert db_backup._pg_sslmode(None, False) == ""
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+def test_native_backup_closes_output_pipe(monkeypatch, tmp_path, outcome):
+    _install_pg_dump(
+        monkeypatch, tmp_path, "echo data\nexit " + ("1" if outcome == "failure" else "0")
+    )
+    watch = db_backup.stop_on_cancel
+    processes = []
+
+    def track(process, cancel):
+        processes.append(process)
+        return watch(process, cancel)
+
+    monkeypatch.setattr(db_backup, "stop_on_cancel", track)
+
+    def progress(update):
+        if outcome == "cancel" and update.stage == "dumping":
+            raise BackupCancelled()
+
+    def dump():
+        run_backup(PG_SOURCE, tmp_path / "out.sql", method="native", progress=progress)
+
+    if outcome == "success":
+        dump()
+    else:
+        with pytest.raises(BackupCancelled if outcome == "cancel" else BackupError):
+            dump()
+    (process,) = processes
+    assert process.stdout.closed
+    assert process.returncode is not None
+
+
+def test_failed_copy_open_closes_source(tmp_path, monkeypatch):
+    source = BackupSource("shop", "sqlite", str(_sqlite(tmp_path / "shop.db")))
+    connect = sqlite3.connect
+    opened = []
+
+    def fail_second(*args, **kwargs):
+        if opened:
+            raise sqlite3.OperationalError("cannot create destination")
+        opened.append(connect(*args, **kwargs))
+        return opened[0]
+
+    monkeypatch.setattr(sqlite3, "connect", fail_second)
+    with pytest.raises(sqlite3.OperationalError, match="cannot create destination"):
+        run_backup(source, tmp_path / "copy.db", method="copy")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")
+    assert not (tmp_path / "copy.db.part").exists()

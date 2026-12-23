@@ -151,3 +151,35 @@ async def test_it_stops_listening_when_left_even_with_a_connection_open():
     with pytest.raises(OSError):
         await asyncio.open_connection(host, port)
     idle.close()
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_interrupted_start_releases_bound_listener(monkeypatch, cancel):
+    """Warm-up can stop after bind but before the context manager has entered."""
+    ready = asyncio.Event()
+    start = asyncio.Server.start_serving
+    listeners = []
+
+    async def interrupt(server):
+        await start(server)
+        listeners.extend(server.sockets)
+        ready.set()
+        if cancel:
+            await asyncio.Event().wait()
+        raise OSError("startup failed")
+
+    monkeypatch.setattr(asyncio.Server, "start_serving", interrupt)
+    listing = ToolListing(_TOOLS)
+
+    async def serve():
+        async with listing:
+            pytest.fail("the listing should never become available")
+
+    task = asyncio.create_task(serve())
+    await asyncio.wait_for(ready.wait(), timeout=5)
+    if cancel:
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else OSError):
+        await task
+    assert listeners and all(sock.fileno() == -1 for sock in listeners)
+    assert listing._server is None

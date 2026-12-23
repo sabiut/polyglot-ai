@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,28 @@ async def file_write(sandbox, file_ops, args: dict) -> str:
     return f"Successfully wrote to {path}"
 
 
+#: One line ending of any style; never half of a CRLF.
+_NEWLINE = r"(?:\r\n|\r(?!\n)|(?<!\r)\n)"
+
+
+def _replace_once(content: str, old_text: str, new_text: str) -> tuple[int, str]:
+    """``(matches, content with the match replaced)``; replaces only a sole match.
+
+    file_read shows every line ending as ``\\n``, so a ``\\n`` in ``old_text``
+    matches any style, and the new text takes the style it replaces (or the
+    file's first one). Line endings outside the match are left alone.
+    """
+    lines = old_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    matches = list(re.finditer(_NEWLINE.join(map(re.escape, lines)), content))
+    if len(matches) != 1:
+        return len(matches), content
+    match = matches[0]
+    newline = re.search(_NEWLINE, match.group()) or re.search(_NEWLINE, content)
+    if newline:
+        new_text = new_text.replace("\r\n", "\n").replace("\n", newline.group())
+    return 1, content[: match.start()] + new_text + content[match.end() :]
+
+
 async def file_patch(sandbox, file_ops, args: dict) -> str:
     """Apply a search-and-replace edit to a file."""
     path = args.get("path", "")
@@ -112,7 +135,12 @@ async def file_patch(sandbox, file_ops, args: dict) -> str:
     if not path:
         return "Error: No file path provided"
 
-    from polyglot_ai.core.file_safety import check_blocked_file, is_sensitive_path
+    from polyglot_ai.core.file_safety import (
+        check_blocked_file,
+        is_sensitive_path,
+        source_encoding,
+        validate_python_syntax,
+    )
 
     # Also refuses symlinks and '..': patch exactly the file named,
     # never a symlink's target (it's read directly below).
@@ -140,8 +168,25 @@ async def file_patch(sandbox, file_ops, args: dict) -> str:
         return f"Error: File not found: {path}"
 
     try:
-        content = await asyncio.to_thread(resolved.read_text, encoding="utf-8", errors="replace")
-        count = content.count(old_text)
+        original = await asyncio.to_thread(resolved.read_bytes)
+        if b"\0" in original:
+            return f"Error: {path} contains NUL bytes and cannot be patched as text."
+        try:
+            encoding = source_encoding(original, path)
+            content = original.decode(encoding)
+            # Some codecs have several byte sequences for the same character.
+            if content.encode(encoding) != original:
+                return f"Error: {path} cannot be patched losslessly as {encoding}."
+        except UnicodeError:
+            return (
+                f"Error: {path} is not UTF-8 or does not match its declared encoding. "
+                "Confirm the encoding and convert it explicitly before editing. "
+                "Do not overwrite it with file_write."
+            )
+        except ValueError as exc:
+            return f"Error: {exc}. Cannot safely patch {path}."
+
+        count, new_content = _replace_once(content, old_text, new_text)
         if count == 0:
             if _PLACEHOLDER in old_text:
                 return (
@@ -153,13 +198,27 @@ async def file_patch(sandbox, file_ops, args: dict) -> str:
         if count > 1:
             return f"Error: old_text matches {count} locations in {path}. Make it more specific."
 
-        new_content = content.replace(old_text, new_text, 1)
+        try:
+            encoded = new_content.encode(encoding)
+            if encoded.decode(encoding) != new_content or b"\0" in encoded:
+                return f"Error: The replacement cannot be represented losslessly in {encoding}."
+            if source_encoding(encoded, path) != encoding:
+                return f"Error: A patch cannot change the source encoding of {path}."
+        except UnicodeError:
+            return f"Error: The replacement cannot be represented in {encoding}. {path} was not changed."
+        except ValueError as exc:
+            return f"Error: {exc}. {path} was not changed."
+        # A module that is already broken may take several patches to repair,
+        # so only refuse to break one that is valid now.
+        syntax_error = validate_python_syntax(encoded, path)
+        if syntax_error and validate_python_syntax(original, path) is None:
+            return f"Error: {syntax_error}. {path} was not changed."
 
         from polyglot_ai.core.ai.code_applier import _create_backup
 
         await asyncio.to_thread(_create_backup, resolved)
 
-        await asyncio.to_thread(file_ops.write, path, new_content)
+        await asyncio.to_thread(file_ops.write, path, encoded)
         return f"Patched {path}: replaced {len(old_text)} chars with {len(new_text)} chars"
     except Exception as e:
         return f"Error patching {path}: {e}"
@@ -209,10 +268,10 @@ async def dir_delete(file_ops, args: dict) -> str:
     underlying ``file_ops.delete`` enforces the same flag.
     """
     path = args.get("path", "")
-    recursive = bool(args.get("recursive", False))
     if not path:
         return "Error: No directory path provided"
-    if not recursive:
+    # Only a real boolean confirms: the string "false" is truthy.
+    if args.get("recursive") is not True:
         return (
             "Error: dir_delete refuses to remove a directory unless 'recursive' "
             'is set to true. Pass {"path": ..., "recursive": true} to confirm.'

@@ -1637,3 +1637,82 @@ def test_pause_after_edits_does_not_inherit_the_previous_approval(audit):
     restored = LoopState.from_json(state.to_json())
     assert "has not approved yet" in report(restored, {})
     assert "Its checks are still outstanding" not in report(restored, {})
+
+
+def test_latest_objection_reaches_builder_after_reopen_and_ruling():
+    state = _state(max_rounds=5)
+    _review(state, findings=[_finding()])
+    apply_builder(state, {"F1": ("fixed", "done")})
+    first = "The caller can still retry."
+    _review(state, previous=[{"id": "F1", "status": "open", "note": first}])
+    assert first in fix_message(state, "Reviewer", "findings")
+    apply_builder(state, {"F1": ("disputed", "That code is gone.")})
+    latest = "Retry from the background worker bypasses the limit."
+    _review(state, previous=[{"id": "F1", "status": "open", "note": latest}])
+    state.finish(Stop.DISAGREEMENT)
+    restored = LoopState.from_json(state.to_json())
+    text = report(restored, {})
+    assert "Builder: That code is gone." in text and f"Reviewer: {latest}" in text
+    assert "F1" in text and first not in text
+    rule_on_dispute(restored, builder_is_right=False)
+    retry = fix_message(restored, "Reviewer", "findings")
+    assert retry.index(latest) < retry.index("Evidence: while True:")
+    assert first not in retry and "grant no approvals" in retry
+
+
+def test_audit_disagreement_falls_back_to_original_explanation():
+    state = _state()
+    _review(state, findings=[_finding()])
+    state.audit = True
+    state.ledger["F1"].chosen = True
+    apply_builder(state, {"F1": ("disputed", "Already checked.")})
+    _review(state, previous=[{"id": "F1", "status": "open"}])
+    state.finish(Stop.DISAGREEMENT)
+    text = report(state, {})
+    assert "Reviewer: The loop has no limit." in text
+    assert "Builder: Already checked." in text
+    assert "is fixing" not in text and "paused" in text
+
+
+def test_blank_followup_retains_last_explanation_and_redacts_credentials():
+    state = _state(max_rounds=5)
+    _review(state, findings=[_finding()])
+    note = "Worker retries without a cap. Bearer sample-private-token"
+    _review(state, previous=[{"id": "F1", "status": "open", "note": note}])
+    apply_builder(state, {"F1": ("disputed", "The caller already limits it.")})
+    _review(state, previous=[{"id": "F1", "status": "open", "note": " "}])
+    state.finish(Stop.DISAGREEMENT)
+    for text in (report(state, {}), fix_message(state, "Reviewer", "findings")):
+        assert "Worker retries without a cap." in text
+        assert "sample-private-token" not in text
+
+
+def test_a_disagreement_shows_the_original_problem_next_to_a_short_note():
+    state = _state(max_rounds=5)
+    _review(state, findings=[_finding()])
+    apply_builder(state, {"F1": ("disputed", "The caller limits it.")})
+    _review(state, previous=[{"id": "F1", "status": "open", "note": "Still not fixed."}])
+    state.finish(Stop.DISAGREEMENT)
+    text = report(state, {})
+    original = text.index("Original problem: The loop has no limit.")
+    assert original < text.index("Builder: The caller limits it.")
+    assert text.index("Builder:") < text.index("Reviewer: Still not fixed.")
+    # Without a note the original is the reviewer's argument: said once.
+    state.ledger["F1"].reviewer_note = ""
+    assert "Original problem" not in report(state, {})
+
+
+def test_disagreement_preserves_quoted_evidence_and_contains_nested_fences():
+    state = _state(max_rounds=5)
+    body = "Expected `a  b`, got `a b`."
+    dispute = "Reproduced with:\n```sh\n  echo 'a  b'\n```\n~~~~"
+    note = "Compare 'a\tb' with 'a b'. Bearer sample-private-token"
+    _review(state, findings=[dict(_finding(), body=body)])
+    apply_builder(state, {"F1": ("disputed", dispute)})
+    _review(state, previous=[{"id": "F1", "status": "open", "note": note}])
+    state.finish(Stop.DISAGREEMENT)
+    text = report(state, {})
+    assert f"Original problem: {body}" in text
+    assert f"Builder:\n\n~~~~~text\n{dispute}\n~~~~~" in text
+    assert "Reviewer: Compare 'a\tb' with 'a b'." in text
+    assert "sample-private-token" not in text

@@ -250,6 +250,191 @@ def test_new_tools_have_definitions():
     assert {"file_delete", "dir_create", "dir_delete"} <= names
 
 
+# ── dir_delete confirmation ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "confirmation",
+    [
+        {"recursive": False},
+        {"recursive": "false"},
+        {"recursive": "true"},
+        {"recursive": 0},
+        {"recursive": 1},
+        {"recursive": None},
+        {},
+    ],
+    ids=repr,
+)
+async def test_dir_delete_needs_a_boolean_true(file_ops, monkeypatch, confirmation):
+    target = file_ops.project_root / "example"
+    target.mkdir()
+    calls = []
+    monkeypatch.setattr(file_ops, "delete", lambda *a, **k: calls.append(a))
+    result = await dir_delete(file_ops, {"path": "example", **confirmation})
+    assert result.startswith("Error") and "recursive" in result
+    assert calls == [] and target.is_dir()
+
+
+async def test_dir_delete_with_boolean_true_deletes(file_ops):
+    target = file_ops.project_root / "example"
+    target.mkdir()
+    result = await dir_delete(file_ops, {"path": "example", "recursive": True})
+    assert result.startswith("Deleted") and not target.exists()
+
+
+# ── file_patch: bytes outside the edit, and Python syntax ───────────
+
+
+async def _patch(file_ops, name, old, new):
+    return await file_patch(
+        Sandbox(file_ops.project_root),
+        file_ops,
+        {"path": name, "old_text": old, "new_text": new},
+    )
+
+
+async def test_unknown_encoding_is_refused_even_for_an_ascii_edit(file_ops):
+    target = file_ops.project_root / "app.ini"
+    target.write_bytes(b"name = caf\xe9\r\nport = 1\r\nmixed = \xc3\xa9\xff\n")
+    before = target.read_bytes()
+    assert "not UTF-8" in await _patch(file_ops, "app.ini", "port = 1", "port = 2")
+    assert target.read_bytes() == before
+    assert not (target.parent / BACKUP_DIR).exists()
+
+
+@pytest.mark.parametrize("encoding", ["shift_jis", "big5", "gbk"])
+async def test_ascii_match_inside_a_multibyte_character_is_refused(file_ops, encoding):
+    target = file_ops.project_root / "notes.txt"
+    before = b"\x83A" if encoding != "big5" else b"\xa4A"
+    assert "A" not in before.decode(encoding)
+    target.write_bytes(before)
+    assert (await _patch(file_ops, "notes.txt", "A", "B")).startswith("Error")
+    assert target.read_bytes() == before
+    assert not (target.parent / BACKUP_DIR).exists()
+
+
+@pytest.mark.parametrize("encoding", ["shift_jis", "cp932", "big5", "gbk"])
+async def test_declared_encoding_matches_whole_characters(file_ops, encoding):
+    target = file_ops.project_root / "mod.py"
+    letter = (b"\xa4A" if encoding == "big5" else b"\x83A").decode(encoding)
+    text = f"# coding: {encoding}\r\nname = '{letter}'\r\n"
+    before = text.encode(encoding)
+    target.write_bytes(before)
+    assert file_ops.read("mod.py") == text.replace("\r\n", "\n")
+    assert "not found" in await _patch(file_ops, "mod.py", "A", "B")
+    assert target.read_bytes() == before
+    assert (await _patch(file_ops, "mod.py", letter, "中")).startswith("Patched")
+    assert target.read_bytes() == text.replace(letter, "中").encode(encoding)
+
+
+async def test_declared_encoding_wins_over_incidental_utf8_and_cannot_change(file_ops):
+    target = file_ops.project_root / "mod.py"
+    before = b"#!/usr/bin/python\n# coding: latin-1\nx = '\xc3\xa9'\n"
+    target.write_bytes(before)
+    assert "Ã©" in file_ops.read("mod.py")
+    for old, new in [("latin-1", "utf-8"), ("Ã©", "中")]:
+        assert (await _patch(file_ops, "mod.py", old, new)).startswith("Error")
+        assert target.read_bytes() == before
+    assert (await _patch(file_ops, "mod.py", "Ã©", "é")).startswith("Patched")
+    assert target.read_bytes() == before.replace(b"\xc3\xa9", b"\xe9")
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        b"# coding: made-up\nx = 1\n",
+        b"# coding: utf-7\nx = 1\n",
+        b"# coding: shift_jis\nx = 1\n# \x83",
+        b"x = 1\x00",
+    ],
+)
+async def test_patch_refuses_unknown_unsupported_or_malformed_sources(file_ops, before):
+    target = file_ops.project_root / "mod.py"
+    target.write_bytes(before)
+    assert (await _patch(file_ops, "mod.py", "1", "2")).startswith("Error")
+    assert target.read_bytes() == before
+    assert not (target.parent / BACKUP_DIR).exists()
+
+
+async def test_patch_preserves_utf8_bom_and_mixed_endings(file_ops):
+    target = file_ops.project_root / "notes.txt"
+    before = b"\xef\xbb\xbfhello\r\nnext\n"
+    target.write_bytes(before)
+    assert (await _patch(file_ops, "notes.txt", "hello", "hi")).startswith("Patched")
+    assert target.read_bytes() == before.replace(b"hello", b"hi")
+
+
+@pytest.mark.parametrize(("old", "new"), [("café", "tea"), ("port", "pört")])
+async def test_patch_refuses_non_ascii_text_in_a_file_that_is_not_utf8(file_ops, old, new):
+    target = file_ops.project_root / "app.ini"
+    before = b"name = caf\xe9\nport = 1\n"
+    target.write_bytes(before)
+    result = await _patch(file_ops, "app.ini", old, new)
+    assert result.startswith("Error") and "not UTF-8" in result
+    assert target.read_bytes() == before
+
+
+async def test_patch_refuses_utf16(file_ops):
+    target = file_ops.project_root / "app.txt"
+    before = b"\xff\xfe" + "a = 1\n".encode("utf-16-le")
+    target.write_bytes(before)
+    assert (await _patch(file_ops, "app.txt", "a", "b")).startswith("Error")
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("before", "old", "new", "after"),
+    [
+        (b"a\r\nb\r\nc\r\n", "a\nb", "x\ny\nz", b"x\r\ny\r\nz\r\nc\r\n"),
+        (b"a\r\nb\r\n", "b", "x\ny", b"a\r\nx\r\ny\r\n"),
+        (b"a\nb\r\nc\rd\n", "d", "e", b"a\nb\r\nc\re\n"),
+        ("é\r\nb\r\n".encode(), "é\nb", "ü\nb", "ü\r\nb\r\n".encode()),
+        (b"a.b\n", "a.b", r"\1", b"\\1\n"),
+    ],
+)
+async def test_patch_keeps_line_endings(file_ops, before, old, new, after):
+    target = file_ops.project_root / "notes.txt"
+    target.write_bytes(before)
+    assert (await _patch(file_ops, "notes.txt", old, new)).startswith("Patched")
+    assert target.read_bytes() == after
+
+
+async def test_one_crlf_is_not_a_blank_line(file_ops):
+    target = file_ops.project_root / "notes.txt"
+    target.write_bytes(b"a\r\nb\r\n")
+    assert "not found" in await _patch(file_ops, "notes.txt", "a\n\nb", "x")
+
+
+async def test_patch_that_breaks_a_python_module_is_refused(file_ops):
+    target = file_ops.project_root / "mod.py"
+    target.write_text("x = 1\ny = 2\n")
+    result = await _patch(file_ops, "mod.py", "x = 1", "x = (")
+    assert result.startswith("Error") and "Syntax error" in result
+    assert target.read_text() == "x = 1\ny = 2\n"
+    assert not (file_ops.project_root / BACKUP_DIR).exists()
+    assert (await _patch(file_ops, "mod.py", "x = 1", "x = 3")).startswith("Patched")
+    assert target.read_text() == "x = 3\ny = 2\n"
+
+
+async def test_a_broken_python_module_can_be_repaired_in_steps(file_ops):
+    target = file_ops.project_root / "mod.py"
+    target.write_text("x = (\ny = [\n")
+    assert (await _patch(file_ops, "mod.py", "x = (", "x = 1")).startswith("Patched")
+    assert (await _patch(file_ops, "mod.py", "y = [", "y = 2")).startswith("Patched")
+    assert target.read_text() == "x = 1\ny = 2\n"
+
+
+async def test_patch_checks_a_latin1_module_by_its_coding_line(file_ops):
+    target = file_ops.project_root / "mod.py"
+    before = b"# -*- coding: latin-1 -*-\nname = 'caf\xe9'\nx = 1\n"
+    target.write_bytes(before)
+    assert "Syntax error" in await _patch(file_ops, "mod.py", "x = 1", "x = (")
+    assert target.read_bytes() == before
+    assert (await _patch(file_ops, "mod.py", "x = 1", "x = 2")).startswith("Patched")
+    assert target.read_bytes() == before.replace(b"x = 1", b"x = 2")
+
+
 # ── secret redaction on read ────────────────────────────────────────
 
 
@@ -271,3 +456,39 @@ async def test_file_read_plain_file_unchanged(file_ops):
     (file_ops.project_root / "hello.py").write_text("print('hello world')\n")
     result = await file_read(file_ops, {"path": "hello.py"})
     assert result == "print('hello world')\n"
+
+
+@pytest.mark.parametrize("declared", ["utf8mb4", "latin-2", "utf-7"])
+async def test_utf8_text_reads_correctly_under_a_coding_line_we_cannot_use(file_ops, declared):
+    text = f"# coding: {declared}\nname = 'café 世'\n"
+    (file_ops.project_root / "odd.py").write_bytes(text.encode())
+    assert file_ops.read("odd.py") == text
+
+
+async def test_text_that_is_not_utf8_is_still_shown(file_ops):
+    (file_ops.project_root / "odd.py").write_bytes(b"# coding: made-up\nname = 'caf\xe9'\n")
+    assert "café" in file_ops.read("odd.py")
+
+
+@pytest.mark.parametrize(
+    ("declared", "value"),
+    [("iso-8859-2", "Łódź"), ("latin2", "ĂŠ"), ("cp1251", "Рђ"), ("koi8-r", "Привет")],
+)
+async def test_read_only_python_encoding_wins_even_for_valid_utf8_bytes(file_ops, declared, value):
+    from polyglot_ai.core.ai.tools.file_tools import file_read
+
+    target = file_ops.project_root / "odd.py"
+    text = f"#!/usr/bin/python3\n# coding: {declared}\nname = '{value}'\n"
+    data = text.replace("\n", "\r\n").encode(declared)
+    target.write_bytes(data)
+    assert await file_read(file_ops, {"path": "odd.py"}) == text
+    assert (await _patch(file_ops, "odd.py", "name", "label")).startswith("Error")
+    assert target.read_bytes() == data
+    assert not (target.parent / BACKUP_DIR).exists()
+
+
+def test_display_does_not_interpret_escape_codecs_or_non_python_cookies(file_ops):
+    for path, codec in [("odd.py", "unicode_escape"), ("odd.txt", "cp1251")]:
+        text = f"# coding: {codec}\nname = 'café\\n'\n"
+        (file_ops.project_root / path).write_bytes(text.encode())
+        assert file_ops.read(path) == text

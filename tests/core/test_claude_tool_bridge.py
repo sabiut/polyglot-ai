@@ -28,15 +28,16 @@ _TOOLS = [
 def server(tmp_path):
     tools = tmp_path / "tools.json"
     tools.write_text(json.dumps(_TOOLS))
-    process = subprocess.Popen(
+    with subprocess.Popen(
         [sys.executable, "-I", "-S", str(Path(bridge.__file__)), str(tools)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
-    )
-    yield process
-    process.kill()
-    process.wait()
+    ) as process:
+        try:
+            yield process
+        finally:
+            process.kill()
 
 
 def _ask(process, request_id, method, **params) -> dict:

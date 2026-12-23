@@ -7,6 +7,7 @@ folders the user has added to the Explorer (see ``set_extra_roots``).
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import os
 import time
@@ -16,7 +17,7 @@ from threading import Event
 
 from polyglot_ai.constants import EVT_FILE_CHANGED, EVT_FILE_CREATED, EVT_FILE_DELETED
 from polyglot_ai.core.bridge import EventBus
-from polyglot_ai.core.file_safety import ALLOWED_HIDDEN_DIRS, check_blocked_file
+from polyglot_ai.core.file_safety import ALLOWED_HIDDEN_DIRS, check_blocked_file, source_encoding
 from polyglot_ai.core.security import is_secret_file
 
 logger = logging.getLogger(__name__)
@@ -218,12 +219,20 @@ class FileOperations:
         if not resolved.is_file():
             raise FileNotFoundError(f"File not found: {path}")
 
+        data = resolved.read_bytes()
         try:
-            return resolved.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            return resolved.read_text(encoding="latin-1")
+            # A recognized declaration wins even if the bytes also form UTF-8.
+            text = data.decode(source_encoding(data, rel, for_read=True))
+        except ValueError:
+            # Best effort for display only. Never infer a writable encoding.
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = data.decode("latin-1")
+        return io.StringIO(text, newline=None).read()
 
-    def write(self, path: str, content: str) -> None:
+    def write(self, path: str, content: str | bytes) -> None:
+        """Write a project file: text as UTF-8, bytes exactly as given."""
         # The approval card showed ``path``: the write must land on exactly
         # that file (no symlink target), and the rules must judge the
         # canonical relative path, whatever spelling the model used.
@@ -232,7 +241,10 @@ class FileOperations:
 
         is_new = not resolved.exists()
         resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved.write_text(content, encoding="utf-8")
+        if isinstance(content, bytes):
+            resolved.write_bytes(content)
+        else:
+            resolved.write_text(content, encoding="utf-8")
         event = EVT_FILE_CREATED if is_new else EVT_FILE_CHANGED
         self._event_bus.emit(event, path=str(resolved))
         logger.info("Wrote file: %s", resolved)

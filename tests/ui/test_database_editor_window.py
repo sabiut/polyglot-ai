@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+from contextlib import closing
 import sys
 import time
 from types import SimpleNamespace
@@ -217,7 +218,7 @@ async def test_history_rows_carry_the_reason_for_a_failure(qtbot, store):
 
 async def test_refresh_button_picks_up_a_new_table(qtbot, store, tmp_path):
     path = tmp_path / "a.db"
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE apples (id INTEGER PRIMARY KEY)")
     conn = DatabaseConnection("local", "sqlite", str(path))
     assert (await conn.connect())[0]
@@ -225,7 +226,7 @@ async def test_refresh_button_picks_up_a_new_table(qtbot, store, tmp_path):
     qtbot.addWidget(window)
     try:
         await _settle(lambda: window._schema_tree.table_names() == ["apples"])
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE bananas (id INTEGER PRIMARY KEY)")
 
         window._refresh_btn.click()
@@ -238,7 +239,7 @@ async def test_refresh_button_picks_up_a_new_table(qtbot, store, tmp_path):
 
 async def test_refresh_reopens_a_dropped_connection(qtbot, store, tmp_path):
     path = tmp_path / "a.db"
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE apples (id INTEGER PRIMARY KEY)")
     conn = DatabaseConnection("local", "sqlite", str(path))
     window = database_panel._DatabaseWindow(conn)

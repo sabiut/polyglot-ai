@@ -6730,3 +6730,54 @@ def test_action_buttons_line_up_with_the_text_and_never_run_off(qtbot, width):
     # One filled button, and it is the next step.
     filled = [b.text() for b in buttons if "background-color: transparent" not in b.styleSheet()]
     assert filled == ["Commit and push"]
+
+
+@pytest.mark.asyncio
+async def test_copy_disagreement_and_send_latest_reason_after_user_ruling(qtbot, project, tmp_path):
+    from PyQt6.QtWidgets import QApplication
+
+    from polyglot_ai.ui.panels.chat_markdown import ChatMarkdown
+
+    body = "The code turns `a  b` into `a b` and 'x  y' into 'x y'."
+    note = "The worker bypasses the caller. Reproduce with a background upload."
+    note += "\n```sh\n  echo 'x  y'\n```\n~~~"
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = forever\n"),
+            _say("Done."),
+            _say("F1: disputed — the caller limits it"),
+            _write(2, "src/upload.py", "retries = 3\n"),
+            _say("F1: fixed — capped worker retries"),
+        ],
+    )
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(findings=[dict(FINDING, body=body)]),
+            _verdict(previous=[{"id": "F1", "status": "open", "note": note}]),
+            _verdict("approve", previous=[{"id": "F1", "status": "fixed"}]),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=5)
+    state = await _run(panel)
+    assert state.stop == Stop.DISAGREEMENT
+    assert "\n".join(_texts(panel)).count(note) == 1
+    _buttons(panel)["Copy report"].click()
+    copied = QApplication.clipboard().text()
+    assert body in copied
+    message = next(m for m in panel.findChildren(ChatMessage) if "Original problem:" in m.content)
+    assert (
+        "The code turns a  b into a b and 'x  y' into 'x y'."
+        in message._content_label.toPlainText()
+    )
+    assert "Builder: the caller limits it" in copied and note in copied
+    renderer = ChatMarkdown(tmp_path)
+    renderer.actions = True
+    renderer.render(copied)
+    assert any(note in code for _, _, _, code in renderer.snippets.values())
+    assert all(action not in ("Run", "Apply") for action, *_ in renderer.snippets.values())
+    _buttons(panel)["Reviewer is right"].click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert json.dumps(note, ensure_ascii=False) in builder.requests[3]["messages"][-1]["content"]
+    assert state.stop == Stop.APPROVED

@@ -122,7 +122,7 @@ def test_shutdown_sequence_closes_databases_while_the_loop_is_usable():
     assert stopped < source.index("close_databases(loop)", stopped) < source.index("lock.unlock()")
 
 
-def test_mcp_stderr_routed_to_log_file(tmp_path, monkeypatch):
+async def test_mcp_stderr_routed_to_log_file(tmp_path, monkeypatch):
     from polyglot_ai.core import mcp_client as mc
     import polyglot_ai.constants as constants
 
@@ -134,13 +134,17 @@ def test_mcp_stderr_routed_to_log_file(tmp_path, monkeypatch):
     # A real, writable file under LOG_DIR — not the process stderr.
     import sys
 
-    assert fh is not sys.stderr
-    assert (tmp_path / "mcp-servers.log").exists()
-    # Second call returns the same handle (opened once).
-    assert client._mcp_stderr_log() is fh
-    fh.write("diagnostic line\n")
-    fh.flush()
-    assert "diagnostic line" in (tmp_path / "mcp-servers.log").read_text()
+    try:
+        assert fh is not sys.stderr
+        assert (tmp_path / "mcp-servers.log").exists()
+        # Second call returns the same handle (opened once).
+        assert client._mcp_stderr_log() is fh
+        fh.write("diagnostic line\n")
+        fh.flush()
+        assert "diagnostic line" in (tmp_path / "mcp-servers.log").read_text()
+    finally:
+        await client.disconnect_all()
+    assert fh.closed
 
 
 async def test_disconnect_all_closes_stderr_log(tmp_path, monkeypatch):

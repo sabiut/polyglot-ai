@@ -1240,3 +1240,36 @@ def test_a_damaged_built_in_export_is_refused_as_damaged(tmp_path):
 
 def test_plan_fields_default_to_cannot():
     assert RestorePlan().how == "" and BackupFile(Path("x"), "sql").description == "SQL script"
+
+
+@pytest.mark.parametrize("failure", ["integrity", "save_previous"])
+def test_restore_setup_failure_closes_every_connection(tmp_path, monkeypatch, failure):
+    live = _sqlite(tmp_path / "shop.db", names=("original",))
+    backup = _sqlite(tmp_path / "backup.db")
+    connect = sqlite3.connect
+    opened = []
+
+    class RejectCheck(sqlite3.Connection):
+        def execute(self, statement, *args):
+            if statement.startswith("PRAGMA quick_check"):
+                raise sqlite3.DatabaseError("integrity check failed")
+            return super().execute(statement, *args)
+
+    def track(*args, **kwargs):
+        if failure == "integrity":
+            kwargs["factory"] = RejectCheck
+        elif len(opened) == 2:
+            raise sqlite3.OperationalError("could not open safety copy")
+        opened.append(connect(*args, **kwargs))
+        return opened[-1]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", track)
+        with pytest.raises(BackupError):
+            run_restore(BackupSource("shop", "sqlite", str(live)), backup)
+    assert len(opened) == (1 if failure == "integrity" else 2)
+    for connection in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+    assert _names(live) == ["original"]
+    assert not list(tmp_path.glob("shop.db.before-restore-*"))

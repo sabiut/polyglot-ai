@@ -194,7 +194,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "file_patch",
-            "description": "Apply a targeted search-and-replace edit to a file. Use this for small edits instead of rewriting the entire file.",
+            "description": "Apply a targeted search-and-replace edit to a file. Use for small edits. Requires UTF-8 or a supported Python source encoding declaration. If encoding is refused, do not fall back to file_write.",
             "parameters": {
                 "type": "object",
                 "properties": {

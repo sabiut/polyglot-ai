@@ -162,9 +162,58 @@ def _install_excepthook(log_path: "Path") -> None:
     sys.excepthook = _log_unhandled
 
 
+def migrate_then_setup_logging() -> None:
+    """Migrate legacy Codex Desktop data, then start logging.
+
+    In this order because the log file lives in the data directory:
+    creating it first made the migration find a data directory already
+    there and skip, every time. What the migration logs is held back and
+    written once the log file is open.
+
+    Exits with a message if the old data could not be moved: going on
+    would create an empty data directory, and no later start would try
+    the migration again.
+    """
+    from logging.handlers import MemoryHandler
+
+    from polyglot_ai.constants import LEGACY_DATA_DIR
+    from polyglot_ai.migration import migrate_legacy_data
+
+    migration_logger = logging.getLogger("polyglot_ai.migration")
+    held = MemoryHandler(capacity=1000, flushLevel=logging.CRITICAL + 1)
+    level = migration_logger.level
+    migration_logger.addHandler(held)
+    migration_logger.setLevel(logging.INFO)
+    try:
+        data_error = migrate_legacy_data()
+    finally:
+        migration_logger.removeHandler(held)
+        migration_logger.setLevel(level)
+    # A data directory set elsewhere (POLYGLOT_AI_DATA_DIR, XDG_DATA_HOME)
+    # doesn't get in the way of the next attempt.
+    stop = data_error is not None and DATA_DIR == LEGACY_DATA_DIR.with_name("polyglot-ai")
+    if not stop:
+        setup_logging()
+    for record in held.buffer:
+        migration_logger.handle(record)  # to stderr when there is no log file
+    if stop:
+        from polyglot_ai.startup.preflight import _fatal
+
+        _fatal(
+            "Polyglot AI couldn't move your Codex Desktop data.",
+            (
+                f"Your data is still in {LEGACY_DATA_DIR}, and nothing was lost. Check that "
+                "the disk has free space and that you can read that folder, then start "
+                "Polyglot AI again to retry. To start without the old data, rename that "
+                f"folder first.\n\nTechnical detail: {data_error}"
+            ),
+            code=13,
+        )
+
+
 def main() -> None:
     startup_timer.mark("imports (Qt, main window, panels)")
-    setup_logging()
+    migrate_then_setup_logging()
     logger.info("Starting %s", APP_NAME)
 
     # Pre-flight: verify Qt is loadable and a display is reachable
@@ -175,10 +224,6 @@ def main() -> None:
 
     run_preflight()
 
-    # Migrate legacy data from Codex Desktop if needed
-    from polyglot_ai.migration import migrate_legacy_data
-
-    migrate_legacy_data()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     # Platform integration (desktop files, icons, Wayland)

@@ -288,8 +288,7 @@ def _copy_sqlite(source: BackupSource, part: Path, report: ProgressFn, cancel) -
         origin = sqlite3.connect(uri, uri=True, timeout=30)
     except sqlite3.Error as exc:
         raise BackupError(f"Couldn't open the database: {exc}") from exc
-    copy = sqlite3.connect(part)
-    try:
+    with contextlib.closing(origin), contextlib.closing(sqlite3.connect(part)) as copy:
 
         def on_pages(_status: int, remaining: int, total: int) -> None:
             _cancelled(cancel)
@@ -306,9 +305,6 @@ def _copy_sqlite(source: BackupSource, part: Path, report: ProgressFn, cancel) -
         tables = copy.execute(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         ).fetchone()[0]
-    finally:
-        copy.close()
-        origin.close()
     return BackupResult(part, "copy", tables=tables)
 
 
@@ -530,7 +526,7 @@ def _run_native(
                 stderr=errors,
                 env={**os.environ, **extra_env},
             )
-            with stop_on_cancel(process, cancel):
+            with process.stdout, stop_on_cancel(process, cancel):
                 try:
                     while chunk := process.stdout.read1(1 << 16):
                         out.write(chunk)

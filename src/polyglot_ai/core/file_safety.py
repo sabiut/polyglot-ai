@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import codecs
+import io
+import tokenize
 from pathlib import Path
 
 # Extensions that are NEVER writable by AI
@@ -193,8 +196,73 @@ def is_sensitive_path(rel_path: str) -> bool:
     return False
 
 
-def validate_python_syntax(content: str, path: str) -> str | None:
-    """Check Python syntax. Returns error message or None if valid."""
+# Only stateless text encodings with independently decodable characters.
+# Do not guess from a successful Latin-1 decode: every byte would qualify.
+_SOURCE_ENCODINGS = frozenset(
+    {
+        "utf-8",
+        "utf-8-sig",
+        "ascii",
+        "iso8859-1",
+        "cp1252",
+        "shift_jis",
+        "cp932",
+        "euc_jp",
+        "gbk",
+        "gb18030",
+        "big5",
+    }
+)
+
+
+# A display-only decoder can handle more character sets than the patcher.
+# Match canonical codec names after alias resolution. Keep transforms like
+# unicode_escape, compression codecs and UTF-7 out of the preview path.
+_READ_ONLY_ENCODINGS = frozenset(
+    {
+        *(f"iso8859-{n}" for n in range(2, 17) if n != 12),
+        *(f"cp{n}" for n in range(1250, 1259)),
+        "cp437",
+        "cp850",
+        "cp866",
+        "cp874",
+        "cp949",
+        "cp950",
+        "koi8-r",
+        "koi8-u",
+        "mac-roman",
+        "big5hkscs",
+        "euc_kr",
+        "gb2312",
+        "iso2022_jp",
+        "iso2022_kr",
+    }
+)
+
+
+def source_encoding(data: bytes, path: str, *, for_read: bool = False) -> str:
+    """Use Python's declared encoding, defaulting to the stricter patch policy."""
+    if path.lower().endswith((".py", ".pyi", ".pyw")):
+        try:
+            name, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+            encoding = codecs.lookup(name).name
+        except (SyntaxError, LookupError, ValueError) as exc:
+            raise ValueError(
+                "Invalid Python source encoding declaration or non-UTF-8 source"
+            ) from exc
+        if encoding not in _SOURCE_ENCODINGS and not (
+            for_read and encoding in _READ_ONLY_ENCODINGS
+        ):
+            raise ValueError(f"Unsupported Python source encoding {encoding}")
+        return encoding
+    return "utf-8-sig" if data.startswith(codecs.BOM_UTF8) else "utf-8"
+
+
+def validate_python_syntax(content: str | bytes, path: str) -> str | None:
+    """Check Python syntax. Returns error message or None if valid.
+
+    Bytes are read the way Python reads a file, honouring a coding line.
+    """
     if not path.endswith(".py"):
         return None
     try:

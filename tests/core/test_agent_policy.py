@@ -330,20 +330,35 @@ async def test_a_failing_listener_does_not_fail_the_edit(registry, project):
     assert (project / "a.txt").read_text() == "hi\n"
 
 
-@exact_bytes
 async def test_the_original_is_reported_byte_for_byte(registry, edits, project):
-    """CRLF endings and non-UTF-8 bytes must survive for the rollback."""
-    original = b"caf\xe9\r\nline two\r\n"
-    (project / "legacy.txt").write_bytes(original)
+    """CRLF endings and declared non-UTF-8 bytes must survive for the rollback."""
+    original = b"# coding: latin-1\r\n# caf\xe9\r\n# line two\r\n"
+    target = project / "legacy.py"
+    target.write_bytes(original)
     registry.set_agent_mode(True)
 
-    await registry.execute(
-        "file_patch", json.dumps({"path": "legacy.txt", "old_text": "two", "new_text": "2"})
+    result = await registry.execute(
+        "file_patch", json.dumps({"path": "legacy.py", "old_text": "two", "new_text": "2"})
     )
 
+    assert result.startswith("Patched")
+    assert target.read_bytes() == original.replace(b"two", b"2")
     assert len(edits) == 1
-    assert edits[0][0] == "legacy.txt"
+    assert edits[0][0] == "legacy.py"
     assert edits[0][1] == original
+
+
+async def test_unknown_encoding_creates_no_agent_edit(registry, edits, project):
+    target = project / "legacy.txt"
+    original = b"caf\xe9\r\nline two\r\n"
+    target.write_bytes(original)
+    registry.set_agent_mode(True)
+    result = await registry.execute(
+        "file_patch", json.dumps({"path": "legacy.txt", "old_text": "two", "new_text": "2"})
+    )
+    assert result.startswith("Error")
+    assert target.read_bytes() == original
+    assert edits == []
 
 
 # ── Edits made by auto-approved commands ────────────────────────────

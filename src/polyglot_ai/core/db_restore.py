@@ -975,10 +975,13 @@ def _restore_sqlite(
     report(Progress("checking"))
     try:
         backup = sqlite3.connect(f"file:{file.path.resolve()}?mode=ro", uri=True, timeout=30)
-        verdict = backup.execute("PRAGMA quick_check(1)").fetchone()
     except sqlite3.Error as exc:
         raise BackupError(f"The backup file can't be read: {exc}") from exc
-    try:
+    with contextlib.closing(backup):
+        try:
+            verdict = backup.execute("PRAGMA quick_check(1)").fetchone()
+        except sqlite3.Error as exc:
+            raise BackupError(f"The backup file can't be read: {exc}") from exc
         if not verdict or verdict[0] != "ok":
             raise BackupError(f"The backup file fails SQLite's integrity check: {verdict}")
 
@@ -987,19 +990,18 @@ def _restore_sqlite(
             stamp = time.strftime("%Y%m%d-%H%M%S")
             saved = destination.with_name(f"{destination.name}.before-restore-{stamp}")
             _create_private(saved).close()
-            current = sqlite3.connect(f"file:{destination.resolve()}?mode=ro", uri=True, timeout=30)
-            keep = sqlite3.connect(saved)
             try:
-                current.backup(keep)
+                uri = f"file:{destination.resolve()}?mode=ro"
+                with (
+                    contextlib.closing(sqlite3.connect(uri, uri=True, timeout=30)) as current,
+                    contextlib.closing(sqlite3.connect(saved)) as keep,
+                ):
+                    current.backup(keep)
             except sqlite3.Error as exc:
-                keep.close()
                 saved.unlink(missing_ok=True)
                 raise BackupError(
                     f"Couldn't save the current database aside, so nothing was replaced: {exc}"
                 ) from exc
-            finally:
-                keep.close()
-                current.close()
 
         target = sqlite3.connect(destination, timeout=30)
         try:
@@ -1016,8 +1018,6 @@ def _restore_sqlite(
         finally:
             target.close()
         return RestoreResult(file.path, "sqlite", saved_previous=saved)
-    finally:
-        backup.close()
 
 
 # ── Entry point ─────────────────────────────────────────────────────

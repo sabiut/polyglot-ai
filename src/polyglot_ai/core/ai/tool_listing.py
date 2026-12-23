@@ -97,12 +97,24 @@ class ToolListing:
 
     async def __aenter__(self) -> ToolListing:
         # Loopback only, on a port the system picks.
-        self._server = await asyncio.start_server(self._connected, "127.0.0.1", 0)
-        port = self._server.sockets[0].getsockname()[1]
-        self.url = f"http://127.0.0.1:{port}/mcp"
+        # Own the bound socket before start_serving yields. Cancelling a
+        # warm-up during __aenter__ doesn't trigger __aexit__.
+        self._server = await asyncio.start_server(
+            self._connected, "127.0.0.1", 0, start_serving=False
+        )
+        try:
+            await self._server.start_serving()
+            port = self._server.sockets[0].getsockname()[1]
+            self.url = f"http://127.0.0.1:{port}/mcp"
+        except BaseException:
+            await self._close()
+            raise
         return self
 
     async def __aexit__(self, *exc) -> None:
+        await self._close()
+
+    async def _close(self) -> None:
         if self._server is not None:
             self._server.close()
         for task in list(self._connections):

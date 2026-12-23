@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -131,7 +132,7 @@ class _Keyring:
 
 
 def _make_db(path, table: str) -> str:
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
     return str(path)
 

@@ -3906,12 +3906,6 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         _add_audit_choice(panel, state)
         return
     if stop == Stop.DISAGREEMENT:
-        finding = state.ledger.get(state.disputed_id)
-        if finding is not None:
-            panel._add_system_message(
-                f"**{finding.id}: {finding.title}** ({finding.severity}, {finding.file})\n\n"
-                f"Reviewer: {finding.body} {finding.reviewer_note}\n\nBuilder: {finding.dispute}"
-            )
         actions = [
             ("Builder is right", lambda: resume_loop(panel, state, ruling=True)),
             ("Reviewer is right", lambda: resume_loop(panel, state, ruling=False)),

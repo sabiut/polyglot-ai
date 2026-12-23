@@ -84,9 +84,15 @@ class ChatMarkdown(mistune.HTMLRenderer):
     def image(self, text, url, title=None):
         return text
 
+    def text(self, text):
+        rendered = super().text(text)
+        if "  " in text or "\t" in text:
+            return f'<span style="white-space: pre-wrap;">{rendered}</span>'
+        return rendered
+
     def codespan(self, text):
         color = "#83d8df" if tc.current_theme() != "light" else "#006976"
-        return f'<code style="background-color:{tc.get("bg_inline_code")};color:{color}">{self._reference(text, escape(text))}</code>'
+        return f'<code style="white-space: pre-wrap;background-color:{tc.get("bg_inline_code")};color:{color}">{self._reference(text, escape(text))}</code>'
 
     def table(self, text):
         return f'<table width="100%" border="1" cellspacing="0" cellpadding="5" style="border-color:{tc.get("border_card")}">{text}</table>'

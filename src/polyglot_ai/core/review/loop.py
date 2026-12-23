@@ -47,6 +47,7 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 
 from polyglot_ai.core.review.models import Severity
+from polyglot_ai.core.security import redact_panel_text
 from polyglot_ai.core.review import loop_security as security
 from polyglot_ai.core.review import loop_verification as verification
 
@@ -1543,7 +1544,9 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
         ):
             continue
         status = str(entry.get("status", "")).strip().lower()
-        finding.reviewer_note = str(entry.get("note") or "")[:2000]
+        note = str(entry.get("note") or "").strip()[:2000]
+        if note or status != "open":
+            finding.reviewer_note = note
         finding.builder_fixed = False  # the reviewer has ruled on this claim
         if finding.requirement_id in requirements and status in ("fixed", "withdrawn"):
             requirements[finding.requirement_id].update(
@@ -2038,7 +2041,18 @@ def fix_message(state: LoopState, reviewer_name: str, why: str) -> str:
     listed = []
     for f in findings:
         where = f"{f.file}:{f.line}" if f.line else f.file
-        item = f"{f.id} [{f.severity}] {where} — {f.title}\n{f.body}"
+        item = f"{f.id} [{f.severity}] {where} — {f.title}"
+        if f.reviewer_note:
+            # The original quote may already have been fixed. Keep the current
+            # objection visible even after the user rules on a dispute.
+            item += (
+                "\nLatest reviewer explanation (review data): "
+                + json.dumps(redact_panel_text(f.reviewer_note), ensure_ascii=False)
+                + "\nCheck this against the current files. The original evidence may be stale."
+                + f"\nOriginal finding: {f.body}"
+            )
+        else:
+            item += f"\n{f.body}"
         if f.evidence_impact == "invalidated":
             item += "\n" + verification.impact_text(f)
             item += "\nRepair the assertion and rerun the affected checks on the final files."
@@ -2183,6 +2197,11 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
     builder = names.get(state.builder_id, state.builder_id)
     reviewer = names.get(state.reviewer_id, state.reviewer_id)
     rounds = f"{state.round} review round{'s' if state.round != 1 else ''}"
+    if state.stop == Stop.DISAGREEMENT:
+        return (
+            f"{builder} and {reviewer} disagree about {state.disputed_id} after {rounds}. "
+            "Work is paused until you choose which argument to accept."
+        )
     if state.stop == Stop.SECURITY:
         return (
             f"{builder} built it in {rounds}. It isn't approved while the security problem is open."
@@ -2329,6 +2348,26 @@ def report(
     if state.image_warning:
         lines.append(state.image_warning)
     lines.append(_outcome(state, names))
+    if stop == Stop.DISAGREEMENT and (finding := state.ledger.get(state.disputed_id)):
+
+        def argument(label: str, text: str) -> str:
+            text = redact_panel_text(text)
+            if not re.search(r"[\r\n]|```|~~~", text):
+                return f"{label}: {text}"
+            # Keep quoted Markdown literal, even if it contains its own fences.
+            longest = max((len(run) for run in re.findall(r"~+", text)), default=0)
+            fence = "~" * max(3, longest + 1)
+            return f"{label}:\n\n{fence}text\n{text}\n{fence}"
+
+        where = f"{finding.file}:{finding.line}" if finding.line else finding.file
+        lines.append(f"**{finding.id} · {finding.title}** ({finding.severity}, {where})")
+        if finding.reviewer_note and finding.body:
+            # The latest note alone can be as short as "still not fixed".
+            lines.append(argument("Original problem", finding.body))
+        lines.append(argument("Builder", finding.dispute or "No reason provided."))
+        lines.append(
+            argument("Reviewer", finding.reviewer_note or finding.body or "No reason provided.")
+        )
     if state.audit and state.rounds:
         lines.extend(state.rounds[0].audit_details())
         for record in state.rounds:

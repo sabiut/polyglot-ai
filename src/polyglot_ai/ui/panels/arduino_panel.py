@@ -1802,6 +1802,12 @@ class ArduinoPanel(QWidget):
         # hidden — which is the state at startup — so skip it.
         if not self.isVisible():
             return
+        # Qt can deliver a timer outside an asyncio run. Leave the scan
+        # for the next tick without creating a coroutine nobody can await.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
         # Refresh the toolchain footer on every detection tick so a
         # newly-installed tool flips its chip from red to green
         # without requiring a panel restart. ``detect_toolchains``
@@ -1814,9 +1820,11 @@ class ArduinoPanel(QWidget):
         # Advanced after plugging the board in.
         self._maybe_autodetect_cp_drive()
         self._detecting = True
+        scan = self._run_detect()
         try:
-            asyncio.ensure_future(self._run_detect())
+            loop.create_task(scan)
         except RuntimeError:
+            scan.close()
             self._detecting = False
 
     def _maybe_autodetect_cp_drive(self) -> None:

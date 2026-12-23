@@ -590,6 +590,18 @@ While it is on, these run without an approval card:
   `ruff`, `mypy`, `npm test`, `npm run lint`, `tsc`, `eslint`,
   `cargo test`, `go test`, `make test`.
 
+A targeted edit (`file_patch`) matches whole characters. It expects UTF-8
+unless a Python source file declares a supported encoding on its first
+or second line. Supported declarations include Latin-1, Windows-1252,
+Shift-JIS, CP932, EUC-JP, GBK, GB18030 and Big5. The edit preserves the
+encoding, UTF-8 byte order mark and line endings outside the match.
+If the encoding is unknown or the edit cannot round-trip, the file stays
+unchanged. Confirm the encoding before converting it in an editor.
+
+File previews also honor Python declarations such as ISO-8859-2,
+Windows-1251 and KOI8-R. These encodings are read-only for `file_patch`.
+If a declaration cannot be used, the preview tries UTF-8, then Latin-1.
+
 Everything else still asks, exactly as before:
 
 - deleting files or folders
@@ -1110,7 +1122,7 @@ Family choices resolve when a loop starts. **Subscription preferred** favors sub
    - **Where the changed code is used.** Standard and Deep reviews can automatically include an impact map when the project index is ready and project context is Smart or Deep. Off and Minimal skip the map. Files marked **Exclude** stay out of its excerpts, counts and importer lists. The requested diff and explicit tool reads still follow their own rules.
      - The map shows references to changed, removed or renamed definitions, files that import the changed files, and names missing from tests. A textual match helps the reviewer find potential callers. It can't prove that a call runs.
      - Only files containing the exact identifier count toward the 80-file threshold for hiding long lists. Deep reviews show more examples. **Incomplete search** means a limit or an unavailable test file prevented a full search. Counts may be low and the reviewer should check test coverage separately.
-3. **Fix.** The builder fixes or disputes numbered findings. Later reviews see both the latest changes and the overall result. Large patches are available on request. New findings outside the latest changed files are parked unless critical.
+3. **Fix.** The builder fixes or disputes numbered findings. When a finding stays open, the builder gets the latest reviewer explanation before the original evidence. Later reviews see both the latest changes and the overall result. Large patches are available on request. New findings outside the latest changed files are parked unless critical.
 
 By default the loop counts changes from the project as it was when the loop started, so uncommitted work from before isn't reviewed; **Review from the last commit** counts from the last commit instead. The app's own `.polyglot-backups/` folders are never included. Avoid editing the project during a run because concurrent edits can enter the diff. Git projects include tracked and non-ignored untracked files. Untracked nested repositories use their own Git ignore rules. For unreadable files, the loop uses file metadata to detect changes when available. Plain folders follow their own `.gitignore` files and skip common build and dependency directories. Symlinks are skipped. Blocked and secret files are listed without contents, and known secret patterns are redacted. Binary files and files over 2 MB have no text patch.
 
@@ -1218,7 +1230,7 @@ With the check **Off**, a security problem the ordinary review finds is treated 
 |---|---|
 | **Audit finished: choose what to fix** | Tick the findings you want fixed and click **Fix selected**; see [Reviewing a project you already have](#reviewing-a-project-you-already-have). Nothing has been changed. |
 | **Approved by *reviewer*** | The reviewer explicitly approved, no blocking finding remains, and required checks passed (or you chose **Approve anyway**, which the report says). Inspect the result with **View changes**, then commit it from the card below the report; see [After approval](#after-approval). |
-| **The models disagree** | Read both arguments and choose which one to accept. A ruling alone cannot approve the task. |
+| **The models disagree** | The report and its copied version show the original problem and both arguments, preserving spacing and line breaks in quoted evidence. **Reviewer is right** returns the finding and latest explanation to the builder. **Builder is right** withdraws the finding. A ruling alone cannot approve the task. |
 | **A security problem needs your decision** | Click **Send to the builder** to have it fixed, which adds a review round if none is left, or **Accept risk…** to leave it and say why. See [Security check](#security-check). |
 | **Going in circles** | A fixed issue returned or the blocking count stalled twice. Inspect the findings before starting another task. |
 | **Round limit** | Use **One more round** if available. A capped run has not converged. |

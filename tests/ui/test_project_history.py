@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +16,25 @@ os.environ.setdefault("POLYGLOT_AI_DISABLE_UPDATE_CHECK", "1")
 from PyQt6.QtCore import Qt  # noqa: E402
 
 from polyglot_ai.core.database import Database  # noqa: E402
-from polyglot_ai.ui.panels.chat_panel import ChatPanel  # noqa: E402
+from polyglot_ai.ui.panels.chat_panel import ChatPanel, _format_relative_time  # noqa: E402
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_relative_time_treats_sqlite_and_iso_as_the_same_instant():
+    instant = datetime.now(UTC) - timedelta(minutes=5, seconds=10)
+    for timestamp in (
+        instant.strftime("%Y-%m-%d %H:%M:%S"),
+        instant.isoformat().replace("+00:00", "Z"),
+        instant.astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat(),
+    ):
+        assert _format_relative_time(timestamp) == "5 minutes ago"
+
+
+def test_relative_time_handles_old_dates_and_invalid_history_rows():
+    old = datetime(2001, 1, 3, tzinfo=UTC)
+    assert _format_relative_time(old.isoformat()) == f"{old:%b} 3, 2001"
+    assert _format_relative_time("invalid") == "invalid"
+    assert _format_relative_time(None) == ""
 
 
 @pytest.fixture

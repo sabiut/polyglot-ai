@@ -158,14 +158,15 @@ def _format_relative_time(iso_ts: str | None) -> str:
     """
     if not iso_ts:
         return ""
-    from datetime import datetime, timedelta
+    from datetime import UTC, datetime, timedelta
 
     try:
-        # SQLite 'datetime(now)' returns naive UTC like "2026-04-19 22:30:45".
-        ts = datetime.fromisoformat(iso_ts.replace("T", " ").replace("Z", ""))
-    except (ValueError, TypeError):
+        ts = datetime.fromisoformat(iso_ts)
+        # SQLite stores naive UTC. Imported ISO timestamps may include an offset.
+        ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+    except (ValueError, TypeError, OverflowError):
         return iso_ts
-    now = datetime.utcnow()
+    now = datetime.now(UTC)
     delta = now - ts
     if delta < timedelta(seconds=45):
         return "just now"
@@ -182,7 +183,7 @@ def _format_relative_time(iso_ts: str | None) -> str:
     if delta < timedelta(days=7):
         return f"{delta.days} days ago"
     # Older — use a date so the user sees the actual point in time.
-    return ts.strftime("%b %-d, %Y") if hasattr(ts, "strftime") else str(ts)
+    return f"{ts:%b} {ts.day}, {ts:%Y}"
 
 
 _CLASSIFIER_SYSTEM_PROMPT = (

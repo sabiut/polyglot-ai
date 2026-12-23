@@ -7,13 +7,15 @@ to the new one. Idempotent — safe to call on every startup.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 
-def migrate_legacy_data() -> None:
+def migrate_legacy_data() -> str | None:
     """Migrate data from Codex Desktop (old name) to Polyglot AI (new name).
 
     Performs four migrations:
@@ -26,11 +28,14 @@ def migrate_legacy_data() -> None:
        can be tens of MB of Chromium cookies, IndexedDB, and cache
        no part of the app touches anymore.
 
-    All operations are idempotent and exception-safe.
-    Migration failures are logged but never block startup.
+    All operations are idempotent and exception-safe: failures are logged,
+    never raised. Returns why the data directory could not be moved, or
+    None. After such a failure the caller must not create the new data
+    directory, or the next startup would skip the migration.
     """
+    data_error = None
     try:
-        _migrate_directory(
+        data_error = _migrate_directory(
             Path.home() / ".local" / "share" / "codex-desktop",
             Path.home() / ".local" / "share" / "polyglot-ai",
             "data",
@@ -44,6 +49,7 @@ def migrate_legacy_data() -> None:
         _remove_orphaned_claude_web_profile()
     except Exception:
         logger.exception("Migration failed (non-fatal, continuing startup)")
+    return data_error
 
 
 def _remove_orphaned_claude_web_profile() -> None:
@@ -75,26 +81,62 @@ def _remove_orphaned_claude_web_profile() -> None:
         logger.warning("Could not remove orphaned profile %s: %s", profile_dir, e)
 
 
-def _migrate_directory(old: Path, new: Path, label: str) -> None:
-    """Move a directory from old path to new path if applicable."""
-    if not old.exists():
-        return  # Nothing to migrate
+def _migrate_directory(old: Path, new: Path, label: str) -> str | None:
+    """Move a directory from old path to new path if applicable.
+
+    ``new`` only ever appears complete: its existence is what stops a
+    later startup from migrating again. Returns the error if it failed.
+    """
     if new.exists():
-        logger.info("Both old and new %s dirs exist; skipping directory migration", label)
-        return
+        if old.exists():
+            logger.info(
+                "Both old and new %s dirs exist; skipping directory migration (old data is in %s)",
+                label,
+                old,
+            )
+        return None
+    if not old.exists():
+        return None  # Nothing to migrate
 
     try:
         new.parent.mkdir(parents=True, exist_ok=True)
         old.rename(new)
         logger.info("Migrated %s directory: %s → %s", label, old, new)
+        return None
     except OSError:
-        # rename() fails across filesystems; fall back to copy + remove
-        try:
-            shutil.copytree(old, new)
-            shutil.rmtree(old)
-            logger.info("Migrated %s directory (copy): %s → %s", label, old, new)
-        except Exception:
-            logger.exception("Failed to migrate %s directory: %s → %s", label, old, new)
+        pass  # rename() fails across filesystems; fall back to copy + remove
+
+    try:
+        _copy_into_place(old, new)
+    except Exception as e:
+        logger.exception("Failed to migrate %s directory: %s → %s", label, old, new)
+        # copytree's error lists every file it couldn't copy.
+        return (str(e) or type(e).__name__)[:500]
+    logger.info("Migrated %s directory (copy): %s → %s", label, old, new)
+    try:
+        shutil.rmtree(old)
+    except OSError as e:
+        logger.warning("Could not remove the old %s directory %s: %s", label, old, e)
+    return None
+
+
+def _copy_into_place(old: Path, new: Path) -> None:
+    """Copy ``old`` next to ``new``, then rename the finished copy to ``new``.
+
+    Raises, leaving no ``new`` behind, if anything could not be copied.
+    Only the staging directory made here is ever removed. One left by a
+    killed run stays: its name alone doesn't prove that it is ours.
+    """
+    staging = Path(tempfile.mkdtemp(prefix=f".{new.name}.migrating-", dir=new.parent))
+    try:
+        # Links are kept as links, as a rename would keep them: following
+        # them fails on a dangling one, such as Chromium's SingletonLock.
+        shutil.copytree(old, staging, symlinks=True, dirs_exist_ok=True)
+        if hasattr(os, "sync"):
+            os.sync()  # the caller deletes the original next
+        staging.rename(new)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)  # gone already on success
 
 
 def _migrate_keyring() -> None:
