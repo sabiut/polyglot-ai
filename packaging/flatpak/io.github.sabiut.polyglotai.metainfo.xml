@@ -28,6 +28,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.51" date="2026-12-23">
+      <description>
+        <p>The review loop now has a security check. Before a loop is
+        approved, the app looks for passwords and keys the changes added,
+        and the reviewer looks for security problems when the changes touch
+        areas such as login, queries or packages. Only you can accept a
+        risk, and the commit windows have a clearer design.</p>
+        <p>Whole private keys and more GitHub and GitLab tokens are now
+        hidden from AI models. SQL that hides a write inside comments or
+        quotes is refused as not read-only, and files the AI may not change
+        are no longer copied to a backup.</p>
+      </description>
+    </release>
     <release version="0.18.50" date="2026-12-23">
       <description>
         <p>Fixes a case where the review loop could approve failing tests
