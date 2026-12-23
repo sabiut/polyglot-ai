@@ -29,8 +29,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="0.18.55" date="2026-12-23">
+    <release version="0.18.55" date="2026-12-24">
       <description>
+        <p>Review a pull request again after it changes: you see which
+        earlier findings are fixed, still open or can't be told, and only
+        what changed is read again. Your choices and wording are kept.
+        Type /pr reviews to see your past reviews.</p>
         <p>Pull request reviews no longer say that no problems were found when
         removed code wasn't read, or when one of two checks with the same
         name failed. Quotes must match the code exactly, and you see a
@@ -39,7 +43,9 @@
         settled it, and keeps the builder's question when its changes are
         undone.</p>
         <p>Templates such as .env.example are checked on your computer, and
-        their values are not sent to a model.</p>
+        their values are not sent to a model. The review loop names a
+        setting that needs a look, and stops only for one that could be a
+        secret.</p>
       </description>
     </release>
     <release version="0.18.54" date="2026-12-23">
