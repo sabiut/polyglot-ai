@@ -377,7 +377,7 @@ def manifest_fingerprint(entry) -> list | None:
         return None
     if entry[1] in ("text", "binary or large"):
         return [entry[0], entry[2]]
-    if entry[1] == "withheld":
+    if entry[1] in ("withheld", "template"):
         return [entry[0], "withheld"]
     return ["unreadable"]
 

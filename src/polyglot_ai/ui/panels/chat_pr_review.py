@@ -19,6 +19,7 @@ import logging
 import re
 import threading
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -481,8 +482,6 @@ async def save(panel: "ChatPanel", review: PrReview | None, conversation) -> Non
 
 async def restore(panel: "ChatPanel", conv_id: int) -> None:
     """A reopened conversation shows its review, with your choices as you left them."""
-    from polyglot_ai.core.async_utils import safe_task
-
     conversation = panel._current_conversation
     if not panel._db:
         return
@@ -502,32 +501,22 @@ async def restore(panel: "ChatPanel", conv_id: int) -> None:
     if review.state not in (State.READY, State.STOPPED):
         review.state = State.STOPPED.value
         review.detail = "The app was closed during the review."
-    if review.freshness == "current":
-        review.freshness = review.freshness_note = ""  # as of when it was made
-    show(panel, review)
-    if review.state == State.READY and review.freshness != "stale":
-        safe_task(_say_if_stale(panel, review, conversation), name="pr_freshness")
+    if review.state == State.READY:
+        await _refresh(panel, review, conversation)
+    if conversation is panel._current_conversation and not panel._workflow_running:
+        show(panel, review)
 
 
-async def _say_if_stale(panel: "ChatPanel", review: PrReview, conversation) -> None:
-    """Tell the user when the pull request has moved on since this review."""
-    before = review.freshness, review.freshness_note
-    status, note = await asyncio.to_thread(github.freshness, review.pr)
-    review.freshness, review.freshness_note = status, note
-    if conversation is not panel._current_conversation or (status, note) == before:
-        return
-    if status == "stale":
-        panel._add_system_message(
-            f"**This review is out of date.** {note} It is about `{review.pr.head[:7]}`."
-        )
+async def _refresh(panel, review, conversation):
+    live = replace(review.pr, checks=list(review.pr.checks))
+    status, note = await asyncio.to_thread(github.freshness, live)
+    if conversation is not panel._current_conversation:
+        return False
+    if (status, note, live.checks) != (review.freshness, review.freshness_note, review.pr.checks):
+        review.pr.checks = live.checks
+        review.freshness, review.freshness_note = status, note
         await save(panel, review, conversation)
-    elif status == "unknown":
-        panel._add_system_message(f"Couldn't check whether this review is still current. {note}")
-    elif note:
-        panel._add_system_message(note)
-
-
-# ── The report ──────────────────────────────────────────────────────
+    return conversation is panel._current_conversation and status == "current"
 
 
 def show(panel: "ChatPanel", review: PrReview) -> None:
@@ -558,17 +547,98 @@ def _open(url: str) -> None:
         QDesktopServices.openUrl(QUrl(url))
 
 
-def copy(panel: "ChatPanel", review: PrReview) -> None:
-    """Put the ticked findings on the clipboard, then say so if they are out of date."""
+async def confirm_copy(panel: "ChatPanel", warnings: list[str], text: str) -> bool:
+    """Show the full Markdown, including long reviews, without interpreting markup."""
+    dialog = QDialog(panel)
+    dialog.setWindowTitle("Preview GitHub review")
+    dialog.resize(680, 480)
+    layout = QVBoxLayout(dialog)
+    label = QLabel("\n".join(["Nothing will be posted to GitHub.", *warnings]))
+    label.setWordWrap(True)
+    layout.addWidget(label)
+    preview = QPlainTextEdit(text)
+    preview.setObjectName("prCopyPreview")
+    preview.setReadOnly(True)
+    layout.addWidget(preview)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+    buttons.addButton("Copy Markdown", QDialogButtonBox.ButtonRole.AcceptRole)
+    buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    answer = asyncio.get_running_loop().create_future()
+
+    def finished(result):
+        if not answer.done():
+            answer.set_result(result == QDialog.DialogCode.Accepted)
+
+    dialog.finished.connect(finished)
+    dialog.open()
+    try:
+        return await answer
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def copy(panel: "ChatPanel", review: PrReview):
+    """Never replace the clipboard before checking the revision and getting consent."""
     from polyglot_ai.core.async_utils import safe_task
 
-    QApplication.clipboard().setText(report.copy_text(review))
-    count = sum(f.ticked for f in review.findings)
-    panel._add_system_message(
-        f"Copied {count} finding{'s' if count != 1 else ''} as Markdown. The last line says AI "
-        "models helped; remove it if you prefer. Nothing was posted."
-    )
-    safe_task(_say_if_stale(panel, review, panel._current_conversation), name="pr_freshness")
+    conversation = panel._current_conversation
+
+    async def preview():
+        previous_checks = list(review.pr.checks)
+        if not await _refresh(panel, review, conversation):
+            if conversation is panel._current_conversation:
+                panel._add_system_message("Nothing copied. " + review.suggestion()[1])
+            return
+        if previous_checks != review.pr.checks:
+            panel._add_system_message("GitHub checks updated. " + report.checks_summary(review))
+        while True:
+            chosen = [f for f in review.findings if f.ticked]
+            if not chosen and review.suggestion()[0] != "No problems found":
+                panel._add_system_message(
+                    "Nothing copied. No findings selected. Check outstanding findings, coverage "
+                    "and GitHub checks before sharing this review."
+                )
+                return
+            text = report.copy_text(review)
+            checks = list(review.pr.checks)
+            warnings = ["GitHub checks · " + report.checks_summary(review)]
+            if any(f.grave and not f.ticked for f in review.findings):
+                warnings.append("Some serious findings are excluded.")
+            if any(not f.verified for f in chosen):
+                warnings.append("Some selected findings lack exact evidence.")
+            if review.pr.count("failed") or review.pr.count("running"):
+                warnings.append("GitHub checks failed or are still running.")
+            if not await confirm_copy(panel, warnings, text):
+                return
+            if conversation is not panel._current_conversation:
+                return
+            if not await _refresh(panel, review, conversation):
+                if conversation is panel._current_conversation:
+                    panel._add_system_message(
+                        "Nothing copied. The review changed or could not be verified. Review again."
+                    )
+                return
+            if checks != review.pr.checks:
+                panel._add_system_message(
+                    "GitHub checks changed during preview. " + report.checks_summary(review)
+                )
+                continue
+            if text != report.copy_text(review):
+                panel._add_system_message(
+                    "Nothing copied. Your selection changed. Preview it again."
+                )
+                return
+            break
+        QApplication.clipboard().setText(text)
+        panel._add_system_message(
+            f"Copied {len(chosen)} selected findings as Markdown. Nothing was posted."
+        )
+
+    return safe_task(preview(), name="pr_copy")
 
 
 def _add_choice(panel: "ChatPanel", review: PrReview) -> None:

@@ -21,6 +21,7 @@ from pathlib import Path
 
 from pathspec import GitIgnoreSpec
 
+from polyglot_ai.core.review import env_template
 from polyglot_ai.core.security import find_secrets, is_secret_file, redact_secrets_in_content
 
 from polyglot_ai.core.file_safety import check_blocked_file, resolve_project_path
@@ -205,6 +206,8 @@ class Changes:
     files: list[FileChange] = field(default_factory=list)
     #: Unified diff per path, with secrets withheld or redacted.
     patches: dict[str, str] = field(default_factory=dict)
+    # Local summaries and keyed identities, never file contents.
+    templates: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     @property
     def empty(self) -> bool:
@@ -499,8 +502,10 @@ class ChangeTracker:
                     )
         return {
             "rows": rows,
-            "files": sum(after[name][1] == "text" for name in changed),
-            "unscanned": sorted(name for name in changed if after[name][1] != "text"),
+            "files": sum(after[name][1] in ("text", "template") for name in changed),
+            "unscanned": sorted(
+                name for name in changed if after[name][1] not in ("text", "template")
+            ),
         }
 
     async def new_secrets(self, old: str, new: str) -> dict:
@@ -513,6 +518,9 @@ class ChangeTracker:
             try:
                 path, _ = resolve_project_path(self.root, name)
             except (PermissionError, OSError):
+                # Never follow a link to inspect a template or silently omit it.
+                if env_template.is_template(name):
+                    entries[name] = self._blocked_template(name)
                 continue
             if not path.is_file():
                 continue
@@ -535,9 +543,40 @@ class ChangeTracker:
                 ]
         return self._put(json.dumps(entries, sort_keys=True).encode())
 
+    def _blocked_template(self, name: str) -> list:
+        # Stop at the first link. Neither the target nor its path belongs in the store.
+        current = self.root
+        try:
+            for part in Path(name).parts:
+                if part == ".." or Path(part).is_absolute():
+                    break
+                current /= part
+                info = current.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    identity = [
+                        name,
+                        info.st_dev,
+                        info.st_ino,
+                        info.st_ctime_ns,
+                        os.readlink(current),
+                    ]
+                    mark = hmac.new(self._key, json.dumps(identity).encode(), "sha256").hexdigest()
+                    return [0, "unreadable", mark]
+        except OSError:
+            pass
+        # No stable identity: a previous approval cannot establish safety.
+        return [0, "unreadable", os.urandom(32).hex()]
+
+    def _template_entry(self, mode: int, data: bytes) -> list:
+        mark = hmac.new(self._key, data, "sha256").hexdigest()
+        return [mode & 0o111, "template", mark, env_template.validate(data)]
+
     def _file_entry(self, path: Path, name: str) -> list:
         stat = path.stat()
         info = [stat.st_mode & 0o111]
+        if env_template.is_template(name) and stat.st_size <= env_template.MAX_BYTES:
+            with path.open("rb") as source:
+                return self._template_entry(stat.st_mode, source.read(env_template.MAX_BYTES + 1))
         if is_secret_file(path) or any(check_blocked_file(part) for part in Path(name).parts):
             info.extend(["withheld", stat.st_size, stat.st_mtime_ns])
         else:
@@ -563,6 +602,8 @@ class ChangeTracker:
     def _entry_from_bytes(self, name: str, data: bytes, mode: int) -> list:
         """A snapshot entry for content read from Git, in ``_snapshot``'s form."""
         info: list = [mode & 0o111]
+        if env_template.is_template(name):
+            return self._template_entry(mode, data)
         if is_secret_file(self.root / name) or any(
             check_blocked_file(part) for part in Path(name).parts
         ):
@@ -699,7 +740,15 @@ class ChangeTracker:
             )
             result.files.append(FileChange(status, name, source))
             patch = f"diff --git a/{source or name} b/{name}\n"
-            if source:
+            if right and env_template.is_template(name):
+                if right[1] == "template":
+                    mark, summary = right[2:4]
+                else:
+                    mark = hmac.new(self._key, json.dumps(right).encode(), "sha256").hexdigest()
+                    summary = env_template.CHECK + " (unavailable or oversized)"
+                result.templates[name] = (mark, summary)
+                patch += f"[{summary}]"
+            elif source:
                 patch += f"rename from {source}\nrename to {name}"
             elif reason := next((x[1] for x in (left, right) if x and x[1] != "text"), None):
                 patch += f"[Contents withheld: {reason}]"

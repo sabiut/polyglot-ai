@@ -343,6 +343,10 @@ class LoopState:
     pause_tree: str = ""
     project_key: str = ""
     waiting_for_user: bool = False
+    # Preserve the pending question across interruption of a mixed-result review.
+    deferred_blockers: list[str] = field(default_factory=list)
+    deferred_rulings: list[str] = field(default_factory=list)
+    template_checks: list[str] = field(default_factory=list)
     #: None means unknown. An empty string means the baseline comparison found no edits.
     files: str | None = None
     answers: list[str] = field(default_factory=list)
@@ -576,6 +580,9 @@ class LoopState:
             "pause_tree",
             "project_key",
             "waiting_for_user",
+            "deferred_blockers",
+            "deferred_rulings",
+            "template_checks",
             "files",
             "answers",
             "images",
@@ -673,6 +680,11 @@ def _valid_check(item):
         )
         and type(item.get("check_id", 1)) is int
         and item.get("check_id", 1) > 0
+        and isinstance(item.get("attempts", []), list)
+        and all(
+            a in ("passed", "failed", "not started", "invalidated", "incomplete")
+            for a in item.get("attempts", [])
+        )
         and type(item.get("known_checks", 0)) is int
         and all(
             isinstance(item.get(field, []), list)
@@ -726,6 +738,7 @@ def _valid_requirement(item):
     return (
         isinstance(item, dict)
         and isinstance(item.get("text"), str)
+        and isinstance(item.get("prior", False), bool)
         and item.get("status") in REQUIREMENT_STATUSES
         and isinstance(item.get("note", ""), str)
     )
@@ -783,7 +796,14 @@ def _checked(name: str, value, default):
             and sum(item["size"] for item in value) <= MAX_LOOP_BYTES
         ):
             return value
-    elif name in ("answers", "fixed_prints", "preexisting_paths"):
+    elif name in (
+        "answers",
+        "fixed_prints",
+        "preexisting_paths",
+        "deferred_blockers",
+        "deferred_rulings",
+        "template_checks",
+    ):
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
             return value
     elif name == "approved":
@@ -1234,6 +1254,11 @@ def checks_text(state: LoopState) -> str:
             + (f"{ref} " if ref in current else "")
             + f"{c['command']} → exit {c.get('exit', '?')} ({status}) "
             + c.get("output", "")
+            + (
+                "\nEarlier attempts, oldest first: " + " → ".join(c["attempts"])
+                if c.get("attempts")
+                else ""
+            )
         )
     return "\n".join(lines)
 
@@ -1269,6 +1294,8 @@ def checks_summary(state: LoopState, *, numbered=False) -> str:
             parts.append(f"{c['command']} → passed before later changes")
         else:
             parts.append(f"{c['command']} → passed")
+        if c.get("attempts"):
+            parts[-1] = parts[-1].replace(" → ", " → " + " → ".join(c["attempts"]) + " → ", 1)
     return ("\n- " if numbered else "; ").join(parts)
 
 
@@ -1281,6 +1308,8 @@ def ledger_text(state: LoopState, *, for_reviewer: bool = False) -> str:
         line = f"{f.id} [{f.severity}] {where} — {f.title} — {f.status}"
         if f.evidence_impact:
             line += "\n   " + verification.impact_text(f)
+        if f.builder_fixed:
+            line += "\n   builder reports fixed; independently recheck this claim"
         if f.dispute:
             line += f"\n   builder disputes: {f.dispute}"
         if f.reviewer_note:
@@ -1417,6 +1446,7 @@ def _merge_requirements(rows: list[dict], incoming: list[dict]) -> set[int]:
         # A contradictory duplicate or an inconclusive recheck can't clear a blocker.
         if row.get("status") in _UNFINISHED and (item["status"] == "unverified" or index in seen):
             continue
+        row.pop("prior", None)
         row.update(status=item["status"], note=item.get("note", ""))
         seen.add(index)
     return seen
@@ -1539,7 +1569,10 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             ]
             if len(matches) == 1:
                 finding.requirement_id = matches[0]
+    deferred = {reason.partition(":")[0] for reason in state.deferred_blockers}
     for entry in reply.previous:
+        if str(entry.get("id", "")).strip().upper() in deferred:
+            continue
         finding = state.ledger.get(str(entry.get("id", "")).strip().upper())
         if finding is None or finding.status in ("withdrawn", "accepted"):
             continue
@@ -1724,6 +1757,12 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
     for i, row in enumerate(state.requirements, 1):
         reference = f"R{i}"
         existing = linked.get(reference)
+        if existing and existing.id in deferred:
+            row.update(status="unverified", note="Awaiting your decision.")
+            continue
+        # An inconclusive answer cannot close an existing requirement finding.
+        if row["status"] == "unverified":
+            continue
         if row["status"] not in _UNFINISHED:
             if existing and existing.status in ("open", "disputed"):
                 existing.status = "withdrawn" if row["status"] == "withdrawn" else "fixed"
@@ -2391,10 +2430,78 @@ def report(
             or verification.runtime_unconfirmed(state)
         )
         lines.append(verification.summary(state, show_count=show_count))
+        if state.round and not state.verification_only:
+            pending = any("needs inspection" in check for check in state.template_checks)
+            if security.problems(state) or pending:
+                security_status = "Needs attention"
+            elif state.config.security == "off":
+                security_status = "Disabled"
+            elif (
+                state.scan_failed
+                or not state.security_done
+                or state.pause_tree
+                and state.pause_tree != state.last_tree
+            ):
+                security_status = "Incomplete"
+            elif (
+                state.security.get("scan_skipped")
+                or state.security.get("unscanned")
+                or security.accepted(state)
+            ):
+                security_status = "Limited"
+            else:
+                security_status = "Completed"
+            assessment = (
+                "Approved"
+                if state.only_checks_left
+                and (not state.pause_tree or state.pause_tree == state.last_tree)
+                else "Pending"
+            )
+            readiness = "Blocked"
+            if state.converged:
+                readiness = "Ready for human approval"
+                if (
+                    security_status != "Completed"
+                    or state.waived
+                    or state.scoped_approval
+                    or verification.missing(state)
+                    or not state.checks_ok()
+                    or any(r["status"] not in ("met", "withdrawn") for r in state.requirements)
+                ):
+                    readiness = "Manual review needed"
+            lines.append(
+                f"Security verification · {security_status}  \n"
+                f"Independent review · {assessment}  \n"
+                f"Merge readiness · {readiness}"
+            )
+        if state.template_checks:
+            lines.append("Environment templates\n\n- " + "\n- ".join(state.template_checks))
+        if any(
+            c.get("attempts") and "failed" in c["attempts"] and c.get("passed")
+            for c in state.checks
+        ):
+            lines.append(
+                "A failed check passed on retry. See Verification commands for the sequence. A successful retry alone does not rule out flakiness."
+            )
         boundaries.append(("Requirements and evidence", len(lines)))
         if verification.references_current(state) and verification.current(state):
             lines.append("Evidence references · See Verification commands for the numbered checks.")
+    historical = bool(
+        state.round
+        and (
+            state.pause_tree
+            and state.pause_tree != state.last_tree
+            or any(row.get("prior") for row in state.requirements)
+            or any(f.builder_fixed for f in state.ledger.values())
+            or state.waiting_for_user
+            and any(c.get("attempts") for c in state.checks)
+        )
+    )
     if state.requirements:
+        if historical:
+            lines.append(
+                "Earlier reviewer assessment · pending revalidation. See Verification commands for the latest results."
+            )
         lines.append(
             "| What you asked for | Review |\n|---|---|\n"
             + "\n".join(
@@ -2458,7 +2565,7 @@ def report(
             ("Checks:\n\n- " if numbered else "Checks: ") + checks_summary(state, numbered=numbered)
         )
     unverified = [r for r in state.requirements if r.get("status") == "unverified"]
-    if unverified:
+    if unverified and not historical:
         lines.append(
             "Not verified by the review:\n"
             + "\n".join(

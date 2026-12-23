@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from polyglot_ai.core.file_ops import FileOperations
+from polyglot_ai.core.review import env_template
 from polyglot_ai.core.review.loop_changes import ChangeTracker, Changes, TrackingError
 from polyglot_ai.core.review.pr.models import PullRequest
 
@@ -257,6 +258,8 @@ def _why_not(name: str, entry) -> str:
         name.encode("utf-8")
     except UnicodeEncodeError:
         return "its name can't be read"
+    if env_template.is_template(name) and size <= env_template.MAX_BYTES:
+        return ""
     if FileOperations._read_block(Path(name), directory=False):
         return "private or hidden"
     return "larger than 2 MB" if size > MAX_BYTES else ""
@@ -384,6 +387,8 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
     total = 0
     # Changed files first, so that the size limit only costs unchanged ones.
     for name in sorted(after, key=lambda n: (n not in changed, n)):
+        if name not in changed and env_template.is_template(name):
+            continue
         why = _why_not(name, after[name])
         if not why:
             total += after[name][3]
@@ -409,6 +414,10 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
         if name in changed:
             entry = tracker._entry_from_bytes(name, data, after[name][0])
             entries[1][name] = entry
+            if entry[1] == "template":
+                if not entry[3].startswith(env_template.PASSED):
+                    reasons[name] = entry[3]
+                continue  # Never materialise templates for the model's file tools.
             if entry[1] == "text":
                 if data.startswith(_LFS) and len(data) < 1024:
                     reasons[name] = "kept in Git LFS"
@@ -429,7 +438,9 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
             reasons[name] = "it couldn't be written on this computer"
     for name, data in zip(old, git.blobs(e[2] for e in old.values())):
         entries[0][name] = tracker._entry_from_bytes(name, data, before[name][0])
-        if suspects:  # a line that was there before is not the pull request's
+        if suspects and not env_template.is_template(
+            name
+        ):  # a line that was there before is not the pull request's
             lines = set(data.decode("utf-8", "replace").split("\n"))
             for odd in suspects.values():
                 for number in [n for n, line in odd.items() if line in lines]:

@@ -14,6 +14,7 @@ _VERDICTS = {
 }
 _QUOTES = {
     Quote.MOVED.value: "The quote was elsewhere in the file; the app corrected the line.",
+    Quote.APPROXIMATE.value: "**Approximate match only.** Check spacing and syntax in the source.",
     Quote.MISSING.value: "**Quote not found**: the app couldn't find the quoted code in this file.",
     Quote.NONE.value: "**No evidence**: the model quoted no code.",
 }
@@ -64,7 +65,7 @@ def _tally(review: PrReview) -> str:
     return " · ".join(counts) or "none"
 
 
-def _checks(review: PrReview) -> str:
+def checks_summary(review: PrReview) -> str:
     pr = review.pr
     if not pr.checks:
         return "none reported"
@@ -158,7 +159,7 @@ def report(review: PrReview, reviewer: str, challenger: str) -> str:
                 ("Findings", _tally(review)),
                 ("Second model", _second(review, challenger)),
                 ("Security", _security(review)),
-                ("GitHub checks", _checks(review)),
+                ("GitHub checks", checks_summary(review)),
                 ("Coverage", coverage(review)),
                 ("Not done", "Tests were not run on this computer"),
             )
@@ -166,7 +167,11 @@ def report(review: PrReview, reviewer: str, challenger: str) -> str:
     )
     left = [f"{plain(s['path'])} ({s['why']})" for s in review.coverage.get("skipped", [])]
     left += [f"{plain(p)} (partly)" for p in review.coverage.get("partly", [])]
-    left += [f"{plain(p)} (not looked at)" for p in review.coverage.get("unseen", [])]
+    omitted = set(review.coverage.get("omitted", []))
+    left += [
+        f"{plain(p)} (requested but omitted)" if p in omitted else f"{plain(p)} (not looked at)"
+        for p in review.coverage.get("unseen", [])
+    ]
     if left:
         more = f" and {len(left) - 12} more" if len(left) > 12 else ""
         lines.append("Not covered: " + ", ".join(left[:12]) + more)
@@ -190,7 +195,7 @@ def details(review: PrReview, reviewer: str, challenger: str) -> str:
         title = f"**{f.id} · {f.severity} · {verdict_of(f)}** — {plain(f.title)}"
         part = [
             title,
-            f"`{f.where.replace('`', '')}`" + (" (removed code)" if f.side == "before" else ""),
+            _location(f),
         ]
         if f.disputed:
             part.append("**The models disagree about this one.** Look at both sides.")
@@ -221,6 +226,10 @@ def details(review: PrReview, reviewer: str, challenger: str) -> str:
     return "\n\n---\n\n".join(blocks)
 
 
+def _location(f: PrFinding) -> str:
+    return f"`{f.where.replace('`', '')}`" + (" (removed code)" if f.side == "before" else "")
+
+
 def comment(f: PrFinding) -> str:
     """One finding as you would say it to the author."""
     if f.edited:
@@ -230,7 +239,7 @@ def comment(f: PrFinding) -> str:
         return _prose(text, mentions=False)
 
     title = re.sub(r"@(?=\w)", "@\u200b", plain(f.title))
-    parts = [f"**{title}** ({f.severity})", f"`{f.where.replace('`', '')}`"]
+    parts = [f"**{title}** ({f.severity})", _location(f)]
     parts += [said(text) for text in (f.body, f.impact and f"Impact: {f.impact}") if text]
     if f.evidence and f.source != "scan" and f.quote in (Quote.FOUND, Quote.MOVED):
         parts.append(fence(f.evidence))
@@ -246,7 +255,16 @@ def copy_text(review: PrReview, *, credit: bool = True) -> str:
     """The ticked findings as Markdown, naming the commit they are about."""
     chosen = [f for f in review.in_order() if f.ticked]
     lines = [f"Review of `{review.pr.head[:7]}`"]
-    lines += [comment(f) for f in chosen] or ["No findings to raise."]
+    if review.freshness != "current":
+        lines.append("Historical review. The current revision has not been verified.")
+    if gaps := review.gaps():
+        lines.append("Partial review — " + ", ".join(gaps) + ".")
+    if chosen:
+        lines.extend(comment(f) for f in chosen)
+    elif review.suggestion()[0] == "No problems found":
+        lines.append("No findings to raise.")
+    else:
+        lines.append("No findings selected. This review does not establish merge readiness.")
     if credit:
         lines.append("_Prepared with the help of AI models._")
     return "\n\n".join(lines)

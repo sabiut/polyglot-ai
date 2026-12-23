@@ -709,6 +709,38 @@ def matches_project(panel, state):
     return bool(root and panel._tool_registry and state.project_key == panel._context_key(root))
 
 
+def _confirm_extra_round(panel, state):
+    from PyQt6.QtWidgets import QMessageBox
+
+    box = QMessageBox(panel)
+    box.setWindowTitle("Continue after the last review round?")
+    box.setText(
+        f"Round {state.round} finished while checking the other fixes. Sending your answer requires one more review round."
+    )
+    allow = box.addButton("Answer and allow one more round", QMessageBox.ButtonRole.AcceptRole)
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(cancel)
+    box.exec()
+    return box.clickedButton() is allow
+
+
+def _pause_for_blockers(state):
+    state.phase, state.fix_reason = Phase.FIX.value, "findings"
+    state.pause_tree = state.last_tree
+    if state.round >= MAX_ROUNDS:
+        state.waiting_for_user = False
+        state.finish(
+            Stop.ROUND_CAP,
+            "The hard review limit was reached. Start a new loop for the remaining findings.",
+        )
+        return
+    state.phase_started = state.waiting_for_user = True
+    detail = _blocked_detail(state.deferred_blockers)
+    if state.round >= state.config.max_rounds:
+        detail += " Sending your answer will ask permission for one more review round."
+    state.finish(Stop.NEEDS_YOU, detail)
+
+
 def resume_loop(
     panel: "ChatPanel",
     state: LoopState,
@@ -795,12 +827,26 @@ def resume_loop(
     except ImageUnavailable as error:
         panel._add_system_message(str(error))
         return False
+    if answer and state.deferred_blockers and state.round >= state.config.max_rounds:
+        if state.round >= MAX_ROUNDS or not _confirm_extra_round(panel, state):
+            return False
+        if (
+            state is not panel._saved_loop
+            or panel._streaming
+            or panel._workflow_running
+            or not matches_project(panel, state)
+            or not state.waiting_for_user
+        ):
+            return False
+        state.config.max_rounds = state.round + 1
     if skip_scan:
         # For this error only: a later scan that fails some other way asks again.
         state.security["scan_skipped"] = state.security["scan_error"]
     if accept is not None or state.stop == Stop.SECURITY:
         if accept is not None:
             taken = accept_risks(state, *accept)
+            state.deferred_blockers.clear()
+            state.deferred_rulings.clear()
             panel._add_system_message(
                 "**Risk accepted** · " + ", ".join(f"{f.id} {f.title}" for f in taken)
             )
@@ -816,10 +862,17 @@ def resume_loop(
         if left or not state.only_checks_left:
             state.config.max_rounds = max(state.config.max_rounds, min(MAX_ROUNDS, state.round + 1))
     elif state.stop == Stop.DISAGREEMENT:
+        if state.deferred_blockers:
+            choice = "builder" if ruling else "reviewer"
+            state.deferred_rulings.append(
+                f"{state.disputed_id} — the user sided with the {choice}."
+            )
         rule_on_dispute(state, builder_is_right=ruling)
         _, why = decide_after_review(state)
         if why == Stop.DISAGREEMENT:
             state.finish(Stop.DISAGREEMENT)
+        elif state.deferred_blockers:
+            _pause_for_blockers(state)
         elif state.blocking() or (state.needs_checks()):
             state.phase = Phase.FIX.value
             state.fix_reason = "findings" if state.blocking() else "checks"
@@ -1345,6 +1398,7 @@ class ReviewLoop:
                         self.ensure_active()
                     # A new builder pass can invalidate the previous report.
                     state.files = None
+                    state.template_checks = []
                     state.pause_tree = ""
                     stop = await self._build(resuming)
                     resuming = False
@@ -1377,6 +1431,9 @@ class ReviewLoop:
                     else await self.tracker.changes(state.base_tree, tree)
                 )
                 state.files = "" if cumulative.empty else cumulative.summary()
+                state.template_checks = [
+                    f"{name} — {summary}" for name, (_, summary) in cumulative.templates.items()
+                ]
                 first_pass = state.round == 0 or (state.audit and state.round == 1)
                 # The Git baseline can include work from before the audit.
                 # Only changes relative to the audited tree count as fixes.
@@ -1399,6 +1456,12 @@ class ReviewLoop:
                         cumulative.paths,
                         required=state.config.require_functional,
                     )
+                if unchanged and state.deferred_blockers and not state.verification_only:
+                    # A revert can leave nothing to review but still need an answer.
+                    state.pending_tree = ""
+                    _pause_for_blockers(state)
+                    state.pause_tree = tree
+                    return
                 if unchanged and first_pass and not state.verification_only:
                     # The builder did nothing: it was blocked, thinks the
                     # work is done, or needs something from you (its last
@@ -1486,6 +1549,16 @@ class ReviewLoop:
                 await self._save()
                 self.ensure_active()
                 outcome = await self._review(changes, cumulative)
+                if state.deferred_blockers and not state.pending_tree:
+                    # Settle all disputes first. Keep the unanswered question across rulings.
+                    if outcome == ("done", Stop.DISAGREEMENT):
+                        state.finish(
+                            Stop.DISAGREEMENT,
+                            "Resolve the disagreement first. The builder's question will follow.",
+                        )
+                    else:
+                        _pause_for_blockers(state)
+                    return
                 if state.verification_only and state.blocking():
                     state.finish(
                         Stop.VERIFICATION_FAILED,
@@ -1525,6 +1598,27 @@ class ReviewLoop:
         security check gave the builder something to fix first.
         """
         state = self.state
+        from polyglot_ai.core.review import env_template
+
+        # This local gate also runs when optional model security review is disabled.
+        uncertain = [
+            {
+                "file": name,
+                "title": "Environment template needs local inspection",
+                "body": summary,
+                "severity": "critical",
+                "evidence": summary,
+                "suggestion": "Check the values locally. Replace credentials with placeholders. Do not paste values into chat.",
+                "key": f"template:{name}:{mark}",
+            }
+            for name, (mark, summary) in cumulative.templates.items()
+            if not summary.startswith(env_template.PASSED)
+        ]
+        if uncertain and apply_security(state, uncertain, None):
+            state.finish(
+                Stop.SECURITY, "Inspect the flagged environment templates locally before approving."
+            )
+            return True
         stop = await self._security(cumulative)
         if stop is None:
             await self._approved(cumulative)
@@ -1577,6 +1671,16 @@ class ReviewLoop:
                 sum(m.role == "user" and m.task_id == state.store for m in conversation.messages)
                 - 1
             )
+            if state.deferred_blockers and state.answers:
+                # The intervening review may have closed findings or added new objections.
+                reviewer = model_name(panel, state.reviewer_id)
+                text = fix_message(state, reviewer, "findings")
+                if state.deferred_rulings:
+                    text += "\n\nUser rulings for this round:\n" + "\n".join(state.deferred_rulings)
+                conversation.messages.append(Message(role="user", origin="app", content=text))
+                state.deferred_blockers.clear()
+                state.deferred_rulings.clear()
+                answers = len(state.answers) - 1
             if state.answers and answers < len(state.answers):
                 images = loop_images(state, len(state.answers) - 1)
                 conversation.messages.append(
@@ -1668,6 +1772,10 @@ class ReviewLoop:
             state.checks = [{**check, "earlier": True} for check in state.checks]
         verification.assign_ids(state.checks, found)
         state.checks = combine_checks([*state.checks, *found])
+        if state.round and found:
+            state.evidence_verified = False
+            for row in state.requirements:
+                row["prior"] = True
         self.ensure_active()
         statuses = {}
         for msg in new:
@@ -1693,10 +1801,14 @@ class ReviewLoop:
         last = next((m for m in reversed(new) if m.role == "assistant" and m.content), None)
         text = (last.content or "") if last else ""
         if blocked:
+            if any(
+                result == "fixed" and fid in state.ledger and state.ledger[fid].builder_fixed
+                for fid, (result, _) in statuses.items()
+            ) and state.round < min(MAX_ROUNDS, state.config.max_rounds):
+                state.deferred_blockers = blocked
+                return None
             state.waiting_for_user = True
-            return Stop.NEEDS_YOU, _sentence(
-                "The builder couldn't fix " + ", ".join(b.rstrip(" .") for b in blocked)
-            ) + " Send instructions to continue."
+            return Stop.NEEDS_YOU, _blocked_detail(blocked)
         if status == "completed":
             return None  # whatever its last sentence ends with
         if status in ("needs_input", "blocked", "partial", "verification_failed"):
@@ -2028,6 +2140,9 @@ class ReviewLoop:
             logger.warning("review loop: could not collect file changes for report", exc_info=True)
             return
         state.files = "" if changes.empty else changes.summary()
+        state.template_checks = [
+            f"{name} — {summary}" for name, (_, summary) in changes.templates.items()
+        ]
 
     async def _review(self, changes, cumulative):
         """One review round. Returns ``("done", Stop)`` or ``("fix", why)``."""
@@ -2098,6 +2213,22 @@ class ReviewLoop:
         include_cumulative = state.round > 1 and changes.patches != cumulative.patches
         limit = budget // 2 if include_cumulative else budget
         request = review_request(state, changes.render(limit), changes.summary()[:3000], impact)
+        if cumulative.templates:
+            request += (
+                "\nUse the local template validation in the patches as evidence for placeholder "
+                "checks. A passing template is private by design. Do not request raw values. "
+                "Flag ambiguous results for local inspection."
+            )
+        if state.deferred_blockers:
+            ids = ", ".join(
+                row.partition(":")[0]
+                for row in state.deferred_blockers
+                if re.fullmatch(r"F[0-9]+", row.partition(":")[0])
+            )
+            request += (
+                f"\n{ids} await human input. Leave them open. Independently recheck every "
+                "other claimed fix against the latest checks, even when the code is unchanged."
+            )
         if include_cumulative:
             request += (
                 "\nCheck the full result against the original request before approval. Use loop_changes with scope cumulative for omitted patches.\n<changes>\n"
@@ -2553,6 +2684,13 @@ class ReviewLoop:
         chat_queue.settle(panel, send=False)
 
 
+def _blocked_detail(blocked: list[str]) -> str:
+    return (
+        _sentence("The builder couldn't fix " + ", ".join(b.rstrip(" .") for b in blocked))
+        + " Send instructions to continue."
+    )
+
+
 def _sentence(text: str) -> str:
     """``text`` ending as a sentence, whatever the model's own words ended with."""
     text = text.rstrip().rstrip(".").rstrip()
@@ -2613,6 +2751,9 @@ def builder_instruction(panel: "ChatPanel") -> str:
         "pull request during the loop, even if the user asked: the review comes first, and "
         "the user commits after the loop. If the user asked for a commit, say in your "
         "summary that it is left for after the review.\n"
+        "Polyglot validates changed .env.example, .env.sample and .env.template files locally "
+        "during review. Never ask for their raw values or bypass the filter. A protected read "
+        "alone is no reason to pause for placeholder confirmation.\n"
         "Before you change anything: read the whole request and note each thing it asks "
         "for; read the files involved, what depends on them and the tests that cover them; "
         "see how the project already does this kind of thing. Leave alone changes in the "
@@ -2751,6 +2892,20 @@ def combine_checks(checks: list[dict]) -> list[dict]:
                 )
             else:
                 check = dict(check, reverified=True)
+        if previous:
+            outcome = (
+                "not started"
+                if previous.get("runner_missing") or previous.get("sandbox_blocked")
+                else "invalidated"
+                if previous.get("invalidated")
+                else "incomplete"
+                if previous.get("changed_files") or previous.get("empty_suite")
+                else "passed"
+                if previous.get("passed")
+                else "failed"
+            )
+            history = [*previous.get("attempts", []), outcome, *check.get("attempts", [])]
+            check = dict(check, attempts=history[-32:])
         latest.pop(key, None)
         latest[key] = check
     passes = []

@@ -152,7 +152,7 @@ How to check:
 what could make it untrue: a check elsewhere, a caller, a framework default, a test.
 - confirmed: you found the problem in the code yourself.
 - rejected: the code shows the claim is wrong. Quote the exact line or lines that show it, and \
-name their file. A rejection without a quote doesn't count. Also reject a problem that was there \
+name their file. Use the current revision. Removed code alone cannot refute a finding. A rejection without a quote doesn't count. Also reject a problem that was there \
 before the pull request, or that isn't part of what it changes, and say so in the reason.
 - uncertain: you could not settle it. This is a good answer when it is true.
 - Do not add claims of your own.
@@ -291,10 +291,10 @@ def challenge_request(
 # ── Looking up quotes ───────────────────────────────────────────────
 
 
-def locate(quote: str, text: str, line: int | None) -> tuple[int, int] | None:
+def approximate_span(quote: str, text: str, line: int | None) -> tuple[int, int] | None:
     """Where ``quote`` is in ``text``, as (first, last) line, nearest to ``line``.
 
-    Spacing, diff markers and line numbers don't matter. A quote may leave
+    Used only to explain why an exact match failed. Spacing, diff markers and line numbers don't matter. A quote may leave
     lines out with "..."; each part must then be there, in order.
     """
     rows = [_code(row) for row in text.split("\n")]
@@ -341,6 +341,31 @@ def locate(quote: str, text: str, line: int | None) -> tuple[int, int] | None:
     return best
 
 
+def locate(quote: str, text: str, line: int | None) -> tuple[int, int] | None:
+    """Match complete source lines, tolerating only outer indentation and CRLF."""
+    quote = quote.replace("\r\n", "\n").strip()
+    if not quote:
+        return None
+    rows = text.replace("\r\n", "\n").split("\n")
+    parts = quote.split("\n")
+    nearest = None
+    for index, row in enumerate(rows):
+        if row.strip() != parts[0].strip():
+            continue
+        if len(parts) > 1 and "\n".join(rows[index : index + len(parts)]).strip() != quote:
+            continue
+        number = index + 1
+        if nearest is None or (line and abs(number - line) < abs(nearest - line)):
+            nearest = number
+        if not line or number >= line:
+            break
+    if nearest is None or (
+        len(_code(quote)) < _SHORT_QUOTE and not (line and abs(nearest - line) <= _NEAR)
+    ):
+        return None
+    return nearest, nearest + len(parts) - 1
+
+
 def check_quote(finding: PrFinding, snapshot: Snapshot) -> None:
     """Find the finding's quote in the code, and put its line right."""
     if finding.source == "scan":
@@ -352,17 +377,18 @@ def check_quote(finding: PrFinding, snapshot: Snapshot) -> None:
     found = []
     texts = snapshot.after_text(finding.file) or "", snapshot.before_text(finding.file) or ""
     for side, text in zip(("after", "before"), texts):
-        if span := locate(finding.evidence, text, finding.line) if text else None:
+        if span := locate(finding.evidence, text, finding.line):
             near = bool(finding.line and span[0] - 3 <= finding.line <= span[1] + 3)
             found.append((side, span, near))
     if not found:
-        finding.quote = Quote.MISSING.value
+        approximate = any(approximate_span(finding.evidence, text, finding.line) for text in texts)
+        finding.quote = Quote.APPROXIMATE.value if approximate else Quote.MISSING.value
         return
     side, span, near = found[0]
     if len(found) > 1 and not near and found[1][2]:
         # Code that was removed here and still exists elsewhere. Not so when
         # it is all still there: then the model gave the line it used to have.
-        after, before = (_code(text).count(_code(finding.evidence)) for text in texts)
+        after, before = (text.count(finding.evidence) for text in texts)
         if after < before:
             side, span, near = found[1]
     finding.quote = (Quote.FOUND if near else Quote.MOVED).value
@@ -403,16 +429,16 @@ def _same(a: PrFinding, b: PrFinding) -> bool:
         return False
     if a.source == b.source:
         # One model naming a problem in two places means two problems.
-        return (a.line, _code(a.title), _code(a.evidence)) == (
+        return (a.line, _code(a.title), a.evidence) == (
             b.line,
             _code(b.title),
-            _code(b.evidence),
+            b.evidence,
         )
     if a.line and b.line and abs(a.line - b.line) > _NEAR:
         return False
     if fingerprint(a.file, a.title) == fingerprint(b.file, b.title):
         return True
-    one, two = sorted((_code(a.evidence), _code(b.evidence)), key=len)
+    one, two = sorted((a.evidence, b.evidence), key=len)
     both = security.CATEGORY in a.category and security.CATEGORY in b.category
     return both and len(one) >= _SHORT_QUOTE and one in two
 
@@ -445,7 +471,7 @@ def _with_first(first, second):
 
     def keys(item: dict) -> set:
         file = str(item.get("file") or "")
-        quote = _code(_evidence(item.get("evidence")))
+        quote = _evidence(item.get("evidence"))
         return {(file, _code(str(item.get("title") or ""))), *([(file, quote)] if quote else [])}
 
     said = set().union(*(keys(f) for f in second.findings))
@@ -494,12 +520,12 @@ def apply_challenge(findings: list[PrFinding], challenge: Challenge, snapshot: S
         name = item.get("file")
         path = normal_path(name if isinstance(name, str) and name.strip() else finding.file, known)
         near = finding.line if path == finding.file else None
-        texts = (snapshot.after_text(path), snapshot.before_text(path))
-        if not quote or not any(t and locate(quote, t, near) for t in texts):
+        current = snapshot.after_text(path)
+        if not quote or not current or not locate(quote, current, near):
             finding.verdict = Verdict.UNCERTAIN.value
             finding.reason = (
-                "The second model rejected this, but quoted nothing the app could find in the "
-                "code. " + finding.reason
+                "The second model rejected this, but gave no exact quote from the "
+                "current revision. " + finding.reason
             ).strip()
 
 
@@ -551,6 +577,9 @@ class Reviewer:
         self.ensure_active = ensure_active or (lambda: None)
         self.on_status = on_status or (lambda text: None)
         self.opened: set[str] = set()
+        self.before_reads: set[str] = set()
+        self.partial_reads: set[str] = set()
+        self.omitted_reads: set[str] = set()
         #: How much of each diff was given: {path: [(from, to)]}
         self.pages: dict[str, list[tuple[int, int]]] = {}
 
@@ -564,16 +593,40 @@ class Reviewer:
             return f"{path} was not changed."
         return patch
 
-    def _note_pages(self, log: list) -> None:
-        """Which part of which diff was asked for, page by page."""
-        for name, arguments, _said in log:
-            try:
-                args = json.loads(arguments or "{}")
-                path, offset = args.get("path"), args.get("offset", 0)
-            except (ValueError, AttributeError):
-                continue
-            if name == "loop_changes" and isinstance(path, str) and isinstance(offset, int):
-                path = normal_path(path, self.snapshot.changes.paths)
+    def _delivered(self, call, original: str, sent: str | None) -> None:
+        """Credit only text that survived request fitting and compaction."""
+        if call.function_name not in (
+            "file_read",
+            "file_before",
+            "loop_changes",
+        ) or tool_results.failed(original):
+            return
+        try:
+            args = json.loads(call.arguments)
+            name = args.get("path")
+        except (ValueError, TypeError, AttributeError):
+            return
+        if not isinstance(name, str) or not name:
+            return
+        path = normal_path(name, self.snapshot.changes.paths)
+        if sent is None:
+            self.omitted_reads.add(path)
+        elif sent != original:
+            self.partial_reads.add(path)
+        elif call.function_name == "file_read":
+            self.opened.add(path)
+        elif call.function_name == "file_before":
+            if original == self.snapshot.before_text(path):
+                self.before_reads.add(path)
+        else:
+            offset = args.get("offset", 0)
+            patch = self.snapshot.changes.for_path(path)
+            if (
+                patch
+                and type(offset) is int
+                and 0 <= offset < len(patch)
+                and original.startswith(patch[offset : offset + CHANGES_PAGE])
+            ):
                 self.pages.setdefault(path, []).append((offset, offset + CHANGES_PAGE))
 
     def _read_whole(self, path: str) -> bool:
@@ -594,10 +647,7 @@ class Reviewer:
         if name == "file_before":
             text = self.snapshot.before_text(path)
             return text if text is not None else f"{path} was not changed, or did not exist."
-        result = await self._execute(name, arguments)
-        if name == "file_read" and not tool_results.failed(result):
-            self.opened.add(path)
-        return result
+        return await self._execute(name, arguments)
 
     async def _ask(self, model: Model, phase: str, system: str, message: str, **options):
         result = ReviewRound(reply=None, text="")
@@ -615,6 +665,7 @@ class Reviewer:
                 on_status=lambda text: self.on_status(f"{model.name} · {text}"),
                 result=result,
                 own_tools=("file_before",),
+                on_delivery=self._delivered if phase == "review" else None,
                 **options,
             )
         except (ReviewerFailed, ValueError) as error:
@@ -630,7 +681,6 @@ class Reviewer:
             why = str(error).removesuffix(" Resume to retry.")[:300]
             raise ReviewStopped(f"{model.name}'s request failed: {why}") from error
         finally:
-            self._note_pages(result.tool_log)
             # Tokens a failed or stopped request used are still in the report.
             self.review.usage += [
                 {"phase": phase, "model": model.full_id, "in": tin, "out": tout}
@@ -676,13 +726,26 @@ class Reviewer:
         review.summary, review.checked = reply.summary, reply.checked
         skipped = {s["path"] for s in self.snapshot.skipped}
         sent = [p for p in sorted(changes.paths - skipped) if changes.patches.get(p, "") in diff]
-        opened = self.opened | {p for p in self.pages if p in changes.paths and self._read_whole(p)}
-        partly = (self.pages.keys() & changes.paths) - opened - {*sent} - skipped
+        # Reading the head alone cannot account for removed lines in an omitted diff.
+        opened = {p for p in self.pages if p in changes.paths and self._read_whole(p)}
+        seen = set(sent)
+        for change in changes.files:
+            path = change.path
+            if path in skipped:
+                continue
+            after = path in self.opened or change.status == "deleted"
+            before = path in self.before_reads or change.status == "added"
+            if (after and before) or (path in seen and path in self.opened):
+                opened.add(path)
+        read = self.pages.keys() | self.partial_reads | self.opened | self.before_reads
+        partly = (read & changes.paths) - opened - seen - skipped
+        unseen = changes.paths - skipped - {*sent, *opened, *partly}
         review.coverage = {
             "sent": sent,
             "opened": sorted(opened),
             "partly": sorted(partly),
-            "unseen": sorted(changes.paths - skipped - {*sent, *opened, *partly}),
+            "unseen": sorted(unseen),
+            "omitted": sorted(unseen & self.omitted_reads),
             "skipped": self.snapshot.skipped,
             "hidden": self.snapshot.hidden,
         }

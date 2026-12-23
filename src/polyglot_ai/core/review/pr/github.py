@@ -103,13 +103,14 @@ def _checks(rollup) -> list[dict]:
     A rerun replaces the run before it. Two runs of the same name, as when a
     workflow runs for the push and for the pull request, count as the worse.
     """
-    runs: dict[str, dict[str, str]] = {}
+    runs: dict[str, dict[tuple, tuple[str, str]]] = {}
+    priority = ("failed", "running", "passed", "skipped", "cancelled")
 
     def started(item: dict) -> str:
         at = str(item.get("startedAt") or "")
         return "9999" if at.startswith("0001") else at  # it is still to start
 
-    for item in sorted(rollup or [], key=started):
+    for index, item in enumerate(rollup or []):
         name = item.get("name") or item.get("context") or "check"
         if item.get("workflowName"):
             name = f"{item['workflowName']} / {name}"
@@ -126,13 +127,31 @@ def _checks(rollup) -> list[dict]:
                 "NEUTRAL": "skipped",
                 "CANCELLED": "cancelled",
             }.get(item.get("conclusion") or "", "failed")
-        run = re.search(r"/runs/(\d+)", str(item.get("detailsUrl") or ""))
-        runs.setdefault(name, {})[run[1] if run else ""] = result
+        if result == "cancelled" and not item.get("workflowName"):
+            # Only a newer run of the same workflow makes a cancelled one moot.
+            # Elsewhere, a check of the same name may be another provider's.
+            result = "failed"
+        # A workflow run can contain several jobs with the same display name.
+        # Only replace an identifiable check with a strictly later observation.
+        url = str(item.get("detailsUrl") or "")
+        job = re.fullmatch(r"https?://[^/]+/[^/]+/[^/]+/actions/runs/\d+/job/\d+/?", url)
+        at = started(item)
+        group = runs.setdefault(name, {})
+        if at and (item.get("id") or job):
+            key = ("check", item.get("__typename"), item.get("id"), url)
+            if key in group:
+                previous_at, previous_result = group[key]
+                if at < previous_at or (
+                    at == previous_at and priority.index(previous_result) <= priority.index(result)
+                ):
+                    continue
+        else:
+            key = ("unknown", index)
+        group[key] = (at, result)
     found = []
     for name, results in runs.items():
-        # One that was cancelled for a newer run says nothing; alone, it didn't pass.
-        kept = [r for r in results.values() if r != "cancelled"] or ["failed"]
-        worst = next(r for r in ("failed", "running", "passed", "skipped") if r in kept)
+        kept = [r for _, r in results.values() if r != "cancelled"] or ["failed"]
+        worst = next(r for r in priority if r in kept)
         found.append({"name": name, "result": worst})
     return found
 
@@ -224,6 +243,25 @@ def freshness(pr: PullRequest) -> tuple[str, str]:
         if raw.get("state") == "open" and _merge_base(pr, raw["base"]["ref"]) != pr.merge_base:
             return "stale", f"It was updated from `{pr.base}`, so its changes are counted anew."
         state = "merged" if raw.get("merged") else str(raw.get("state"))
+        # CI can be rerun without changing a single commit. Bind the rollup to
+        # the same head and target even if a push lands during the comparison.
+        live = _json(
+            [
+                "pr",
+                "view",
+                str(pr.number),
+                "-R",
+                f"{pr.host}/{pr.owner}/{pr.repo}",
+                "--json",
+                "headRefOid,baseRefName,statusCheckRollup",
+            ]
+        )
+        if live["headRefOid"] != pr.head or live["baseRefName"] != pr.base:
+            return "stale", "The head or target changed while refreshing GitHub checks."
+        rollup = live["statusCheckRollup"]
+        if not isinstance(rollup, list) or not all(isinstance(row, dict) for row in rollup):
+            return "unknown", "GitHub check results were unavailable."
+        pr.checks = _checks(rollup)
         return "current", "" if state == pr.state else f"It has been {state} since."
     except (GitHubError, KeyError, TypeError) as error:
         why = str(error) if isinstance(error, GitHubError) else "GitHub's answer couldn't be read."

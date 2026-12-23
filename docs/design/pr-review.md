@@ -211,13 +211,14 @@ needs a version for pull requests, because `loop_security.request` takes a
 Each finding needs a file, a line, a quote and why it matters. Before anyone
 sees a finding, the app looks for the quote in that file:
 
-- at the head, near the line, ignoring spaces
+- at the head, matching complete lines and preserving spaces inside the quote
 - at the merge base, for removed code
 
 | Result | What happens |
 |---|---|
 | Found near the line | Kept |
 | Found elsewhere in the file | The line is corrected. A quote under 12 characters doesn't count there |
+| Approximate match | Kept for inspection, never automatically ticked or used to reject a finding |
 | Not found | Kept and marked **Quote not found**. Not ticked. |
 | No quote | Asked for once (`evidence_request`), then marked **No evidence** |
 
@@ -242,7 +243,7 @@ replies with one of:
 
 A reason goes with each. "It was there before this pull request", "outside its
 scope" and "already raised by someone" are reasons, not verdicts. A rejection
-without a quote the app can find becomes **Uncertain**.
+without an exact quote from the current head becomes **Uncertain**. A line that only exists at the merge base can support a removal finding but cannot refute a current defect.
 
 The challenger may not add findings. That would need a challenge of its own, and
 the review would never end. If it fails or hits a limit, the review still
@@ -358,7 +359,8 @@ model said. **Edit** changes the text to be copied.
 
 | Situation | Suggestion |
 |---|---|
-| A confirmed critical or high finding | Request changes |
+| Stale or unverified revision | No recommendation |
+| A confirmed critical or high finding with exact evidence or a deterministic scan | Request changes |
 | Other confirmed findings, or an uncertain or disputed high one | Comment |
 | No findings left, complete, and no failed or running GitHub checks | No problems found |
 | Unfinished, files not looked at, or checks failed or running | None: it says why |
@@ -366,7 +368,9 @@ model said. **Edit** changes the text to be copied.
 It never says "approved". GitHub's tests are always their own line: passing
 tests don't make a review pass, and failing ones aren't a finding by themselves.
 
-**Copy review** writes only ticked findings, with the commit they are about. It
+Each freshness check retrieves the CI rollup and verifies its head and target. Refresh at completion, on reopening, before preview and after confirmation. If CI changes during preview, recompute the recommendation and require a new confirmation before copying.
+
+**Copy review** shows the current check counts alongside the Markdown. Stale and unverifiable revisions cannot be copied. An empty selection cannot imply an all-clear when concerns remain. The preview includes only ticked findings, with the commit they are about. It
 says that AI models helped, which the user can remove.
 
 ## 11. Posting to GitHub (phase 3)
@@ -488,7 +492,9 @@ Rules added after the first version was reviewed:
   written to look like one. A new line that was hidden, and that the secret scan
   doesn't report, is named in the report and prevents "No problems found".
 - **Opened means all of it.** A diff is given in pages. A file with only some of
-  its pages read is "partly opened", which is a gap too.
+  its pages read is "partly opened", which is a gap too. Compare the tool outputs with the actual outbound request after fitting history and compaction. Shortened file reads do not establish full coverage. A complete diff already delivered still counts.
+  If a diff was omitted, the reviewer needs both versions of a modified file,
+  the original for a deletion, or the new file for an addition.
 - **Comparing has a time limit.** Past it, a file is compared by the lines that
   occur once. Nothing is left out. Stop works meanwhile.
 - **One title in two places is two findings.** Only the review and the security
@@ -496,5 +502,7 @@ Rules added after the first version was reviewed:
 - **A question about evidence can't lose a finding** that already had some.
 - **A request that is too long ends its own step only.** Claims are sent in
   parts, and the discussion has a size limit.
-- **Two GitHub runs of the same name count as the worse one.** A rerun replaces
-  the run it repeats.
+- **Two GitHub runs of the same name count as the worse one.** A newer result
+  replaces an older one only when the check ID or job URL identifies the same
+  check. A shared workflow run or display name alone is insufficient. A cancelled
+  run is ignored only when the same workflow has another result.

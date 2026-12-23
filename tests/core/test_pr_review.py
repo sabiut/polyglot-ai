@@ -38,6 +38,7 @@ from polyglot_ai.core.review.pr.review import (
     Reviewer,
     ReviewStopped,
     apply_challenge,
+    approximate_span,
     check_quote,
     locate,
     merge,
@@ -337,7 +338,7 @@ TEXT = "a = 1\n\ndef pay(order):\n    charge(order)\n    order.paid = True\n\nch
     ],
 )
 def test_locate(quote, line, expected):
-    assert locate(quote, TEXT, line) == expected
+    assert approximate_span(quote, TEXT, line) == expected
 
 
 def test_quotes_are_checked_against_both_versions(origin, fetch):
@@ -393,7 +394,7 @@ def test_a_rejection_needs_a_quote_the_app_can_find(origin, fetch):
     )
     apply_challenge(findings, reply, copy)
     assert [f.verdict for f in findings] == ["rejected", "uncertain", "rejected", ""]
-    assert "quoted nothing the app could find" in findings[1].reason
+    assert "gave no exact quote" in findings[1].reason
     assert findings[0].disputed and len(findings) == 4
 
 
@@ -411,6 +412,7 @@ def test_parse_challenge():
 def _review(*findings: PrFinding, **options) -> PrReview:
     pr = PullRequest("github.com", "acme", "shop", 7, "u", head="a" * 40)
     options.setdefault("state", State.READY.value)
+    options.setdefault("freshness", "current")
     return PrReview("r", pr, "m", "n", findings=list(findings), **options)
 
 
@@ -516,7 +518,7 @@ def test_the_copy_has_only_what_was_ticked():
     assert "`aaaaaaa`" in text and "AI models" in text
     kept.edited = "In my own words."
     assert "In my own words." in report.copy_text(_review(kept))
-    assert "No findings to raise" in report.copy_text(_review(left))
+    assert "No findings selected" in report.copy_text(_review(left))
 
 
 # ── GitHub's answers ────────────────────────────────────────────────
@@ -539,11 +541,11 @@ def test_links(text, expected):
 
 
 def test_a_rerun_replaces_the_check_before_it():
-    run = {"name": "test", "workflowName": "CI", "status": "COMPLETED"}
+    run = {"name": "test", "workflowName": "CI", "status": "COMPLETED", "id": "check-1"}
     assert github._checks(
         [
-            {**run, "conclusion": "FAILURE"},
-            {**run, "conclusion": "SUCCESS"},
+            {**run, "conclusion": "FAILURE", "startedAt": "2026-01-01T00:00:00Z"},
+            {**run, "conclusion": "SUCCESS", "startedAt": "2026-01-02T00:00:00Z"},
             {"name": "lint", "status": "IN_PROGRESS", "conclusion": ""},
             {"context": "legacy", "state": "ERROR"},
             {"name": "docs", "status": "COMPLETED", "conclusion": "SKIPPED"},
@@ -568,6 +570,11 @@ def _answers(monkeypatch, **changed):
         return base
 
     monkeypatch.setattr(github, "_api", api)
+    monkeypatch.setattr(
+        github,
+        "_json",
+        lambda args: {"headRefOid": "a" * 40, "baseRefName": "main", "statusCheckRollup": []},
+    )
 
 
 @pytest.mark.parametrize(
@@ -636,7 +643,7 @@ def _model(*steps) -> Model:
 
 
 def _work(copy, pr, depth="standard") -> Reviewer:
-    review = PrReview("r", pr, "p:m", "q:n", depth)
+    review = PrReview("r", pr, "p:m", "q:n", depth, freshness="current")
     return Reviewer(review, copy, TOOL_DEFINITIONS, reading(copy.root))
 
 
@@ -1074,11 +1081,278 @@ async def test_a_long_discussion_cant_crowd_out_the_changes(changed, fetch):
 def test_a_quote_with_a_gap_is_looked_up_quickly():
     text = "x = compute(1)\n" * 100_000
     begun = time.monotonic()
-    assert locate("x = compute(1)\n...\nnot there at all", text, 5) is None
-    assert locate("x = compute(1)\n...\nthe very end()", text + "the very end()\n", 5)
+    assert approximate_span("x = compute(1)\n...\nnot there at all", text, 5) is None
+    assert approximate_span("x = compute(1)\n...\nthe very end()", text + "the very end()\n", 5)
     assert time.monotonic() - begun < 5
 
 
 def test_windows_would_write_these_over_another_file():
     assert snapshots._unsafe("auth.py.", windows=True) and snapshots._unsafe("a /b", windows=True)
     assert not snapshots._unsafe("auth.py.", windows=False)
+
+
+@pytest.mark.parametrize("status", ["unknown", "stale", ""])
+def test_former_review_cannot_recommend_current_revision(status):
+    for review in (_review(freshness=status), _review(_f(), freshness=status)):
+        assert not review.suggestion()[0]
+        assert "No findings to raise" not in report.copy_text(review)
+
+
+@pytest.mark.parametrize("quote", [Quote.MISSING, Quote.NONE, Quote.APPROXIMATE])
+def test_model_agreement_alone_cannot_request_changes(quote):
+    review = _review(_f(quote=quote))
+    review.tick_defaults()
+    assert review.suggestion()[0] == "Comment"
+    assert not review.findings[0].ticked
+    assert "No findings to raise" not in report.copy_text(review)
+
+
+def test_literal_spacing_is_checked_for_both_models(origin, fetch):
+    origin.branch()
+    origin.write("app.py", 'def f():\n    return "a b"\n')
+    origin.commit()
+    snapshot = fetch(origin)
+    finding = PrFinding("F1", "high", "app.py", 2, "t", evidence='return "a  b"')
+    check_quote(finding, snapshot)
+    assert locate(finding.evidence, snapshot.after_text("app.py"), 2) is None
+    assert finding.quote == Quote.APPROXIMATE
+    challenge = parse_challenge(
+        _checks({"id": "F1", "verdict": "rejected", "evidence": finding.evidence})
+    )
+    apply_challenge([finding], challenge, snapshot)
+    assert finding.verdict == "uncertain"
+    finding.evidence = 'return "a b"'
+    check_quote(finding, snapshot)
+    assert finding.quote == Quote.FOUND
+
+
+@pytest.mark.parametrize("password, safe", [("changeme", True), ("private-unrecognised", False)])
+def test_pr_template_is_only_a_local_summary(origin, fetch, password, safe):
+    origin.branch()
+    origin.write(".env.example", "DB_PASSWORD=" + password + "\n")
+    origin.commit()
+    snapshot = fetch(origin)
+    patch = snapshot.changes.patches[".env.example"]
+    assert "Local template validation" in patch and password not in patch
+    assert not (snapshot.root / ".env.example").exists()
+    assert bool(snapshot.skipped) != safe
+
+
+def test_legacy_reviews_require_rechecking_old_quote_matches():
+    data = json.loads(_review(_f(ticked=True), _f(verdict="rejected")).to_json())
+    del data["exact_quotes"]
+    review = PrReview.from_json(json.dumps(data))
+    assert review.suggestion()[0] == "Comment"
+    assert not review.findings[0].ticked
+    assert review.findings[1].verdict == "uncertain"
+
+
+@pytest.mark.parametrize(
+    "quote,actual",
+    [
+        ("return 1", "return 100"),
+        ("paid", "unpaid"),
+        ("allow()", "# allow()"),
+        ("x = 1", "x = 1 + 2"),
+        ("x = 1\ny = 2", "x = 1\ny = 20"),
+    ],
+)
+def test_exact_evidence_requires_complete_lines(quote, actual):
+    assert locate(quote, actual, 1) is None
+    assert locate(quote, "   " + quote + "\r\n", 1) == (1, len(quote.splitlines()))
+
+
+@pytest.mark.parametrize("retained", [True, False])
+def test_challenger_cannot_disprove_missing_call_using_the_old_revision(origin, fetch, retained):
+    origin.branch()
+    origin.write(
+        "app.py",
+        "def pay(order):\n" + ("    charge(order)\n" if retained else "") + "    save(order)\n",
+    )
+    origin.commit()
+    review = _review(_f(severity="medium"))
+    finding = review.findings[0]
+    finding.file = "app.py"
+    finding.line = 2
+    reply = parse_challenge(
+        _checks({"id": "F1", "verdict": "rejected", "evidence": "charge(order)"})
+    )
+    apply_challenge([finding], reply, fetch(origin))
+    assert finding.verdict == ("rejected" if retained else "uncertain")
+    assert review.suggestion()[0] == ("No problems found" if retained else "Comment")
+    if not retained:
+        assert "No findings to raise" not in report.copy_text(review)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("diff_fits", [True, False])
+async def test_truncated_file_read_only_counts_when_diff_fully_sent(origin, fetch, diff_fits):
+    content = "a=1\n" * 300_000
+    if diff_fits:
+        origin.write("big.py", content)
+        origin.commit()
+    origin.branch()
+    origin.write("big.py", content + "last = 1\n")
+    origin.commit()
+    model = _model([("file_read", {"path": "big.py"})], _reply())
+    model.budget = 5000
+    work = _work(fetch(origin), origin.pull())
+    await work.read(model)
+    work.review.state = State.READY.value
+    sent = next(
+        m["content"] for m in model.provider.requests[-1]["messages"] if m["role"] == "tool"
+    )
+    assert len(sent) < len(content)
+    assert "big.py" not in work.review.coverage["opened"]
+    assert ("big.py" in work.review.coverage["partly"]) == (not diff_fits)
+    assert ("big.py" in work.review.coverage["sent"]) == diff_fits
+    assert work.review.suggestion()[0] == ("No problems found" if diff_fits else "")
+
+
+def test_same_head_refreshes_ci_and_detects_push_during_refresh(monkeypatch):
+    _answers(monkeypatch)
+    review = _review()
+    pr = review.pr
+    pr.base, pr.merge_base = "main", "b" * 40
+    pr.checks = [{"name": "CI", "result": "passed"}]
+    data = {
+        "headRefOid": pr.head,
+        "baseRefName": "main",
+        "statusCheckRollup": [{"name": "CI", "status": "COMPLETED", "conclusion": "FAILURE"}],
+    }
+    monkeypatch.setattr(github, "_json", lambda args: data)
+    assert github.freshness(pr)[0] == "current"
+    assert pr.count("failed") == 1 and not review.suggestion()[0]
+    data["statusCheckRollup"] = None
+    assert github.freshness(pr)[0] == "unknown"
+    data["headRefOid"] = "c" * 40
+    assert github.freshness(pr)[0] == "stale"
+
+
+def test_hidden_template_is_inspected_without_creating_a_readable_copy(origin, fetch):
+    origin.branch()
+    origin.write(".devcontainer/.env.example", "DB_PASSWORD=private-unrecognised\n")
+    origin.commit()
+    snapshot = fetch(origin)
+    assert "needs inspection" in snapshot.changes.patches[".devcontainer/.env.example"]
+    assert not (snapshot.root / ".devcontainer/.env.example").exists()
+    assert "private-unrecognised" not in str(snapshot.skipped)
+    assert snapshot.skipped
+
+
+def test_saved_coverage_from_before_delivery_tracking_needs_revalidation():
+    data = json.loads(
+        _review(coverage={"opened": ["partial.py", "sent.py"], "sent": ["sent.py"]}).to_json()
+    )
+    del data["review_evidence_version"]
+    review = PrReview.from_json(json.dumps(data))
+    assert review.coverage["partly"] == ["partial.py"]
+    assert review.coverage["opened"] == ["sent.py"]
+    assert not review.suggestion()[0]
+
+
+@pytest.mark.asyncio
+async def test_tool_result_omitted_from_final_request_is_not_coverage(origin, fetch, monkeypatch):
+    from dataclasses import replace
+    from polyglot_ai.core.review import loop_reviewer
+
+    origin.branch()
+    origin.write("big.py", "value = 1\n" * 3000)
+    origin.commit()
+    model = _model([("file_read", {"path": "big.py"})], _reply())
+    model.budget = 5000
+    original = loop_reviewer.compact_request
+
+    def omit_tools(request):
+        fitted = original(request)
+        return replace(fitted, messages=[m for m in fitted.messages if m["role"] == "user"])
+
+    monkeypatch.setattr(loop_reviewer, "compact_request", omit_tools)
+    work = _work(fetch(origin), origin.pull())
+    await work.read(model)
+    work.review.state = State.READY.value
+    assert work.review.coverage["unseen"] == work.review.coverage["omitted"] == ["big.py"]
+    assert not work.review.suggestion()[0]
+    assert "requested but omitted" in report.report(work.review, "primary", "second")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("both", [True, False])
+async def test_unsent_deletions_need_original_file_too(origin, fetch, both):
+    origin.write("big.py", "guard()\n" + "check()\n" * 800 + "save()\n")
+    origin.commit()
+    origin.branch()
+    origin.write("big.py", "save()\n")
+    origin.commit()
+    work = _work(fetch(origin), origin.pull())
+    calls = [("file_read", {"path": "big.py"})]
+    if both:
+        calls.append(("file_before", {"path": "big.py"}))
+    model = _model(calls, _reply())
+    model.budget = 5000
+    await work.read(model)
+    work.review.state = State.READY.value
+    assert not work.review.coverage["sent"]
+    assert ("guard()" in str(model.provider.requests)) == both
+    assert work.review.coverage["opened" if both else "partly"] == ["big.py"]
+    assert work.review.suggestion()[0] == ("No problems found" if both else "")
+
+
+@pytest.mark.parametrize(
+    "urls",
+    [
+        ("https://a.example/check/1", "https://b.example/check/2"),
+        (
+            "https://github.com/a/b/actions/runs/1/job/1",
+            "https://github.com/a/b/actions/runs/1/job/2",
+        ),
+        ("", ""),
+    ],
+)
+def test_independent_checks_with_same_name_retain_failure(urls):
+    runs = [
+        dict(
+            name="Build",
+            status="COMPLETED",
+            conclusion=result,
+            detailsUrl=url,
+            startedAt=f"2026-01-01T0{i}:00:00Z",
+        )
+        for i, (url, result) in enumerate(zip(urls, ["FAILURE", "SUCCESS"]))
+    ]
+    review = _review()
+    review.pr.checks = github._checks(runs)
+    assert review.pr.checks == [{"name": "Build", "result": "failed"}]
+    assert review.suggestion()[0] != "No problems found"
+
+
+@pytest.mark.parametrize("workflow, expected", [("", "failed"), ("CI", "passed")])
+def test_a_cancelled_check_is_only_moot_within_its_workflow(workflow, expected):
+    runs = [
+        dict(
+            name="Build",
+            workflowName=workflow,
+            status="COMPLETED",
+            conclusion=result,
+            detailsUrl=f"https://github.com/a/b/actions/runs/{i}/job/{i}",
+            startedAt=f"2026-01-01T0{i}:00:00Z",
+        )
+        for i, result in enumerate(["CANCELLED", "SUCCESS"])
+    ]
+    assert [check["result"] for check in github._checks(runs)] == [expected]
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_copy_review_labels_removed_lines_only(side):
+    finding = _f(ticked=True, side=side, evidence="check_permission(user)")
+    copied = report.copy_text(_review(finding))
+    assert ("`a.py:1` (removed code)" in copied) == (side == "before")
+    assert "check_permission(user)" in copied
+
+
+def test_saved_head_only_coverage_does_not_prove_deleted_code_was_seen():
+    data = json.loads(_review(_f(ticked=True), coverage={"opened": ["a.py"]}).to_json())
+    data["review_evidence_version"] = 2
+    review = PrReview.from_json(json.dumps(data))
+    assert review.coverage["partly"] == ["a.py"]
+    assert review.findings[0].quote == Quote.FOUND and review.findings[0].ticked

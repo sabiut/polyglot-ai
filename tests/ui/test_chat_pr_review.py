@@ -99,7 +99,13 @@ def asked(monkeypatch):
         answer = True
 
     questions = Questions()
+
+    async def preview(panel, warnings, text):
+        questions.append("Copy this Markdown?" + text)
+        return questions.answer
+
     monkeypatch.setattr(chat_pr_review, "ask", ask)
+    monkeypatch.setattr(chat_pr_review, "confirm_copy", preview)
     return questions
 
 
@@ -182,7 +188,13 @@ async def test_a_review_from_start_to_copy(qtbot, project, pull, asked):  # noqa
     ]
     assert "Send" not in shown and len(asked) == 1 and "acme/shop" in asked[0]
 
+    QApplication.clipboard().setText("untouched")
     _button(panel, "Copy review").click()
+    for _ in range(100):
+        if QApplication.clipboard().text() != "untouched":
+            break
+        await asyncio.sleep(0.01)
+    assert "Copy this Markdown?" in asked[-1]
     text = QApplication.clipboard().text()
     assert "Never charged" in text and "Wrong name" not in text and pull.head[:7] in text
     # Nothing is left of the private copy.
@@ -323,7 +335,13 @@ async def test_your_own_wording_is_what_is_copied(qtbot, project, pull, asked): 
     dialog = text.parent()
     next(b for b in dialog.findChildren(QPushButton) if "Save" in b.text()).click()
     assert _ticks(panel)["F1"]  # worth rewording is worth raising
+    QApplication.clipboard().setText("untouched")
     _button(panel, "Copy review").click()
+    for _ in range(100):
+        if QApplication.clipboard().text() != "untouched":
+            break
+        await asyncio.sleep(0.01)
+    assert "Copy this Markdown?" in asked[-1]
     copied = QApplication.clipboard().text()
     assert "Could you charge first?" in copied and "Never charged" not in copied
 
@@ -350,7 +368,7 @@ async def test_a_review_is_kept_and_shown_again(qtbot, project, pull, asked, db,
     for _ in range(20):
         await asyncio.sleep(0.01)
     shown = _shown(panel)
-    assert "Suggested: request changes" in shown and "This review is out of date" in shown
+    assert "Suggested:" not in shown and "Out of date" in shown
     assert PrReview.from_json(await db.get_pr_review(conv_id)).freshness == "stale"
 
     await db.delete_conversation(conv_id)
@@ -420,3 +438,78 @@ def test_a_command_that_isnt_understood_explains_itself(qtbot, project):  # noqa
     panel, *_ = _chat(qtbot, project)
     assert handle_slash_command(panel, "/pr nonsense here")
     assert "/pr 142" in _shown(panel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["unknown", "stale", "push_during_preview", "cancel", "unselected"]
+)
+async def test_copy_does_not_publish_misleading_review(
+    qtbot,
+    project,  # noqa: F811
+    pull,
+    asked,
+    monkeypatch,
+    case,
+):
+    panel, *_ = _chat(
+        qtbot, project, [_reply(*FINDINGS)], [_opinion(F1="uncertain", F2="uncertain")]
+    )
+    await _run(panel)
+    review = PrReview("id", pull, "m", state=State.READY.value, freshness="current")
+    if case == "unselected":
+        from polyglot_ai.core.review.pr.models import PrFinding
+
+        review.findings = [PrFinding("F1", "high", "app.py", 2, "problem")]
+    statuses = iter(
+        ["current", "stale"]
+        if case == "push_during_preview"
+        else [case if case in ("unknown", "stale") else "current"]
+    )
+    monkeypatch.setattr(github, "freshness", lambda pr: (next(statuses), "changed"))
+    asked.answer = case != "cancel"
+    QApplication.clipboard().setText("untouched")
+    await chat_pr_review.copy(panel, review)
+    assert QApplication.clipboard().text() == "untouched"
+    assert len(asked) == (2 if case in ("push_during_preview", "cancel") else 1)
+
+
+@pytest.mark.asyncio
+async def test_copy_preview_shows_all_literal_text_and_accepts_only_explicitly(qtbot):
+    from PyQt6.QtWidgets import QDialog, QWidget
+
+    panel = QWidget()
+    qtbot.addWidget(panel)
+    text = "<b>line one</b>\n" + "a  b\n" * 200
+    task = asyncio.create_task(chat_pr_review.confirm_copy(panel, ["Partial review"], text))
+    await asyncio.sleep(0)
+    preview = panel.findChild(QPlainTextEdit, "prCopyPreview")
+    assert preview.isReadOnly() and preview.toPlainText() == text
+    panel.findChild(QDialog).reject()
+    assert not await task
+
+
+@pytest.mark.asyncio
+async def test_ci_changes_require_a_new_preview(qtbot, project, pull, asked, monkeypatch):  # noqa: F811
+    from polyglot_ai.core.review.pr.models import PrFinding
+
+    panel, *_ = _chat(qtbot, project)
+    review = PrReview("id", pull, "m", state=State.READY.value, freshness="current")
+    review.findings = [PrFinding("F1", "medium", "app.py", 2, "problem", ticked=True)]
+    results = iter(["passed", "failed"])
+    previews = []
+
+    def refresh(pr):
+        pr.checks = [{"name": "CI", "result": next(results)}]
+        return "current", ""
+
+    async def preview(panel, warnings, text):
+        previews.append(warnings)
+        return len(previews) == 1
+
+    monkeypatch.setattr(github, "freshness", refresh)
+    monkeypatch.setattr(chat_pr_review, "confirm_copy", preview)
+    QApplication.clipboard().setText("untouched")
+    await chat_pr_review.copy(panel, review)
+    assert len(previews) == 2 and "1 failed" in previews[1][0]
+    assert QApplication.clipboard().text() == "untouched"

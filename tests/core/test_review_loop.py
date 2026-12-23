@@ -1716,3 +1716,22 @@ def test_disagreement_preserves_quoted_evidence_and_contains_nested_fences():
     assert f"Builder:\n\n~~~~~text\n{dispute}\n~~~~~" in text
     assert "Reviewer: Compare 'a\tb' with 'a b'." in text
     assert "sample-private-token" not in text
+
+
+@pytest.mark.parametrize("recheck", [[], [dict(REQUIREMENTS[1], status="unverified")]])
+def test_deferred_requirement_needs_explicit_resolution_after_resume(recheck):
+    state = _state(max_rounds=6)
+    _apply(state, findings=[_finding()], requirements=[REQUIREMENTS[1]])
+    state.deferred_blockers = apply_builder(
+        state, {"F1": ("fixed", "ok"), "F2": ("not fixed", "Which docs?")}
+    )
+    _apply(state, previous=[{"id": "F1", "status": "fixed"}])
+    state = LoopState.from_json(state.to_json())
+    state.answers.append("Update README")
+    state.deferred_blockers.clear()
+    _apply(state, verdict="approve", requirements=recheck)
+    assert state.ledger["F2"].status == "open"
+    assert decide_after_review(state) == ("fix", "findings")
+    _apply(state, verdict="approve", requirements=[dict(REQUIREMENTS[1], status="met")])
+    assert state.ledger["F2"].status == "fixed"
+    assert decide_after_review(state) == ("done", Stop.APPROVED)

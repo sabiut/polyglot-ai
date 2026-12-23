@@ -3092,7 +3092,13 @@ async def test_a_finding_the_builder_cannot_fix_pauses_with_what_it_did_fix(
             _say(f"F1: fixed — capped at 5\nF2: not fixed — {reason}\nSTATUS: blocked"),
         ],
     )
-    reviewer = _Model("openai_oauth", [_verdict(findings=[FINDING, second])])
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(findings=[FINDING, second]),
+            _verdict(previous=[{"id": "F1", "status": "fixed"}, {"id": "F2", "status": "fixed"}]),
+        ],
+    )
     panel = _panel(qtbot, project, builder, reviewer)
 
     state = await _run(panel)
@@ -3102,9 +3108,11 @@ async def test_a_finding_the_builder_cannot_fix_pauses_with_what_it_did_fix(
         f"The builder couldn't fix F2: {said} Send instructions to continue."
     )
     shown = "\n".join(_texts(panel))
-    # Open until reviewed, but the report says what the builder has done.
-    assert "Findings: 2 open" in shown
-    assert "The builder reports F1 fixed. It stays open until the reviewer has checked." in shown
+    assert "Findings: 1 fixed, 1 open" in shown
+    assert "F2 await human input" in reviewer.requests[1]["messages"][0]["content"]
+    assert state.ledger["F1"].status == "fixed"
+    assert state.ledger["F2"].status == "open"
+    assert state.round == 2 and not state.converged
     assert ".." not in state.stop_detail
 
 
@@ -5301,7 +5309,7 @@ def test_legacy_check_without_targets_requires_exact_rerun():
     new = _coverage_check("ruff check .")
     assert chat_review_loop.combine_checks([old, new]) == [old, new]
     exact = _coverage_check("ruff check backend")
-    assert chat_review_loop.combine_checks([old, exact]) == [exact]
+    assert chat_review_loop.combine_checks([old, exact]) == [dict(exact, attempts=["failed"])]
 
 
 def test_coverage_metadata_does_not_store_unredacted_arguments():
@@ -6781,3 +6789,197 @@ async def test_copy_disagreement_and_send_latest_reason_after_user_ruling(qtbot,
     await asyncio.wait_for(panel._workflow_task, timeout=20)
     assert json.dumps(note, ensure_ascii=False) in builder.requests[3]["messages"][-1]["content"]
     assert state.stop == Stop.APPROVED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value, stop",
+    [
+        ("change-me", Stop.APPROVED),
+        ("unique-unknown-pass", Stop.SECURITY),
+        ("sk-abc123DEF456ghi789JKL012mno345PQR", Stop.SECURITY),
+    ],
+)
+@pytest.mark.parametrize("parent", ["", ".devcontainer", ".docker", ".github"])
+async def test_template_values_never_reach_reviewer_or_report(qtbot, project, value, stop, parent):
+    (project / parent).mkdir(exist_ok=True)
+    (project / parent / ".env.example").write_text(
+        f"POSTGRES_PASSWORD={value}\nFRONTEND_PORT=3002\n"
+    )
+    builder = _Model("claude_oauth", [_say("Ready for review.")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer, from_commit=True)
+    state = await _run(panel, "Verify merge readiness")
+    assert state.stop == stop
+    sent = reviewer.requests[0]["messages"][0]["content"]
+    assert "Local template validation" in sent
+    assert value not in sent + state.to_json() + "\n".join(_texts(panel))
+    if stop == Stop.SECURITY:
+        assert "Merge readiness · Blocked" in "\n".join(_texts(panel))
+        assert state.can_accept_risk
+
+
+def test_failed_smoke_retry_keeps_history_without_reusing_failed_output():
+    from polyglot_ai.core.review.loop import report
+
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="Verify merge readiness", round=1)
+    state.waiting_for_user = True
+    state.requirements = [{"text": "Ready?", "status": "unverified", "note": "Smoke failed"}]
+    command = "python3 scripts/smoke_test.py"
+    state.checks = chat_review_loop.combine_checks(
+        [
+            {
+                "command": command,
+                "passed": False,
+                "output": "private earlier output",
+                "check_id": 1,
+            },
+            {"command": command, "passed": True, "check_id": 1},
+        ]
+    )
+    state.finish(Stop.NEEDS_YOU)
+    text = report(LoopState.from_json(state.to_json()), {})
+    assert "C1 " + command + " → failed → passed" in text
+    assert text.count("Smoke failed") == 1
+    assert "Earlier reviewer assessment" in text and "Merge readiness · Blocked" in text
+    assert "private earlier output" not in text
+
+
+@pytest.mark.asyncio
+async def test_recheck_smoke_without_an_edit_before_template_question(qtbot, project, monkeypatch):
+    command = "python3 scripts/smoke_test.py"
+    outputs = iter(["failed assertion\n[exit code: 1]", "PASS runtime\nPASS functional"])
+    template = dict(FINDING, file=".env.example", title="Inspect template", category="security")
+    smoke = dict(FINDING, file="scripts/smoke_test.py", title="Smoke failed")
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, command),
+            _say("Ready for review."),
+            _run_command(3, command),
+            _say(
+                "F1: not fixed — inspect locally.\nF2: fixed — retry passed.\nSTATUS: needs_input"
+            ),
+        ],
+        [
+            _verdict(findings=[template, smoke]),
+            _verdict(previous=[{"id": "F2", "status": "fixed"}]),
+        ],
+        lambda cmd: next(outputs),
+        security="auto",
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and state.round == 2
+    assert state.ledger["F2"].status == "fixed" and state.ledger["F1"].status == "open"
+    assert "Earlier attempts, oldest first: failed" in str(reviewer.requests[-1]["messages"])
+    text = chat_review_loop.report(state, {})
+    assert "Level 4" in text and "Merge readiness · Blocked" in text
+    assert "Security verification · Needs attention" in text
+    assert "failed → passed" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("builder_right", [False, True])
+async def test_mixed_disagreement_and_answer_survive_reload_at_cap(
+    qtbot, project, monkeypatch, builder_right
+):
+    rows = [
+        dict(FINDING, title=title, line=i) for i, title in enumerate(["one", "two", "three"], 1)
+    ]
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = forever\n"),
+            _say("Done."),
+            _write(2, "src/upload.py", "retries = 5\n"),
+            _say(
+                "F1: fixed — capped\nF2: not fixed — need input\nF3: disputed — caller limits it\nSTATUS: blocked"
+            ),
+            _write(3, "src/upload.py", "retries = 3\n"),
+            _say("F2: fixed — adjusted\nF3: fixed — capped"),
+        ],
+    )
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(findings=rows),
+            _verdict(
+                previous=[
+                    dict(id="F1", status="fixed"),
+                    dict(id="F2", status="open"),
+                    dict(id="F3", status="open", note="still broken in worker"),
+                ]
+            ),
+            _verdict(
+                "approve", previous=[dict(id="F2", status="fixed"), dict(id="F3", status="fixed")]
+            ),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=2)
+    state = await _run(panel)
+    assert state.stop == Stop.DISAGREEMENT and state.disputed_id == "F3"
+    assert state.ledger["F1"].status == "fixed" and state.deferred_blockers
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    assert chat_review_loop.resume_loop(panel, state, ruling=builder_right)
+    await panel._workflow_task
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user
+    assert "F2" in state.stop_detail and "one more review round" in state.stop_detail
+    assert len(builder.requests) == 4
+    monkeypatch.setattr(chat_review_loop, "_confirm_extra_round", lambda *_: False)
+    assert not chat_review_loop.resume_loop(panel, state, answer="Try three retries")
+    assert not state.answers and state.config.max_rounds == 2
+    monkeypatch.setattr(chat_review_loop, "_confirm_extra_round", lambda *_: True)
+    assert chat_review_loop.resume_loop(panel, state, answer="Try three retries")
+    await panel._workflow_task
+    assert state.stop == Stop.APPROVED and state.round == state.config.max_rounds == 3
+    messages = str(builder.requests[4]["messages"])
+    assert "Try three retries" in messages
+    assert ("sided with the builder" if builder_right else "sided with the reviewer") in messages
+    assert ("still broken in worker" in messages) == (not builder_right)
+    assert not state.deferred_blockers
+
+
+def test_mixed_review_never_offers_an_eleventh_round():
+    state = LoopState(config=chat_review_loop.LoopConfig(max_rounds=10), task="Review", round=10)
+    state.deferred_blockers = ["F2: needs input"]
+    chat_review_loop._pause_for_blockers(state)
+    assert state.stop == Stop.ROUND_CAP and not state.waiting_for_user
+
+
+@pytest.mark.asyncio
+async def test_revert_to_baseline_preserves_builder_question(qtbot, project):
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = forever\n"),
+            _say("Done."),
+            _write(2, "src/upload.py", "retries = 0\n"),
+            _say("F1: fixed — reverted\nF2: not fixed — need input\nSTATUS: blocked"),
+            _write(3, "src/upload.py", "retries = 3\n"),
+            _say("F1: fixed — bounded\nF2: fixed — configured"),
+        ],
+    )
+    second = dict(FINDING, title="Missing configuration", line=2)
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(findings=[FINDING, second]),
+            _verdict(
+                "approve", previous=[dict(id="F1", status="fixed"), dict(id="F2", status="fixed")]
+            ),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=4)
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user
+    assert "F2: need input" in state.stop_detail
+    assert state.pause_tree == state.base_tree and not state.pending_tree
+    assert state.stop in chat_review_loop.RESUMABLE
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    assert chat_review_loop.resume_loop(panel, state, answer="Use three retries")
+    await panel._workflow_task
+    assert "Use three retries" in str(builder.requests[4]["messages"])
+    assert state.stop == Stop.APPROVED and not state.deferred_blockers

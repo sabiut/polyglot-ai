@@ -149,6 +149,7 @@ async def run_review(
     images: list | None = None,
     parse: Callable[[str], object | None] = parse_review,
     own_tools: tuple[str, ...] = (),
+    on_delivery: Callable[[ToolCall, str, str | None], None] | None = None,
 ) -> ReviewRound:
     """Run one review round to its verdict.
 
@@ -175,6 +176,7 @@ async def run_review(
         )
     messages: list[dict] = [first]
     result = result if result is not None else ReviewRound(reply=None, text="")
+    pending: list[tuple[ToolCall, str]] = []
     rounds = 0
     asked_for_json = False
     first: ReviewReply | None = None  # the verdict a follow-up question was asked about
@@ -191,6 +193,17 @@ async def run_review(
         )
         if ensure_active:
             ensure_active()
+        if pending and on_delivery:
+            # Match only the latest tool exchange. Providers can reuse IDs in later turns.
+            delivered = {}
+            for message in reversed(fitted.messages):
+                if message.get("role") == "assistant":
+                    break
+                if message.get("role") == "tool":
+                    delivered[message.get("tool_call_id")] = message.get("content")
+            for call, original in pending:
+                on_delivery(call, original, delivered.get(call.id))
+            pending.clear()
         tin = usage.get("prompt_tokens") or 0
         tout = usage.get("completion_tokens") or 0
         result.requests.append((tin, tout))
@@ -208,6 +221,8 @@ async def run_review(
                 if on_status:
                     on_status(_status(call))
                 output = await _run_tool(call, allowed, execute, loop_changes)
+                if on_delivery:
+                    pending.append((call, output))
                 result.tool_log.append(
                     (call.function_name, call.arguments, output.split("\n", 1)[0][:160])
                 )

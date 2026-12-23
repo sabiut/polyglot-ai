@@ -37,6 +37,7 @@ class Quote(StrEnum):
 
     FOUND = "found"
     MOVED = "moved"  # elsewhere in the file: the line was corrected
+    APPROXIMATE = "approximate"
     MISSING = "missing"
     NONE = "none"
     SCAN = "scan"  # the app's own secret scan, which shows no value
@@ -116,6 +117,12 @@ class PrFinding:
         )
 
     @property
+    def verified(self) -> bool:
+        return self.quote in (Quote.FOUND, Quote.MOVED) or (
+            self.source == "scan" and self.quote == Quote.SCAN
+        )
+
+    @property
     def grave(self) -> bool:
         return self.severity in (Severity.CRITICAL.value, Severity.HIGH.value)
 
@@ -156,7 +163,7 @@ class PrReview:
     freshness_note: str = ""
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self))
+        return json.dumps({**asdict(self), "exact_quotes": True, "review_evidence_version": 3})
 
     @classmethod
     def from_json(cls, raw: str) -> PrReview:
@@ -168,9 +175,26 @@ class PrReview:
             names = {f.name for f in fields(kind)}
             return {name: value for name, value in values.items() if name in names}
 
+        version = data.get("review_evidence_version")
+        legacy = data.get("exact_quotes") is not True or version not in (2, 3)
         data = known(cls, data)
         data["pr"] = PullRequest(**known(PullRequest, data["pr"]))
         data["findings"] = [PrFinding(**known(PrFinding, f)) for f in data.get("findings", [])]
+        if legacy or version != 3:
+            coverage = data.get("coverage", {})
+            uncertain = set(coverage.get("opened", [])) - set(coverage.get("sent", []))
+            if uncertain:
+                coverage["partly"] = sorted(set(coverage.get("partly", [])) | uncertain)
+                coverage["opened"] = sorted(set(coverage["opened"]) - uncertain)
+        if legacy:
+            # The private copy is gone. Older matches could be substrings or deleted counter-evidence.
+            for finding in data["findings"]:
+                if finding.quote in (Quote.FOUND, Quote.MOVED):
+                    finding.quote = Quote.APPROXIMATE.value
+                    finding.ticked = False
+                if finding.verdict == Verdict.REJECTED:
+                    finding.verdict = Verdict.UNCERTAIN.value
+                    finding.reason = "Review again to verify the earlier counter-evidence."
         return cls(**data)
 
     def in_order(self) -> list[PrFinding]:
@@ -183,7 +207,7 @@ class PrReview:
             f.ticked = (
                 f.confirmed
                 and not f.raised
-                and f.quote not in (Quote.MISSING, Quote.NONE)
+                and f.verified
                 and f.severity not in (Severity.LOW.value, Severity.INFO.value)
             )
 
@@ -216,10 +240,16 @@ class PrReview:
         """``(suggestion, why)`` by fixed rules: text in the pull request can't sway them."""
         if self.state != State.READY:
             return "", "The review isn't finished."
-        grave = [f for f in self.findings if f.confirmed and f.grave]
+        if self.freshness == "stale":
+            return "", "This revision is out of date. Review again."
+        if self.freshness != "current":
+            return "", "The current revision could not be verified."
+        grave = [f for f in self.findings if f.confirmed and f.verified and f.grave]
         if grave:
             return "Request changes", f"{_count(grave, 'confirmed serious finding')}"
         rest = [f for f in self.findings if f.verdict != Verdict.REJECTED or f.disputed]
+        if any(f.grave and not f.verified for f in rest):
+            return "Comment", "Check the unverified evidence before requesting changes."
         if rest:
             return "Comment", f"{_count(rest, 'finding')} to look at"
         if gaps := self.gaps():

@@ -769,3 +769,79 @@ def test_a_long_lock_file_is_still_compared_in_detail():
         new[i * 5 + 2] = f'"hash": "new{i}"\n'
     patch = list(_unified(old, new, "a", "b", 0, lambda: None))
     assert sum(line[0] in "+-" for line in patch) == 2 + 2 * 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [".env.example", ".env.sample", ".env.template"])
+async def test_only_private_template_summary_is_stored(repo, tmp_path, name):
+    tracker = await _tracker(repo, tmp_path)
+    before = await tracker.snapshot()
+    path = repo / name
+    path.write_text('DJANGO_SECRET_KEY="replace-me"\nDB_HOST=db\nPORT=8000\n')
+    safe = await tracker.snapshot()
+    changes = await tracker.changes(before, safe)
+    assert "validation passed" in changes.patches[name]
+    assert "placeholders 1, ordinary settings 2" in changes.patches[name]
+    path.write_text("DJANGO_SECRET_KEY=never-send-this\n")
+    unsafe = await tracker.snapshot()
+    changes = await tracker.changes(safe, unsafe)
+    assert "needs inspection" in changes.patches[name]
+    assert "never-send-this" not in changes.render(5000)
+    assert all(
+        b"never-send-this" not in file.read_bytes()
+        for file in tracker.store.iterdir()
+        if file.is_file()
+    )
+    path.write_text("DJANGO_SECRET_KEY=another-unknown\n")
+    assert await tracker.snapshot() != unsafe
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b"no equals",
+        b"PORT=123\nPORT=123",
+        b"SECRET=1234",
+        b"DB_PASSWORD=$(something)",
+        b"\xff",
+        b"DEBUG=1\x00",
+        b"# API_KEY=sk-abc123DEF456ghi789JKL012mno345PQR\nPORT=80",
+    ],
+)
+def test_ambiguous_template_needs_inspection(bad):
+    from polyglot_ai.core.review import env_template
+
+    assert env_template.validate(bad).startswith(env_template.CHECK)
+
+
+@pytest.mark.asyncio
+async def test_unsafe_hidden_template_path_requires_inspection_without_following(repo, tmp_path):
+    tracker = await _tracker(repo, tmp_path)
+    before = await tracker.snapshot()
+    target = tmp_path / "private"
+    target.write_text("DB_PASSWORD=private-value\n")
+    folder = repo / ".devcontainer"
+    folder.mkdir()
+    (folder / ".env.example").symlink_to(target)
+    changes = await tracker.changes(before, await tracker.snapshot())
+    assert "needs inspection" in changes.patches[".devcontainer/.env.example"]
+    assert "private-value" not in changes.render(2000)
+
+
+@pytest.mark.asyncio
+async def test_template_link_retarget_changes_private_risk_identity(repo, tmp_path):
+    tracker = await _tracker(repo, tmp_path)
+    base = await tracker.snapshot()
+    link = repo / ".env.example"
+    link.symlink_to(tmp_path / "private-a")
+    first = await tracker.snapshot()
+    assert first == await tracker.snapshot()
+    link.unlink()
+    link.symlink_to(tmp_path / "private-b")
+    second = await tracker.snapshot()
+    assert not (await tracker.changes(first, second)).empty
+    old = await tracker.changes(base, first)
+    new = await tracker.changes(base, second)
+    assert old.templates[link.name][0] != new.templates[link.name][0]
+    assert "private-b" not in new.render(2000)
+    assert "needs inspection" in new.render(2000)
