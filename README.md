@@ -2,6 +2,8 @@
 
 Polyglot AI is a Linux desktop AI coding app where two models work on a task together. One builds, the other reviews, and the first fixes what the reviewer finds. They take turns until the reviewer approves, or the loop stops and tells you why.
 
+Before a loop is approved, a [security check](wiki/Chat.md#security-check) looks for leaked keys and, when the changes touch areas like login or queries, asks the reviewer to look for security problems.
+
 Choose the builder and reviewer from OpenAI, Claude, Gemini and DeepSeek. You can also switch models mid-conversation, and inspect the AWS resources your code runs on without leaving the project.
 
 [Install](#install) · [Review loop](wiki/Chat.md#review-loop) · [Connect and switch providers](#connect-and-switch-ai-providers) · [Explore AWS](#aws-panel) · [User guide](https://sabiut.github.io/polyglot-ai/) · [Releases](https://github.com/sabiut/polyglot-ai/releases)

@@ -70,9 +70,10 @@ BuildArch:      x86_64
 Polyglot AI is a Linux desktop app where two AI models work on a task
 together. One builds, the other reviews, and the first fixes what the
 reviewer finds, until the reviewer approves or the loop stops and says
-why. It supports OpenAI, Anthropic Claude, Google Gemini and DeepSeek,
-and includes a code editor, file explorer, chat panel, review tools and
-terminal.
+why. A security check looks for leaked keys and risky changes before
+approval. It supports OpenAI, Anthropic Claude, Google Gemini and
+DeepSeek, and includes a code editor, file explorer, chat panel, review
+tools and terminal.
 
 %install
 mkdir -p %{buildroot}/opt/polyglot-ai

@@ -11,7 +11,8 @@
       Polyglot AI is a Linux desktop app where two AI models work on a task
       together. One builds, the other reviews, and the first fixes what the
       reviewer finds, until the reviewer approves or the loop stops and says
-      why.
+      why. A security check looks for leaked keys and risky changes before
+      approval.
     </p>
     <p>
       It supports OpenAI, Anthropic Claude, Google Gemini and DeepSeek, and
