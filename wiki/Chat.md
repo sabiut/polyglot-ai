@@ -338,11 +338,15 @@ and press Enter: it waits above the message box, where you can **Edit** or
 | What is running | When the message is read |
 |---|---|
 | A reply without tools | As soon as the reply ends, as your next message |
-| An Agent run, or any reply that uses tools | After the tools it has already asked for finish. The AI takes it into account and carries on |
+| An Agent run, or any reply that uses tools | After the current tool finishes. Pending changes wait for the AI to read your message and reconsider them |
 | A workflow | The same, in the step that is running |
 | A review loop | By the builder, at its next step. The reviewer then checks the work against it too |
 
-- While the AI waits for your approval, answer the approval card first.
+- A follow-up cannot undo a tool that has already started. Project inspection
+  can continue while your message waits. Pending writes, shell commands and
+  external tool calls must be requested again after the AI reads your message.
+- If a message arrives while an approval card is open, even an approved
+  action waits for the AI to reconsider it.
 - A message sent while the reviewer is reading waits for the builder's next
   turn, and is read before the builder changes anything. If the loop ends
   first, the message returns to the message box.
@@ -541,11 +545,17 @@ From 0.18.37 a run is not stopped just because it is long:
   interval if needed. A progress check never raises your limit.
 - **Repeats.** Chat ignores common timing and retry counters when comparing
   command output. After three equivalent rounds it asks the AI to change
-  approach. After five it pauses.
+  approach. After five it pauses. The reminder is separate from the
+  command output, so an exit code or sandbox refusal remains intact.
+- **Tool results.** Chat saves execution status and exit codes alongside new
+  tool results. Older messages without status information still use the
+  text of the result.
 
 A pause shows a note and a **Continue** button, which starts a fresh run
 from where it stopped. You can also just type a new message instead.
 **Stop** works at any point during a run.
+
+Only the latest pause can be continued. Sending a message or starting another run turns off earlier **Continue** buttons. Continuing needs the same project and model as the paused run; if either has changed, the note says which one to switch back to.
 
 **Checking the work (Agent mode).** When an Agent run that used tools
 ends, the AI is asked once to check its work against your request. If
@@ -554,7 +564,7 @@ carries on; otherwise it says in a line that it's finished and how it
 checked. It is not asked when its reply ended with a question for you,
 or inside a workflow. The check is part of the conversation but isn't
 shown. It costs one more request per run; turn it off with **Settings →
-AI → Check the work before finishing**.
+AI → Check the work before finishing**. A message you sent in the meantime is read before this check. The check is skipped when the reply ends with a question or a `STATUS:` line saying the work is completed, blocked or needs your input.
 
 A long run does not stop when it outgrows the model's input limit: the
 earlier steps are shortened or left out to make room (see
@@ -1212,18 +1222,30 @@ The report separates the reviewer's verdict from observed checks. Each level des
 | 2 · Checks passed | Recorded checks passed on the final files. |
 | 3 · Runtime verified | The loop also observed healthy services or a runtime assertion. |
 | 4 · Functionally verified | Workflow checks passed, and runtime checks too if the plan includes them. Look for any specific steps still unverified. |
-| 5 · Fully validated | The reviewer approved, all planned steps passed, requirement references were checked and a separate test run reported a positive test count. This covers the plan only. |
+| 5 · Fully validated | The reviewer approved, all planned steps passed, requirement references were checked, a separate test run reported a positive test count and no evidence warnings remain. This covers the plan only. |
 
 The exit code decides whether a check passed. The loop reads tool output to decide which planned steps it proves, so a successful smoke test with output it doesn't recognize still passes but proves no step. An explicit zero-test result, including Django's `Ran 0 tests`, leaves a check outstanding even when the command exits successfully. Run pytest against the workflow directly, for example `pytest tests/e2e`. Exclusion paths, option values and mixed unit and workflow targets cannot prove a workflow from a combined count.
 
 A Compose status check provides runtime evidence only. Every returned service needs a healthy, running status and a Compose working-directory label pointing inside the project. If the status check cannot confirm this, a passing browser test cannot satisfy the runtime step. Rerun the status check after the stack recovers. Ordinary project checks remain independent. A builder's description of a successful run cannot satisfy a step. Examples include `docker compose config -q`, `docker compose ps --format json` with running, healthy services, `python manage.py migrate --check`, `pytest tests/e2e` and `npx playwright test` with a positive passed count. A project harness such as `python scripts/smoke_test.py` can report a separate `PASS runtime`, `PASS functional`, `PASS browser` or `PASS persistence` line after each corresponding assertion succeeds. For deletion tests, confirm that the list loaded successfully before checking that the deleted item disappeared. For persistence, read the same record after a test restart. The reliability of these results depends on what the tests assert.
 
-Approved reports show the verdict, verification level and planned steps first. Expand the requirements, findings, checks, changed files or model details for more information. **Copy report** includes all sections. A finding counts as fixed after the reviewer confirms it. **View changes** opens the changes tab.
+The approval summary shows the verification level, current check count, requirements met, parked findings and Git status. Each verification step points to the checks that support it. For example, a browser run labelled **C7** can support service health, the workflow and the browser step. Its test count appears once. Expand **Verification commands** to see each numbered command and result. **Copy report** includes the details. **View changes** opens the changes tab.
+
+A finding's severity and its effect on verification are assessed separately. The reviewer should compare the actual command, test assertions and environment before classifying the finding.
+
+| Effect on this run | What happens |
+| --- | --- |
+| Unaffected | The finding follows the usual severity rules. A custom URL bug can be unaffected if the check used the correct default URL. |
+| Potentially affected | The report shows a warning and explains the uncertainty. Approval remains possible when the finding is below the severity threshold. The highest verification level is 4 until the reviewer resolves the concern. |
+| Invalidated | The reviewer must quote evidence and identify the affected checks. A confirmed false pass blocks approval even at low severity. The builder must address the finding and rerun those checks on the final files with the affected assertions. The reviewer confirms the fix. A verification-only run reports the problem without editing files. |
+
+The loop asks once for clarification if the reviewer invalidates a result without supporting evidence or names an unknown check. A rerun that still lacks the required assertions cannot restore verification credit, and the report names what it didn't show. If the fix renamed or replaced the command, the new one takes its place once the reviewer confirms the fix, provided it passes on the final files and proves the same steps. A command that already existed when the check was invalidated doesn't count. Findings count as fixed after reviewer confirmation.
 
 - **Run verification** starts a separate loop on the current project with the same models. It recalculates required steps from the original request and clarifications, retains earlier goals, uses existing checks and read tools, and skips commit drafting. Start any required test services first. Check commands can have side effects. Changes to tracked project content during verification stop approval.
 - **Fix remaining findings** starts a separate build and review for evidenced, low-severity findings parked below the cutoff outside audits. The builder is asked to confirm each issue and add regression tests. Save or clear unsent drafts before either action.
 
-**Models and token usage** shows completed builder and reviewer requests, peak input per request, cache reads where reported, repeated file-read requests and history compaction. Builder requests include task notes and commit drafting. Totals accumulate across requests, so the same context can count many times. Cache figures apply only to requests that supplied them. The loop shortens older build logs and removes large duplicate tool results from outgoing history while retaining the original conversation. API costs remain estimates. Subscription limits still apply.
+**Models and token usage** shows request counts, average and peak reported input, repeated file reads and history compaction. The cache percentage uses only input tokens from requests with cache data. Builder totals include task notes and commit drafting. Totals accumulate across requests.
+
+The loop reuses unchanged project excerpts after checking the current file and context rules. It keeps tool definitions in a consistent order and shortens older tool results in batches to preserve a stable prompt prefix. Recent results stay intact during this extra compaction pass. The original conversation stays on disk unchanged by compaction. **Estimated input removed by compaction** compares the history before and after trimming for each request. It includes history omitted to fit the context window. Provider tokenization, cache charges and subscription limits vary, so this estimate cannot determine billing savings.
 
 If you have moved to another window, a desktop notification tells you when the loop needs you, is approved or stops, and when a command is waiting for your approval; see [Settings → Notifications](Settings-and-Shortcuts).
 

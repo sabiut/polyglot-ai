@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from enum import StrEnum
+from dataclasses import dataclass
 from pathlib import Path  # noqa: F401 — still used by downstream methods we haven't touched
 from typing import TYPE_CHECKING
 
@@ -30,7 +31,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from polyglot_ai.core.ai import model_catalog
+from polyglot_ai.core.ai import model_catalog, tool_results
 from polyglot_ai.core.ai.models import Conversation, Message, ToolCall
 from polyglot_ai.core.ai.tool_streaming import ToolCallAccumulator
 from polyglot_ai.ui import theme
@@ -346,9 +347,7 @@ def format_tool_activity(label: str, arguments: str, result: str) -> tuple[str, 
     if len(detail) > 100:
         detail = detail[:99] + "…"
 
-    failed = isinstance(result, str) and result.lstrip().lower().startswith(
-        ("error", "failed", "user rejected", "✗")
-    )
+    failed = isinstance(result, str) and tool_results.failed(result)
     mark = "✗" if failed else "✓"
     text = f"{mark} {_html.escape(label)}"
     if failed:
@@ -382,6 +381,21 @@ _tool_done_labels = {
 }
 
 
+@dataclass(eq=False)
+class _PausedRun:
+    """A run waiting for Continue, and where it belongs."""
+
+    button: QPushButton
+    label: QLabel
+    conversation: object
+    root: Path | None
+    model: str  # the full id
+    provider: object
+    model_id: str
+    display_model: str
+    system_prompt: str | None
+
+
 class ChatPanel(QWidget):
     """Chat interface with full conversation management, attachments, and streaming."""
 
@@ -393,6 +407,7 @@ class ChatPanel(QWidget):
         self._current_conversation: Conversation | None = None
         self._streaming = False
         self._run_model = ""  # the full id of the model the current run uses
+        self._paused_run: _PausedRun | None = None  # what Continue may resume
         self._stream_task: asyncio.Task | None = None
         self._shipping = False
         self._workflow_running = False
@@ -1845,6 +1860,7 @@ class ChatPanel(QWidget):
     def _start_stream_task(self) -> None:
         from polyglot_ai.core.async_utils import safe_task
 
+        self._drop_paused_run()
         self._stream_task = safe_task(
             self._stream_response(),
             name="stream_response",
@@ -1870,6 +1886,8 @@ class ChatPanel(QWidget):
 
     def _set_streaming_ui(self, streaming: bool, outcome: StreamOutcome | None = None) -> None:
         """Toggle between send and stop buttons, show streaming indicator."""
+        if streaming:
+            self._drop_paused_run()  # another run has begun
         self._streaming = streaming
         self._note_turn(streaming, outcome)
         self._send_btn.setToolTip(
@@ -2445,6 +2463,10 @@ class ChatPanel(QWidget):
             )
             system_prompt = (system_prompt or "") + search_instruction
 
+        prefix = getattr(self._review_loop, "prefix", None)
+        if prefix:
+            system_prompt = prefix.system(system_prompt)
+
         # Check if model supports vision for image attachments
         has_vision = model_catalog.capabilities(model_id, getattr(provider, "name", ""))["vision"]
         messages = self._current_conversation.budget_messages(include_images=has_vision)
@@ -2578,10 +2600,8 @@ class ChatPanel(QWidget):
                     outcome = await self._run_agent_loop(
                         tool_calls_list, provider, model_id, display_model, system_prompt, progress
                     )
-                    if outcome == StreamOutcome.COMPLETED and self._wants_completion_check(
-                        progress
-                    ):
-                        outcome = await self._check_completion(
+                    if outcome == StreamOutcome.COMPLETED:
+                        outcome = await self._finish_work(
                             provider, model_id, display_model, system_prompt, progress
                         )
 
@@ -2863,10 +2883,6 @@ class ChatPanel(QWidget):
                     system_prompt,
                 )
                 return StreamOutcome.PAUSED
-            if progress.needs_nudge and conversation and conversation.messages:
-                last = conversation.messages[-1]
-                if last.role == "tool":
-                    last.content = (last.content or "") + progress.nudge()
             if progress.at_ceiling:
                 self._pause_agent(
                     f"Paused after {progress.rounds} tool rounds, the most for one message "
@@ -2893,6 +2909,12 @@ class ChatPanel(QWidget):
                     f"Still making progress after {progress.rounds} tool rounds, so the AI "
                     f"carries on (up to {progress.ceiling}; Settings → AI)."
                 )
+            # Never append reminders to tool evidence. In particular, the
+            # shell exit code and a sandbox refusal must survive unchanged.
+            if progress.needs_nudge and conversation:
+                conversation.messages.append(
+                    Message(role="user", content=progress.nudge().strip(), origin="app")
+                )
             chat_queue.deliver(self)
             tool_calls = await self._stream_followup(
                 provider,
@@ -2912,6 +2934,8 @@ class ChatPanel(QWidget):
 
         Not in a workflow (its steps say what comes next), not when the
         reply ends by asking the user something, and once per message.
+        Not when the model has said how the work ended either: a builder
+        that needs a decision must not go on to call the work completed.
         """
         if not (self._agent_mode and progress.rounds):
             return False
@@ -2925,7 +2949,55 @@ class ChatPanel(QWidget):
         if not conversation or not conversation.messages:
             return False
         last = conversation.messages[-1]
-        return last.role == "assistant" and not (last.content or "").rstrip().endswith("?")
+        if last.role != "assistant" or (last.content or "").rstrip().endswith("?"):
+            return False
+        status = self._stated_outcome()
+        # The loop sends a builder with work left back to it. Elsewhere this
+        # check is what does that.
+        return not status or (
+            not self._loop_running and status in ("partial", "verification_failed")
+        )
+
+    def _stated_outcome(self) -> str:
+        """The last ``STATUS:`` the model gave since it was last written to."""
+        from polyglot_ai.core.review.loop import parse_builder_completion
+
+        said = []
+        for message in reversed(self._current_conversation.messages):
+            if message.role == "user":
+                break
+            if message.role == "assistant" and message.content:
+                said.insert(0, message.content)
+        return parse_builder_completion("\n".join(said))[0]
+
+    async def _finish_work(
+        self, provider, model_id, display_model, system_prompt, progress
+    ) -> StreamOutcome:
+        """What a finished run still has to do: read what you sent, then check its work.
+
+        Yours comes first. The check may carry on with the work, and what
+        you wrote may be about exactly that.
+        """
+        outcome, checked = StreamOutcome.COMPLETED, False
+        while outcome == StreamOutcome.COMPLETED and self._wants_completion_check(progress):
+            if chat_queue.deliver(self):
+                tool_calls = await self._stream_followup(
+                    provider, model_id, display_model, system_prompt
+                )
+                if tool_calls is None:
+                    return StreamOutcome.FAILED
+                if tool_calls:
+                    outcome = await self._run_agent_loop(
+                        tool_calls, provider, model_id, display_model, system_prompt, progress
+                    )
+            elif checked:
+                break
+            else:
+                checked = True
+                outcome = await self._check_completion(
+                    provider, model_id, display_model, system_prompt, progress
+                )
+        return outcome
 
     async def _check_completion(
         self, provider, model_id, display_model, system_prompt, progress
@@ -2967,7 +3039,6 @@ class ChatPanel(QWidget):
             self._add_system_message(reason)
             return
         logger.info("Agent loop paused: %s", reason)
-        conversation = self._current_conversation
         notice = QWidget()
         notice.setObjectName("agentPauseNotice")
         notice.setStyleSheet("background: transparent;")
@@ -2999,11 +3070,19 @@ class ChatPanel(QWidget):
                 background-color: {tc.get("bg_hover")}; color: {tc.get("text_muted")};
             }}
         """)
-        btn.clicked.connect(
-            lambda: self._continue_agent(
-                btn, label, conversation, provider, model_id, display_model, system_prompt
-            )
+        self._drop_paused_run()
+        run = self._paused_run = _PausedRun(
+            btn,
+            label,
+            self._current_conversation,
+            self._get_project_root(),
+            self._run_model,
+            provider,
+            model_id,
+            display_model,
+            system_prompt,
         )
+        btn.clicked.connect(lambda: self._continue_agent(run))
         row.addWidget(btn)
         row.addStretch()
         layout.addLayout(row)
@@ -3011,28 +3090,66 @@ class ChatPanel(QWidget):
         self._message_layout.addWidget(notice)
         self._scroll_to_bottom()
 
-    def _continue_agent(
-        self, btn, label, conversation, provider, model_id, display_model, system_prompt
-    ) -> None:
+    def _drop_paused_run(self) -> None:
+        """Nothing is left to resume: the latest pause is the only one Continue can."""
+        run, self._paused_run = self._paused_run, None
+        if run is None:
+            return
+        try:
+            run.button.setEnabled(False)
+            run.button.setText("Nothing to continue")
+        except RuntimeError:  # its transcript was cleared
+            logger.debug("paused run's button is gone", exc_info=True)
+
+    def _continue_agent(self, run: _PausedRun) -> None:
         if self._streaming or self._shipping:
             return
+        conversation = self._current_conversation
         if (
-            conversation is not self._current_conversation
+            run is not self._paused_run
+            or conversation is not run.conversation
             or not conversation.messages
             or conversation.messages[-1].role != "tool"
         ):
             # The user switched conversations or sent a new message:
             # there's no paused run to resume any more.
-            btn.setEnabled(False)
-            btn.setText("Nothing to continue")
+            run.button.setEnabled(False)
+            run.button.setText("Nothing to continue")
             return
-        btn.setEnabled(False)
-        btn.setText("Continuing…")
+        # The run carries on as it was: with the project it was reading and
+        # the model you gave the conversation to. These can be put back, so
+        # the button stays.
+        if self._get_project_root() != run.root:
+            run.label.setText(
+                "This run belongs to another project. Open that project again to continue it."
+            )
+            return
+        if self._get_selected_model()[0] != run.model:
+            run.label.setText(
+                f"This run was using {run.display_model}. Choose that model again to continue "
+                "it, or send a message to carry on with the one you have now."
+            )
+            return
+        found = self._provider_manager.get_provider_for_model(run.model)
+        if (
+            not found
+            or found[1] != run.model_id
+            or getattr(found[0], "name", "") != getattr(run.provider, "name", "")
+        ):
+            run.label.setText(
+                f"{run.display_model} isn't available now. Sign in again or choose another "
+                "model, then send a message to carry on."
+            )
+            return
+        self._drop_paused_run()
+        self._run_model = run.model
+        run.button.setText("Continuing…")
         from polyglot_ai.core.async_utils import safe_task
 
         self._set_streaming_ui(True)
         self._stream_task = safe_task(
-            self._run_continue(provider, model_id, display_model, system_prompt),
+            # Signing in again replaces the provider: use the one there is now.
+            self._run_continue(found[0], run.model_id, run.display_model, run.system_prompt),
             name="agent_continue",
             on_error=self._on_stream_task_failed,
         )
@@ -3050,8 +3167,8 @@ class ChatPanel(QWidget):
                 outcome = await self._run_agent_loop(
                     tool_calls, provider, model_id, display_model, system_prompt, progress
                 )
-                if outcome == StreamOutcome.COMPLETED and self._wants_completion_check(progress):
-                    outcome = await self._check_completion(
+                if outcome == StreamOutcome.COMPLETED:
+                    outcome = await self._finish_work(
                         provider, model_id, display_model, system_prompt, progress
                     )
         except asyncio.CancelledError:
@@ -3069,6 +3186,11 @@ class ChatPanel(QWidget):
             self._stream_task = None
 
     # ─── Tool execution ─────────────────────────────────────────────
+
+    def _defer_tool(self, call) -> None:
+        self._current_conversation.messages.append(
+            Message(role="tool", content=tool_results.DeferredTool(), tool_call_id=call.id)
+        )
 
     async def _execute_tool_calls(
         self, tool_calls_list, provider, model_id, display_model, system_prompt
@@ -3172,6 +3294,12 @@ class ChatPanel(QWidget):
                 needs_approval,
             )
 
+            # Finish the provider's tool batch with one result per call, then
+            # deliver the correction before asking for any replacement calls.
+            can_change = is_mcp or tool_call.function_name not in _REVIEW_TOOLS
+            if can_change and chat_queue.pending(self):
+                self._defer_tool(tool_call)
+                continue
             if needs_approval:
                 approved = await self._request_tool_approval(tool_call.function_name, arguments)
                 if not approved:
@@ -3187,6 +3315,10 @@ class ChatPanel(QWidget):
                             tool_call_id=tool_call.id,
                         )
                     )
+                    continue
+
+                if can_change and chat_queue.pending(self):
+                    self._defer_tool(tool_call)
                     continue
 
             if self._review_loop and not self._review_loop.active():
@@ -3228,6 +3360,9 @@ class ChatPanel(QWidget):
                 result = f"Error: Open a project to use '{tool_call.function_name}'"
             if self._review_loop:
                 self._review_loop.ensure_active()
+            if isinstance(result, tool_results.DeferredTool):
+                self._defer_tool(tool_call)
+                continue
             # Show compact tool status — not the raw output
             done_label = _tool_done_labels.get(
                 tool_call.function_name, f"Ran {tool_call.function_name}"
@@ -4005,12 +4140,14 @@ class ChatPanel(QWidget):
         if message.tool_calls:
             calls.update({call.id: call for call in message.tool_calls})
         if message.role == "tool":
+            if isinstance(message.content, tool_results.DeferredTool):
+                return  # never dispatched, just as in the live transcript
             call = calls.get(message.tool_call_id)
             name = call.function_name if call else "tool"
             self._add_tool_activity(
                 _tool_done_labels.get(name, f"Ran {name}"),
                 call.arguments if call else "",
-                message.content or "",
+                message.content if message.content is not None else "",
             )
         elif message.role in ("user", "assistant") and (message.content or not message.tool_calls):
             widget = self._make_message(message.role, message.content or "", message.model)
@@ -4943,18 +5080,22 @@ class ChatPanel(QWidget):
         from polyglot_ai.core.ai.task_memory import notes_for
 
         tools = self._tools_for(model_id, getattr(provider, "name", ""))
+        prefix = getattr(self._review_loop, "prefix", None)
+        if prefix:
+            tools = prefix.tools(tools)
         request = prepare(
             messages,
             system_prompt,
             tools,
             model_id,
             self._generation_params().get("max_tokens", 4096),
+            prefix=prefix,
             notes=notes_for(self._task_notes, messages)
             if self._setting("ai.task_notes") is not False
             else None,
         )
         if self._review_loop:
-            request = compact_request(request)
+            request = compact_request(request, system_prompt)
         self._last_context = request.describe()
         files = "1 file" if len(request.sources) == 1 else f"{len(request.sources)} files"
         self._context_info.setText(f"Context · {files} · ~{request.estimated:,} tokens")
@@ -5085,6 +5226,13 @@ class ChatPanel(QWidget):
         rules = self._rules_for(getattr(builder, "_project_root", None))
         pinned = tuple(k for k, v in rules.items() if v == "Pin")
         excluded = frozenset(k for k, v in rules.items() if v == "Exclude")
+        from polyglot_ai.core.ai.context import ContextBuilder
+
+        options = {}
+        if getattr(self._review_loop, "excerpts", None) is not None and isinstance(
+            builder, ContextBuilder
+        ):
+            options["excerpt_cache"] = self._review_loop.excerpts
         return await run_blocking(
             lambda: builder.build_augmented_prompt(
                 query,
@@ -5095,6 +5243,7 @@ class ChatPanel(QWidget):
                 selection=selection,
                 pinned=pinned,
                 excluded=excluded,
+                **options,
             )
         )
 

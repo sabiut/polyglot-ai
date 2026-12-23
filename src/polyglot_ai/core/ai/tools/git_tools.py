@@ -170,4 +170,6 @@ async def git_show_file(sandbox, args: dict) -> str:
     if output and len(output) > 50000:
         output = output[:50000] + "\n... (truncated)"
 
-    return output if output else "(empty file)"
+    from polyglot_ai.core.ai.tool_results import ToolContent
+
+    return ToolContent(output if output else "(empty file)")

@@ -23,8 +23,12 @@ Results are compared by hash, so nothing here keeps tool output.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import shlex
 from dataclasses import dataclass, field
+
+from polyglot_ai.core.ai import tool_results
 
 #: Rounds of the same calls with the same results before the model is
 #: told that repeating them will not change anything.
@@ -43,6 +47,14 @@ def _digest(text: str | None) -> str:
     return hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
 
 
+def _arguments(text: str | None) -> str:
+    """The arguments as values: spacing and key order don't make a new call."""
+    try:
+        return json.dumps(json.loads(text or "{}"), sort_keys=True)
+    except (ValueError, RecursionError):
+        return text or ""
+
+
 # Normalize operational noise, never the contents of files or test counts.
 _VOLATILE = re.compile(
     r"\b(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?Z?"
@@ -51,11 +63,42 @@ _VOLATILE = re.compile(
     re.I,
 )
 _FAILURES = re.compile(r"\b(\d{1,9})\s+(?:failed|failures?)\b", re.I)
-_ERROR = re.compile(
-    r"^(?:error\b|failed\b|failure\b|blocked\b|command blocked|user rejected)"
-    r"|\[exit code:\s*-?[1-9]\d*\]",
-    re.I | re.M,
+
+
+_TEST_WORD = re.compile(
+    r"pytest(?:-\d[\d.]*)?|py\.test|unittest|nose2|tox|nox|jest|mocha|vitest|ctest|rspec|phpunit"
+    r"|(?:--)?test|check|verify|smoke|e2e|(?:test|check|smoke|e2e):[\w:-]+"
+    # A project's own script: run_tests.py, smoke_test.py, e2e_v2.js.
+    r"|(?:[\w-]+[_-])?(?:tests?|smoke|e2e)(?:[_-]?v?\d+)?\.(?:sh|py|js|mjs|ts)"
 )
+
+
+def _names_a_test(words: list[str], depth: int = 0) -> bool:
+    for word in words:
+        if _TEST_WORD.fullmatch(word.strip("();&|").rsplit("/", 1)[-1]):
+            return True
+        if depth < 3 and re.search(r"\s", word):
+            # The command inside ``sh -c "pytest -q"``.
+            try:
+                inner = shlex.split(word)
+            except ValueError:
+                continue
+            if _names_a_test(inner, depth + 1):
+                return True
+    return False
+
+
+def _test_run(arguments: str) -> bool:
+    """Identify test invocations for progress hints only, never for permissions."""
+    try:
+        args = json.loads(arguments or "{}")
+        command = args.get("command") if isinstance(args, dict) else None
+        if not command:
+            return True  # Older records can lack the command.
+        words = shlex.split(command) if isinstance(command, str) else []
+    except (ValueError, RecursionError):
+        return False
+    return _names_a_test(words)
 
 
 @dataclass
@@ -87,14 +130,16 @@ class RunProgress:
         items = []
         new = False
         for name, args, result in calls:
-            key = (name, _digest(args))
-            text = result or ""
-            failures = _FAILURES.search(text) if name == "shell_exec" else None
-            count = int(failures[1]) if failures else 0
-            failed = bool(count or _ERROR.search(text))
+            key = (name, _digest(_arguments(args)))
+            text = result if result is not None else ""
+            failed = tool_results.failed(text)
+            # Only use a failure count to measure improvement on a failed run.
+            # Successful reads of logs and reports can contain the same words.
+            failures = _FAILURES.search(text) if name == "shell_exec" and failed else None
+            count = int(failures[1]) if failures and _test_run(args) else 0
             if name == "shell_exec" or failed:
                 text = _VOLATILE.sub("<variable>", text)
-            item = (*key, _digest(text))
+            item = (*key, failed, _digest(text))
             items.append(item)
             if count:
                 previous = self._best_failures.get(key)

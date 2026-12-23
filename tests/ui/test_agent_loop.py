@@ -229,7 +229,8 @@ async def test_identical_repeated_calls_pause_the_loop(qtbot):
     assert registry.executed == PAUSE_AFTER
     assert _continue_button(panel) is not None
     # Before pausing, the model was told that repeating changes nothing.
-    nudged = [m.content for m in conv.messages if m.role == "tool" and "Polyglot AI:" in m.content]
+    assert all(m.content == "contents" for m in conv.messages if m.role == "tool")
+    nudged = [m.content for m in conv.messages if m.origin == "app" and "Polyglot AI:" in m.content]
     assert len(nudged) == PAUSE_AFTER - 3
     assert "Try a different approach" in nudged[0]
 
@@ -547,3 +548,65 @@ async def test_agent_notifications_follow_the_terminal_outcome(qtbot, failure):
     await panel._stream_response()
     expected = {"pause": ["AI needs your attention"], "cancel": []}.get(failure, ["AI error"])
     assert [note.title for note in notes] == expected
+
+
+def _paused_twice(qtbot):
+    """Two paused runs in one conversation, on two providers."""
+    old, new = _ToolLoopProvider(1000), _ToolLoopProvider(1000)
+    panel, conversation = _make_panel(qtbot, old, _Registry(), max_rounds=3, total_rounds=3)
+    return panel, conversation, old, new
+
+
+async def _run_on(panel, conversation, provider, text):
+    panel._provider_manager._provider = provider
+    conversation.messages.append(Message(role="user", content=text))
+    await panel._stream_response()
+
+
+@pytest.mark.asyncio
+async def test_an_old_continue_button_cannot_resume_its_run(qtbot):
+    from PyQt6.QtWidgets import QPushButton
+
+    panel, conversation, old, new = _paused_twice(qtbot)
+    await _run_on(panel, conversation, old, "first")
+    first = panel.findChildren(QPushButton, "agentContinueBtn")[-1]
+    await _run_on(panel, conversation, new, "second")
+    second = panel.findChildren(QPushButton, "agentContinueBtn")[-1]
+    asked = old.calls, new.calls
+
+    assert not first.isEnabled() and first.text() == "Nothing to continue"
+    first.clicked.emit()  # even if it is reached some other way
+    assert panel._stream_task is None
+    assert (old.calls, new.calls) == asked
+
+    second.click()
+    await panel._stream_task
+    assert old.calls == asked[0] and new.calls > asked[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["project", "model", "provider"])
+async def test_continue_needs_the_same_project_and_model(qtbot, tmp_path, changed):
+    panel, conversation, old, _new = _paused_twice(qtbot)
+    panel._get_project_root = lambda: tmp_path
+    await _run_on(panel, conversation, old, "first")
+    asked = old.calls
+    button = _continue_button(panel)
+    chosen, find = panel._get_selected_model, panel._provider_manager.get_provider_for_model
+    if changed == "project":
+        panel._get_project_root = lambda: tmp_path / "other"
+    elif changed == "model":
+        panel._get_selected_model = lambda: ("other:m", "Other")
+    else:
+        panel._provider_manager.get_provider_for_model = lambda _id: None
+
+    button.click()
+    assert panel._stream_task is None and old.calls == asked
+
+    # Choosing the model again, or reopening the project, lets it go on.
+    panel._get_project_root = lambda: tmp_path
+    panel._get_selected_model = chosen
+    panel._provider_manager.get_provider_for_model = find
+    button.click()
+    await panel._stream_task
+    assert old.calls > asked

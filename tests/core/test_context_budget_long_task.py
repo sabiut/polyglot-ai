@@ -378,3 +378,21 @@ def test_thousand_round_task_measures_history_linearly(monkeypatch):
     assert request.estimated <= request.limit
     assert request.messages[-2:] == messages[-2:]
     assert _pairs_are_whole(request.messages)
+
+
+@pytest.mark.parametrize("length", [10, 50_000])
+def test_the_note_goes_by_what_the_tool_said_not_its_words(length):
+    from polyglot_ai.core.ai.context_budget import _outcome, _shorten_result
+    from polyglot_ai.core.ai.tool_results import DeferredTool, ToolContent, ToolFailure
+
+    pad = " x" * length
+    for result, status in (
+        (ToolContent("Error handling tests\n3 passed" + pad), "succeeded"),
+        (ToolFailure("3 tests ran" + pad, 2), "failed"),
+        (DeferredTool(), "deferred"),
+        ("Error: no such file", "failed"),  # as older conversations have it
+        ("1 failed\n[exit code: 1]", "failed"),
+    ):
+        message = {"role": "tool", "content": result}
+        _shorten_result(message)
+        assert _outcome("shell_exec", message["content"]) == status

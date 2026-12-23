@@ -241,7 +241,9 @@ async def test_retry_keeps_request_after_large_tool_results(monkeypatch):
     from polyglot_ai.core.ai import context_budget
 
     prepare = context_budget.prepare
-    monkeypatch.setattr(context_budget, "prepare", lambda *args: prepare(*args, window=13_000))
+    monkeypatch.setattr(
+        context_budget, "prepare", lambda *args, **kwargs: prepare(*args, window=13_000, **kwargs)
+    )
     provider = _Reviewer(
         [
             [_call(1, "loop_changes", path="a", scope="cumulative")],

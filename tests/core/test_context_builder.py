@@ -466,3 +466,33 @@ def test_augmented_prompt_skips_missing_files(tmp_path):
     cb.set_indexer(_StubIndexer([("gone.py", 0.9)]))
     prompt = cb.build_augmented_prompt("query")
     assert "--- gone.py ---" not in prompt
+
+
+def test_loop_reuses_only_unchanged_allowed_excerpts(tmp_path):
+    builder = _builder_with_files(tmp_path, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    calls = []
+
+    class Index:
+        is_ready = True
+
+        def query(self, query, **kw):
+            return [("a.py", 1), ("b.py", 1)]
+
+        def excerpt(self, path, text, query, limit, anchor):
+            calls.append(path)
+            return text
+
+    builder.set_indexer(Index())
+    cache = {}
+
+    def prompt(**kw):
+        return builder.build_augmented_prompt("work", excerpt_cache=cache, **kw)
+
+    assert prompt() == prompt()
+    assert calls == ["a.py", "b.py"]
+    (tmp_path / "b.py").write_text("b = 2\n")
+    updated = prompt()
+    assert calls == ["a.py", "b.py", "b.py"] and "b = 2" in updated and "b = 1" not in updated
+    assert "b = 2" not in prompt(excluded={"b.py"})
+    assert "b = 2" in prompt()
+    assert calls[-2:] == ["b.py", "b.py"]

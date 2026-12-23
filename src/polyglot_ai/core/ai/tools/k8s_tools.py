@@ -8,6 +8,8 @@ import logging
 import shutil
 import subprocess
 
+from polyglot_ai.core.ai.tool_results import ToolContent
+
 logger = logging.getLogger(__name__)
 
 
@@ -191,8 +193,8 @@ async def k8s_pod_logs(args: dict) -> str:
         return f"Pod '{pod}' has no logs."
     if len(output) > 10_000:
         output = output[-10_000:]
-        return f"[logs truncated, showing last 10000 chars]\n{output}"
-    return output
+        output = f"[logs truncated, showing last 10000 chars]\n{output}"
+    return ToolContent(output)
 
 
 async def k8s_delete_pod(args: dict) -> str:
@@ -347,4 +349,4 @@ async def k8s_describe(args: dict) -> str:
         return f"Failed to describe: {output}"
     if len(output) > 8000:
         output = output[:8000] + "\n... [truncated]"
-    return output
+    return ToolContent(output)

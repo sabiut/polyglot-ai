@@ -327,3 +327,58 @@ async def test_stop_keeps_every_message_and_every_file(make, tmp_path):
         "two.txt",
         "three.txt",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_approval", [False, True])
+async def test_correction_defers_remaining_writes_with_matching_results(make, during_approval):
+    calls = [
+        {
+            "index": i,
+            "id": f"w{i}",
+            "function": {"name": "file_write", "arguments": f'{{"path":"file{i}"}}'},
+        }
+        for i in range(3)
+    ]
+    panel = make([StreamChunk(tool_calls=calls, finish_reason="tool_calls")], _say("Understood."))
+    executed = []
+    approvals = []
+
+    async def approve(name, arguments):
+        approvals.append(arguments)
+        _type(panel, "Stop writing")
+        return True
+
+    async def execute(name, arguments):
+        executed.append(arguments)
+        _type(panel, "Stop writing")
+        return "Written"
+
+    panel._request_tool_approval = approve
+    panel._tool_registry.needs_approval = lambda *args: during_approval
+    panel._tool_registry.execute = execute
+    _type(panel, "write three files")
+    await _settled(panel)
+    assert len(approvals) == int(during_approval)
+    assert len(executed) == (0 if during_approval else 1)
+    messages = panel._provider_manager.requests[1]
+    results = [m for m in messages if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in results] == ["w0", "w1", "w2"]
+    assert all("Deferred" in m["content"] for m in results[len(executed) :])
+    assert messages[-1]["content"] == "Stop writing"
+
+
+def test_another_recipient_cannot_hide_a_correction(make):
+    from polyglot_ai.ui.panels import chat_queue
+
+    panel = make()
+    panel._run_model = "fake:m"
+    conversation = panel._current_conversation
+    for model, text in [("other:m", "private"), ("fake:m", "Stop writing")]:
+        panel._message_queue.add(chat_queue.QueuedMessage(text, text, conversation, model=model))
+    assert chat_queue.pending(panel)
+    assert chat_queue.deliver(panel)
+    assert conversation.messages[-1].content == "Stop writing"
+    assert "private" not in str(conversation.messages)
+    assert [m.content for m in panel._message_queue.items] == ["private"]
+    assert not chat_queue.pending(panel)

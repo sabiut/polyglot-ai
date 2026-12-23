@@ -6,7 +6,7 @@ import pytest
 @pytest.mark.asyncio
 async def test_schema_created(db):
     row = await db.fetchone("SELECT MAX(version) as v FROM schema_version")
-    assert row["v"] == 9
+    assert row["v"] == 10
 
 
 @pytest.mark.asyncio
@@ -161,3 +161,26 @@ async def test_v7_upgrade_preserves_messages_and_only_unambiguous_notes(tmp_path
         assert (await database.get_task_notes(2))["task"] not in {m["task_id"] for m in repeated}
     finally:
         await database.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_status_survives_storage_and_fork_without_guessing_from_text(db):
+    from polyglot_ai.core.ai.tool_results import DeferredTool, ToolContent, ToolFailure, exit_code
+    from polyglot_ai.core.sandbox import SandboxBlocked
+
+    conv = await db.create_conversation("Check", "m")
+    outputs = [
+        ToolContent("Error handling tests"),
+        ToolFailure("", 7),
+        SandboxBlocked("Denied", 1),
+        DeferredTool(),
+        "Command blocked: ordinary text",
+    ]
+    for result in outputs:
+        last = await db.insert_message(conv, "tool", result)
+    fork = await db.fork_conversation(conv, last)
+    for key in (conv, fork):
+        restored = [m["content"] for m in await db.get_messages(key)]
+        assert restored == outputs
+        assert list(map(type, restored)) == list(map(type, outputs))
+        assert list(map(exit_code, restored)) == [0, 7, 1, None, None]

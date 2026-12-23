@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from polyglot_ai.core.ai import tool_results
 from polyglot_ai.core.ai.task_memory import as_history, is_app_message
 from polyglot_ai.core.file_safety import check_blocked_file
 from polyglot_ai.core.security import is_secret_file, scan_content_for_secrets
@@ -51,6 +52,7 @@ class RequestContext:
     trimmed: int = 0
     #: The task notes took the place of the steps left out.
     used_notes: bool = False
+    saved_tokens: int = 0
 
     def describe(self):
         lines = [
@@ -87,7 +89,8 @@ def _shorten_result(message: dict) -> bool:
     content = message.get("content")
     if message.get("role") != "tool" or not isinstance(content, str) or len(content) <= _LONG:
         return False
-    message["content"] = _shorten(content, "earlier tool output")
+    # Still says whether the call worked, for the note on steps left out.
+    message["content"] = tool_results.like(_shorten(content, "earlier tool output"), content)
     return True
 
 
@@ -161,6 +164,10 @@ def _outcome(name: str, result: str | None) -> str:
     """Only report success when the tool returned a recognized confirmation."""
     if not isinstance(result, str):
         return "unknown"
+    status, _code = tool_results.stored_status(result)
+    if status:
+        return "succeeded" if status == "success" else status
+    # Older conversations, and tools that only write a message.
     if result == "User rejected this tool call.":
         return "rejected"
     if result.startswith(("Blocked by ", "Command blocked:", "Blocked:")):
@@ -168,9 +175,9 @@ def _outcome(name: str, result: str | None) -> str:
     if result.startswith(("Error:", "Error ", "Failed:", "Search error:")):
         return "failed"
     if name == "shell_exec":
-        code = re.search(r"\[exit code: (-?\d+)\]\s*$", result, re.IGNORECASE)
-        if code:
-            return "failed" if code[1] != "0" else "succeeded"
+        code = tool_results.exit_code(result)
+        if code is not None:
+            return "failed" if code else "succeeded"
     if result.startswith(_SUCCESS_PREFIXES.get(name, ())):
         return "succeeded"
     return "unknown"
@@ -339,7 +346,45 @@ def _fit_task(
     return head + [m for step in steps[start:] for m in step], count, used_notes
 
 
-def prepare(messages, system, tools, model, output=4096, *, window=None, notes=None):
+class RequestPrefix:
+    """Single-entry cache owned by one running loop, never shared across projects."""
+
+    def __init__(self):
+        self._system = None
+        self._system_cost = estimate(None)
+        self._tools = None
+        self._tools_cost = estimate(None)
+
+    def system(self, prompt):
+        if prompt != self._system:
+            self._system = prompt
+            self._system_cost = estimate(prompt)
+        return self._system
+
+    def tools(self, definitions):
+        # A registry refresh may reorder the same schemas. Preserve the order
+        # already sent, but never retain a tool the provider can no longer use.
+        from copy import deepcopy
+
+        if definitions != self._tools:
+            if definitions and self._tools and len(definitions) == len(self._tools):
+
+                def name(tool):
+                    return tool.get("function", {}).get("name", "")
+
+                if sorted(definitions, key=name) == sorted(self._tools, key=name):
+                    return self._tools
+            self._tools = deepcopy(definitions)
+            self._tools_cost = estimate(definitions)
+        return self._tools
+
+    def cost(self, system, tools):
+        self.system(system)
+        self.tools(tools)
+        return self._system_cost + self._tools_cost + 32
+
+
+def prepare(messages, system, tools, model, output=4096, *, window=None, notes=None, prefix=None):
     """Application ceilings. Leave space for response, formatting and provider instructions.
 
     ``notes`` are the task notes for the turn in progress, used only if
@@ -349,7 +394,7 @@ def prepare(messages, system, tools, model, output=4096, *, window=None, notes=N
     if window is None:
         window = 96000 if name.startswith(("gemini", "claude", "gpt-5")) else 32000
     limit = int(window * 0.85) - int(output or 4096)
-    fixed = estimate(system) + estimate(tools) + 32
+    fixed = prefix.cost(system, tools) if prefix else estimate(system) + estimate(tools) + 32
     available = limit - fixed
     turns = []
     current_task = None
@@ -407,6 +452,11 @@ def prepare(messages, system, tools, model, output=4096, *, window=None, notes=N
             if estimate(digest) < available:
                 kept.insert(0, digest)
     sources = tuple(re.findall(r"^(?:---|===) (.+?) (?:---|===)$", system or "", re.M))
+    kept_cost = estimate(kept)
+    saved = 0
+    if trimmed or omitted:
+        # Compare wire messages only. Internal task IDs are never sent.
+        saved = max(0, estimate([m for turn in turns for m in turn]) - kept_cost)
     return RequestContext(
-        kept, fixed + estimate(kept), limit, omitted, sources, trimmed, used_notes
+        kept, fixed + kept_cost, limit, omitted, sources, trimmed, used_notes, saved
     )

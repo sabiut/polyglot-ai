@@ -14,6 +14,7 @@ import logging
 import tempfile
 
 from polyglot_ai.core import aws_cli, aws_redact
+from polyglot_ai.core.ai.tool_results import ToolContent, ToolFailure
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +109,8 @@ async def aws_cli_tool(args: dict) -> str:
 
     output, code = await asyncio.to_thread(run)
     if code != 0:
-        return output
-    return output or "(no output)"
+        return ToolFailure(output, code)
+    return ToolContent(output or "(no output)")
 
 
 async def aws_logs_tail(args: dict) -> str:
@@ -138,5 +139,5 @@ async def aws_logs_tail(args: dict) -> str:
 
     output, code = await asyncio.to_thread(run)
     if code != 0:
-        return output
-    return output or f"(no log events in {group} in the last {since})"
+        return ToolFailure(output, code)
+    return ToolContent(output or f"(no log events in {group} in the last {since})")

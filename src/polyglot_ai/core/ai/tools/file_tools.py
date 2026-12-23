@@ -27,7 +27,9 @@ async def file_read(file_ops, args: dict) -> str:
     # the body the same way MCP tool output is redacted.
     from polyglot_ai.core.security import redact_secrets_in_content
 
-    return redact_secrets_in_content(content)
+    from polyglot_ai.core.ai.tool_results import ToolContent
+
+    return ToolContent(redact_secrets_in_content(content))
 
 
 _PLACEHOLDER = "[SECRET_REDACTED]"
@@ -226,13 +228,17 @@ async def file_search(file_ops, args: dict) -> str:
         return f"Error: {exc}"
     if not results:
         return "No matches found."
-    return "\n".join(r["file"] for r in results)
+    from polyglot_ai.core.ai.tool_results import ToolContent
+
+    return ToolContent("\n".join(r["file"] for r in results))
 
 
 async def list_directory(file_ops, args: dict) -> str:
     path = args.get("path", ".")
     depth = args.get("depth", 3)
+    from polyglot_ai.core.ai.tool_results import ToolContent
+
     try:
-        return await asyncio.to_thread(file_ops.list_dir, path, depth)
+        return ToolContent(await asyncio.to_thread(file_ops.list_dir, path, depth))
     except (PermissionError, ValueError, NotADirectoryError) as exc:
         return f"Error: {exc}"

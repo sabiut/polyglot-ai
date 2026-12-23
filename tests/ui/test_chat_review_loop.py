@@ -6174,7 +6174,9 @@ async def test_a_follow_up_reaches_the_builder_and_the_reviewer(qtbot, project, 
     if while_finishing:
         script = [write, _sends(ref, text, done), done]
     else:
-        script = [_sends(ref, text, write), done, done]
+        # The queued instruction supersedes the first proposed write.
+        revised = _write(2, "src/upload.py", "x = 0\n")
+        script = [_sends(ref, text, write), revised, done]
     builder = _Model("claude_oauth", script)
     reviewer = _Model("openai_oauth", [_verdict("approve")])
     panel = _panel(qtbot, project, builder, reviewer)
@@ -6183,6 +6185,9 @@ async def test_a_follow_up_reaches_the_builder_and_the_reviewer(qtbot, project, 
 
     assert state.stop == Stop.APPROVED, state.stop_detail
     assert state.answers == [text]
+    if not while_finishing:
+        assert builder.requests[1]["messages"][-1]["content"] == text
+        assert (project / "src/upload.py").read_text() == "x = 0\n"
     assert any(m.get("content") == text for m in builder.requests[-1]["messages"])
     assert text in str(reviewer.requests[0]["messages"])
     assert not panel._message_queue.items and panel._input.toPlainText() == ""
@@ -6312,3 +6317,380 @@ async def test_builder_is_pinned_on_every_continuation(qtbot, project, follow_up
     assert len(builder.requests) >= 3 and len(reviewer.requests) == 1
     if follow_up:
         assert builder.requests[2]["messages"][-1]["content"] == "Also handle zero"
+
+
+@pytest.mark.asyncio
+async def test_invalidated_pass_requires_real_rerun_and_second_review(qtbot, project, monkeypatch):
+    from polyglot_ai.core.review import loop_verification as v
+
+    command = "python scripts/smoke_test.py"
+    finding = dict(
+        FINDING,
+        severity="low",
+        evidence_impact="invalidated",
+        affected_checks=["C2"],
+        evidence_reason="The task list never loaded",
+    )
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "pytest"),
+            _run_command(3, command),
+            _say("STATUS: completed"),
+            _write(4, "src/upload.py", "fixed\n"),
+            _run_command(5, "pytest"),
+            _run_command(6, command),
+            _say("F1: fixed - wait for load\nSTATUS: completed"),
+        ],
+        [
+            _verdict("approve", findings=[finding]),
+            _say(
+                json.dumps(
+                    dict(
+                        verdict="approve",
+                        summary="Verified",
+                        findings=[],
+                        previous=[dict(id="F1", status="fixed")],
+                        requirements=[dict(text="Limit retries", status="met", note="C2 passed")],
+                    )
+                )
+            ),
+        ],
+        lambda cmd: "4 passed" if cmd == "pytest" else "PASS runtime\nPASS functional",
+        require_functional=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert len(reviewer.requests) == 2 and state.ledger["F1"].status == "fixed"
+    assert any(
+        "Rerun after fixing verification" in str(req["messages"]) for req in builder.requests
+    )
+    assert not v.invalidated(state) and v.level(state) == 5
+    assert state.checks[-1]["check_id"] == 2
+
+
+def test_invalidated_check_cannot_be_replaced_by_lint_or_missing_assertions():
+    from polyglot_ai.ui.panels.chat_review_loop import combine_checks, settle_checks
+
+    command = "python scripts/smoke_test.py --persistence"
+    old = _coverage_check(command, "PASS functional\nPASS persistence", tree="old")
+    old.update(invalidated=True, passed=False)
+    other = _coverage_check("ruff check .")
+    partial = _coverage_check(command, "PASS functional")
+    fresh = _coverage_check(command, "PASS functional\nPASS persistence")
+    assert combine_checks([old, other])[0]["invalidated"]
+    assert combine_checks([old, partial])[0]["invalidated"]
+    restored = combine_checks([old, fresh])
+    assert restored[0]["passed"] and not restored[0].get("invalidated")
+    assert settle_checks(restored, "edited")[0]["invalidated"]
+
+
+@pytest.mark.asyncio
+async def test_invalidated_check_not_cleared_by_reviewer_alone(qtbot, project, monkeypatch):
+    finding = dict(
+        FINDING,
+        severity="low",
+        evidence_impact="invalidated",
+        affected_checks=["C1"],
+        evidence_reason="No workflow assertion",
+    )
+    panel, _, _ = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "python scripts/smoke_test.py"),
+            _say("STATUS: completed"),
+            _write(3, "src/upload.py", "new\n"),
+            _say("F1: fixed - repaired\nSTATUS: completed"),
+            _run_command(4, "ruff check ."),
+            _say("STATUS: completed"),
+        ],
+        [
+            _verdict("approve", findings=[finding]),
+            _verdict("approve", previous=[dict(id="F1", status="fixed")]),
+        ],
+        lambda cmd: "PASS functional" if "smoke" in cmd else "OK",
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and not state.approved
+    assert "Invalidated evidence" in state.stop_detail
+    assert "Approve anyway" not in _buttons(panel)
+    assert LoopState.from_json(state.to_json()).needs_checks()
+
+
+def test_invalidated_test_needs_a_new_positive_count():
+    from polyglot_ai.ui.panels.chat_review_loop import combine_checks
+
+    old = _coverage_check("pytest", "8 passed")
+    old.update(invalidated=True, passed=False, require_count=True)
+    quiet = _coverage_check("pytest", "ok")
+    positive = _coverage_check("pytest", "7 passed")
+    assert combine_checks([old, quiet])[0]["invalidated"]
+    assert combine_checks([old, quiet, positive])[0]["passed"]
+
+
+def _broken_smoke_loop(qtbot, project, monkeypatch, second, output, *, first=None, fixed="fixed"):
+    """C1 was a false pass; ``second`` is what the builder runs after its fix."""
+    finding = dict(
+        FINDING,
+        severity="low",
+        evidence_impact="invalidated",
+        affected_checks=["C1"],
+        evidence_reason="It never restarted the tested service",
+    )
+    first = first or ("python scripts/smoke_test.py", "PASS functional")
+    ran = []
+
+    def shell(command):
+        ran.append(command)
+        return first[1] if len(ran) == 1 else output
+
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, first[0]),
+            _say("STATUS: completed"),
+            _write(3, "src/upload.py", "new\n"),
+            _run_command(4, second),
+            _say("F1: fixed - repaired\nSTATUS: completed"),
+            _run_command(5, second),
+            _say("STATUS: completed"),
+        ],
+        [
+            _verdict("approve", findings=[finding]),
+            _verdict("approve", previous=[dict(id="F1", status=fixed)]),
+        ],
+        shell,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    return panel, builder, reviewer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second", "output"),
+    [
+        (None, "python scripts/smoke_v2.py", "PASS functional"),
+        (("pytest tests/test_old.py", "3 passed"), "pytest tests/test_new.py", "4 passed"),
+    ],
+    ids=["smoke test", "plain tests"],
+)
+async def test_a_renamed_check_takes_the_place_of_the_invalidated_one(
+    qtbot, project, monkeypatch, first, second, output
+):
+    panel, builder, reviewer = _broken_smoke_loop(
+        qtbot, project, monkeypatch, second, output, first=first
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert [c["command"] for c in state.checks] == [second]
+    assert "renamed or replaced" in str(builder.requests[-1]["messages"])
+    assert "take the place of an invalidated check" in str(reviewer.requests[-1]["messages"])
+    assert LoopState.from_json(state.to_json()).checks == state.checks
+    # Held to the old one's rule: an edit after it means running it again.
+    from polyglot_ai.ui.panels.chat_review_loop import settle_checks
+
+    assert settle_checks(state.checks, "edited")[0]["invalidated"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("second", "output"),
+    [
+        ("python scripts/smoke_v2.py", "all good"),
+        ("python scripts/smoke_v2.py", "PASS runtime"),
+        ("ruff check .", "ok"),
+    ],
+)
+async def test_a_new_command_that_proves_less_replaces_nothing(
+    qtbot, project, monkeypatch, second, output
+):
+    panel, _, _ = _broken_smoke_loop(qtbot, project, monkeypatch, second, output)
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and not state.approved
+    assert "a new one that proves the same steps" in state.stop_detail
+
+
+@pytest.mark.asyncio
+async def test_a_rerun_without_its_pass_line_says_which_is_missing(qtbot, project, monkeypatch):
+    panel, builder, _ = _broken_smoke_loop(
+        qtbot, project, monkeypatch, "python scripts/smoke_test.py", "all good"
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU
+    assert "the last run passed but didn't show PASS functional" in state.stop_detail
+    assert "didn't show PASS functional" in str(builder.requests[-1]["messages"])
+    assert LoopState.from_json(state.to_json()).checks == state.checks
+
+
+def test_what_may_replace_an_invalidated_check():
+    from polyglot_ai.core.review import loop_verification as v
+    from polyglot_ai.core.review.loop import Finding, LoopConfig
+
+    def state(
+        status="fixed", *, output="PASS functional", new_id=3, known=2, old="PASS functional"
+    ):
+        s = LoopState(LoopConfig(), "task", last_tree="new")
+        broken = _coverage_check(
+            "python scripts/smoke_test.py" if old.startswith("PASS") else "pytest a.py", old
+        )
+        broken.update(check_id=1, invalidated=True, passed=False, known_checks=known)
+        new = _coverage_check(
+            "python scripts/smoke_v2.py" if old.startswith("PASS") else "pytest b.py", output
+        )
+        new["check_id"] = new_id
+        s.checks = [broken, new]
+        s.ledger["F1"] = Finding("F1", "low", "a", 1, "t", status=status)
+        s.ledger["F1"].evidence_impact, s.ledger["F1"].evidence_checks = "invalidated", "C1"
+        return s
+
+    def replaced(s, **kw):
+        v.replace_invalidated(s, **kw)
+        return not v.invalidated(s)
+
+    assert replaced(state())
+    assert not replaced(state("open"))  # the builder's word is not enough
+    assert not replaced(state(new_id=2))  # it was there all along
+    # No recorded steps to compare: only a review that saw it will do.
+    assert not replaced(state(old="3 passed", output="4 passed"))
+    assert replaced(state(old="3 passed", output="4 passed"), reviewed=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["needs_input — three or five", "blocked — no database"])
+async def test_the_builders_own_check_cannot_answer_for_the_user(qtbot, project, status):
+    builder = _Model(
+        "claude_oauth",
+        [_write(1, "src/upload.py", "x\n"), _say(f"STATUS: {status}"), _say("STATUS: completed")],
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._settings_for_test["ai.completion_check"] = True
+
+    state = await _run(panel)
+
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user
+    assert reviewer.requests == [] and len(builder.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_queued_message_is_read_before_the_builder_is_sent_back(qtbot, project):
+    from polyglot_ai.ui.panels.chat_queue import QueuedMessage
+
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "x\n"),
+            _say("STATUS: partial — the second file"),
+            _say("Left it alone.\nSTATUS: completed"),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._settings_for_test["ai.completion_check"] = True
+    stream = builder.stream_chat
+
+    async def stream_chat(**kw):
+        async for chunk in stream(**kw):
+            if len(builder.requests) == 2 and not panel._message_queue.items:
+                panel._message_queue.add(
+                    QueuedMessage(
+                        "Do not edit second.py",
+                        "Do not edit second.py",
+                        panel._current_conversation,
+                        model=panel._review_loop.state.builder_id,
+                    )
+                )
+            yield chunk
+
+    builder.stream_chat = stream_chat
+    state = await _run(panel)
+
+    assert "Do not edit second.py" in str(builder.requests[2]["messages"][-1])
+    assert state.answers == ["Do not edit second.py"]
+    assert "Do not edit second.py" in str(reviewer.requests[0]["messages"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeats,blocked", [(3, False), (4, False), (3, True)])
+async def test_reminder_cannot_turn_a_failed_check_into_approval(
+    qtbot, project, monkeypatch, repeats, blocked
+):
+    from polyglot_ai.core.ai.tool_results import ToolFailure
+
+    output = _BLOCKED if blocked else ToolFailure("1 failed, 3 passed\n[exit code: 1]", 1)
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            *[_run_command(i + 2, "pytest") for i in range(repeats)],
+            _say("STATUS: completed"),
+            _say("STATUS: completed"),
+        ],
+        [_verdict("approve")],
+        lambda command: output,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+
+    assert reviewer.requests and state.stop == Stop.NEEDS_YOU
+    assert not state.checks_ok()
+    (check,) = state.checks
+    assert not check["passed"] and check["exit"] == 1
+    assert check["sandbox_blocked"] is blocked
+    assert "Polyglot AI:" not in check["output"]
+    assert "Try a different approach" in str(builder.requests[repeats + 1]["messages"])
+
+
+def test_activity_and_checks_agree_with_execution_status():
+    from polyglot_ai.core.ai.tool_results import DeferredTool, ToolContent, ToolFailure
+    from polyglot_ai.ui.panels.chat_panel import format_tool_activity
+
+    for output, passed, code in (
+        (ToolContent("Error handling tests\n3 passed"), True, 0),
+        (ToolContent("example [exit code: 1]"), True, 0),
+        (ToolFailure("3 tests ran", 2), False, 2),
+        ("1 failed, 3 passed\n[exit code: 1]", False, 1),
+        (_BLOCKED, False, 1),
+    ):
+        (check,) = checks_run(_command_result("pytest", output))
+        assert check["passed"] is passed and check["exit"] == code
+        html, failed = format_tool_activity("Ran command", "{}", output)
+        assert failed is not passed and html.startswith("✓" if passed else "✗")
+    assert not checks_run(_command_result("pytest", DeferredTool()))
+
+
+@pytest.mark.asyncio
+async def test_new_instruction_during_completion_defers_write(qtbot, project):
+    from polyglot_ai.ui.panels import chat_queue
+
+    async def during_completion():
+        chat_queue.queue_message(panel, "Do not edit second.py")
+        return _write(2, "second.py", "unwanted\n")
+
+    builder = _edited(_say("Done."), during_completion, _say("Understood.\nSTATUS: completed"))
+    panel = _panel(qtbot, project, builder, _Model("openai_oauth", [_verdict("approve")]))
+    panel._settings_for_test["ai.completion_check"] = True
+    state = await _run(panel)
+    assert not (project / "second.py").exists()
+    assert state.answers == ["Do not edit second.py"]
+    followup = builder.requests[3]["messages"]
+    assert followup[-1]["content"] == state.answers[0]
+    assert followup[-3]["role"] == "tool" and "Deferred" in followup[-3]["content"]
+
+
+@pytest.mark.asyncio
+async def test_an_audit_counts_a_file_whose_text_starts_like_an_error(qtbot, project):
+    (project / "src" / "upload.py").write_text("Error: = 'how it starts'\n", encoding="utf-8")
+    reviewer = _Model("openai_oauth", [_audit_read(), _verdict(findings=[FINDING])])
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), reviewer)
+    state = await _audit(panel)
+    assert state.stop == Stop.AUDIT, state.stop_detail

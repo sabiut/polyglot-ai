@@ -152,7 +152,9 @@ async def run_review(
     (findings without evidence); it is asked once, and the answer to it
     is the verdict if it can be read, else the first one stands.
     """
-    from polyglot_ai.core.ai.context_budget import prepare
+    from polyglot_ai.core.ai.context_budget import RequestPrefix, prepare
+
+    prefix = RequestPrefix()
 
     allowed = {t["function"]["name"] for t in tools} & {*READ_TOOLS, *OWN_TOOLS}
     first: dict = {"role": "user", "content": request}
@@ -173,7 +175,9 @@ async def run_review(
         # some providers refuse a history of tool calls without them.
         if ensure_active:
             ensure_active()
-        fitted = compact_request(prepare(messages, system_prompt, tools, model_id, max_tokens))
+        fitted = compact_request(
+            prepare(messages, system_prompt, tools, model_id, max_tokens, prefix=prefix)
+        )
         text, calls, usage = await _one_reply(
             provider, model_id, system_prompt, fitted.messages, tools, max_tokens
         )

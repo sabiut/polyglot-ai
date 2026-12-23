@@ -50,7 +50,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from polyglot_ai.core.ai import model_resolver
+from polyglot_ai.core.ai import model_resolver, tool_results
 from polyglot_ai.core.sandbox import SandboxBlocked, env_command
 from polyglot_ai.core.review import loop_verification as verification
 from polyglot_ai.core.review.loop import (
@@ -1016,6 +1016,10 @@ class ReviewLoop:
     def __init__(self, panel: "ChatPanel", state: LoopState) -> None:
         self.panel = panel
         self.state = state
+        from polyglot_ai.core.ai.context_budget import RequestPrefix
+
+        self.prefix = RequestPrefix()
+        self.excerpts = {}
         self.tracker = None
         self._start_model = panel._model_picker.current_id()
         self._agent_before = panel._agent_mode
@@ -1046,6 +1050,9 @@ class ReviewLoop:
         self.check_trees.pop(call.id, None)
         before = await self.tracker.snapshot() if command else None
         self.ensure_active()
+        # A snapshot can take long enough for new instructions to arrive.
+        if command and chat_queue.pending(self.panel):
+            return tool_results.DeferredTool()
         output = await self._registry.execute(call.function_name, arguments)
         self.ensure_active()
         if before and before == await self.tracker.snapshot():
@@ -1157,6 +1164,7 @@ class ReviewLoop:
                     return
                 state.pending_tree = tree
                 state.checks = settle_checks(state.checks, tree)
+                verification.replace_invalidated(state)
                 if state.checks_waived != tree:
                     state.checks_waived = ""
                 state.pause_tree = ""
@@ -1224,7 +1232,9 @@ class ReviewLoop:
                     # Nothing has changed since the reviewer approved it, so
                     # another review would only repeat that verdict. The
                     # checks decide, or you do.
-                    if not state.needs_checks() or state.checks_waived == tree:
+                    if not state.needs_checks() or (
+                        state.checks_waived == tree and not verification.invalidated(state)
+                    ):
                         state.pending_tree = ""
                         await self._approved(cumulative)
                         state.finish(Stop.APPROVED)
@@ -1234,6 +1244,15 @@ class ReviewLoop:
                     state.phase, state.fix_reason = Phase.FIX.value, "checks"
                     state.phase_started = True
                     state.waiting_for_user = True
+                    if verification.invalidated(state):
+                        state.finish(
+                            Stop.NEEDS_YOU,
+                            "Invalidated evidence needs a fresh run on these files, with the "
+                            "same command or a new one that proves the same steps. "
+                            + checks_summary(state)
+                            + ". Reply to retry.",
+                        )
+                        return
                     if state.config.require_functional:
                         gaps = ", ".join(
                             verification.LABELS[k] for k in verification.missing(state)
@@ -1411,6 +1430,8 @@ class ReviewLoop:
                 + ("failing checks" if status == "verification_failed" else "unfinished work")
             )
             conversation.messages.append(Message(role="user", content=_KEEP_GOING, origin="app"))
+            # Last, so what you wrote in the meantime has the final word.
+            chat_queue.deliver(panel)
             since = len(conversation.messages)
             await panel._persist_conversation()
         panel._set_agent_status("Review loop · recording the changes...")
@@ -1740,7 +1761,8 @@ class ReviewLoop:
                 on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
                 result=result,
                 follow_up=lambda reply: (
-                    evidence_request(reply, state.floor)
+                    verification.impact_problem(state, reply)
+                    or evidence_request(reply, state.floor)
                     or (
                         verification.evidence_problem(state, reply.requirements, cumulative.patches)
                         if state.config.require_evidence and reply.verdict == "approve"
@@ -1769,11 +1791,21 @@ class ReviewLoop:
             )
             return "done", Stop.CHANGED
         self.ensure_active()
+        invalid = verification.impact_problem(state, result.reply)
+        if invalid:
+            self.state.stop_detail = (
+                "The reviewer could not identify which checks were invalid. " + invalid
+            )
+            return "done", Stop.FAILED
         problem = verification.evidence_problem(
             state, result.reply.requirements, cumulative.patches
         )
         apply_review(state, result.reply, changes.paths)
-        state.evidence_verified = bool(not state.audit and not problem)
+        verification.note_known_checks(state)
+        verification.replace_invalidated(state, reviewed=True)
+        state.evidence_verified = bool(
+            not state.audit and not problem and not verification.invalidated(state)
+        )
         if (
             state.config.require_evidence
             and problem
@@ -1803,6 +1835,7 @@ class ReviewLoop:
             "requirements",
             "answers_reviewed",
             "evidence_verified",
+            "checks",
         ):
             setattr(self.state, field, getattr(state, field))
         add_review_card(panel, review_card(state, result), reviewer)
@@ -1955,7 +1988,7 @@ class ReviewLoop:
             result = await read_tool(name, arguments)
             # Count actual current file contents, never a directory listing,
             # an error, a historical blob or the model's own coverage claim.
-            if name == "file_read" and result.strip() and not result.lstrip().startswith("Error:"):
+            if name == "file_read" and result.strip() and not tool_results.failed(result):
                 _, relative = resolve_project_path(self.tracker.root, json.loads(arguments)["path"])
                 inspected.add(relative)
             return result
@@ -2303,6 +2336,8 @@ def _covers(new: dict, old: dict) -> bool:
 
 def _replaces(new: dict, old: dict) -> bool:
     """Whether a later pass settles ``old``, which didn't pass."""
+    if old.get("invalidated"):
+        return False
     if old.get("runner_missing") or old.get("sandbox_blocked"):
         # A missing tool or sandbox refusal gives no test result. A project
         # can provide another way to run the check, such as a container.
@@ -2327,6 +2362,25 @@ def combine_checks(checks: list[dict]) -> list[dict]:
         ):
             # A retry that never started cannot erase a real test failure.
             continue
+        if previous and (previous.get("invalidated") or previous.get("reverified")):
+            # Only an exact rerun proving the affected assertions can restore credit.
+            goals = previous.get("observations", [])
+            kept = {k: previous[k] for k in ("require_count", "known_checks") if k in previous}
+            check = dict(check, **kept)
+            unproven = [goal for goal in goals if goal not in check.get("observations", [])]
+            uncounted = bool(check.get("require_count") and not verification.test_count(check))
+            if not check.get("passed") or unproven or uncounted:
+                ran = bool(check.get("passed"))
+                check = dict(
+                    check,
+                    passed=False,
+                    invalidated=True,
+                    observations=goals,
+                    unproven=unproven if ran else [],
+                    uncounted=ran and uncounted,
+                )
+            else:
+                check = dict(check, reverified=True)
         latest.pop(key, None)
         latest[key] = check
     passes = []
@@ -2342,6 +2396,12 @@ def combine_checks(checks: list[dict]) -> list[dict]:
 
 def settle_checks(checks: list[dict], tree: str) -> list[dict]:
     """Drop earlier passes only when covered on the final snapshot."""
+    checks = [
+        dict(c, passed=False, invalidated=True)
+        if c.get("reverified") and c.get("tree") != tree
+        else c
+        for c in checks
+    ]
     current = [c for c in checks if c.get("passed") and c.get("tree") == tree]
     return [
         c
@@ -2933,14 +2993,11 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
                 for entry in checks:
                     entry["passed"] = False
             continue
-        output = message.content or ""
-        code = re.search(r"\[exit code: (-?\d+)\]\s*$", output)
-        failed = (
-            not output
-            or bool(code and int(code[1]))
-            or isinstance(output, SandboxBlocked)
-            or output.startswith(("Error", "Command blocked", "Blocked", "User rejected"))
-        )
+        if isinstance(message.content, tool_results.DeferredTool):
+            continue  # No execution, so don't replace any earlier evidence.
+        output = message.content if message.content is not None else ""
+        code = tool_results.exit_code(output)
+        failed = tool_results.failed(output) or (not output and code is None)
         # Store only redacted labels and fingerprints in the check report.
         # Deduplicate by their full values, never by the shortened display label.
         directory = str(json.loads(call.arguments).get("workdir") or ".")
@@ -2976,7 +3033,7 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
                 "observations": observations,
                 "empty_suite": empty_suite,
                 "service": hashlib.sha256(service.encode()).hexdigest() if service else "",
-                "exit": int(code[1]) if code else "unknown" if failed else 0,
+                "exit": code if code is not None else "unknown" if failed else 0,
                 "passed": passed and (trees is None or call.id in trees),
                 "changed_files": not failed and trees is not None and call.id not in trees,
                 "sandbox_blocked": isinstance(output, SandboxBlocked),

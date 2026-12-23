@@ -193,6 +193,7 @@ def test_request_metrics_distinguish_missing_cache_and_zero():
     text = v.efficiency(LoopState.from_json(state.to_json()))
     assert "Builder · 2 requests" in text and "Reviewer · 1 request" in text
     assert "1/2 requests · 70 cached · 30 uncached" in text
+    assert "Average reported input · 100" in text
     assert "0 cached · 100 uncached" in text
     assert "Repeated file reads · 2" in text and "compacted history · 3" in text
 
@@ -345,3 +346,242 @@ def test_current_bad_health_overrides_browser_and_smoke_but_not_project_checks()
     state.config.require_functional = True
     state.checks[-1]["tree"] = "old"
     assert not state.needs_checks() and v.level(state) == 5
+
+
+def _verified_stack():
+    state = _state()
+    state.config.fix_minor = False
+    state.checks = [
+        dict(
+            command="manage.py test",
+            check_id=6,
+            kind="test",
+            passed=True,
+            tree="snapshot",
+            output="Ran 8 tests in 0.2s OK",
+        ),
+        dict(
+            command="npx playwright test",
+            check_id=7,
+            kind="test",
+            passed=True,
+            tree="snapshot",
+            output="2 passed",
+            observations=["runtime", "functional", "browser"],
+        ),
+        dict(
+            command="python smoke.py",
+            check_id=8,
+            kind="test",
+            passed=True,
+            tree="snapshot",
+            observations=["runtime", "functional", "persistence"],
+        ),
+    ]
+    state.requirements = [dict(text="Save tasks", status="met", note="C8 survived restart")]
+    state.evidence_verified = True
+    return state
+
+
+def test_step_citations_counts_and_single_command_list():
+    state = _verified_stack()
+    sections = []
+    compact = report(state, {}, sections=sections)
+    assert "Level 5" in compact and compact.count("3/3 checks passed") == 1
+    assert "C6 (8 tests run)" in compact and "C7 (2 passed)" in compact
+    assert "C8" in next(line for line in compact.splitlines() if "persistence" in line)
+    assert "python smoke.py" not in compact
+    assert report(state, {}).count("python smoke.py") == 1
+    state.checks[1]["tree"] = "older"
+    assert "C7" not in v.summary(state)
+    assert "2/3" in v.summary(state)
+    assert v.evidence_problem(state, [dict(text="Save tasks", status="met", note="C8 and C7")], {})
+
+
+@pytest.mark.parametrize(
+    "impact,level", [("unaffected", 5), ("potentially_affected", 4), ("invalidated", 1)]
+)
+def test_low_finding_affects_evidence_independently_of_severity(impact, level):
+    from polyglot_ai.core.review.loop import ReviewReply, apply_review, decide_after_review
+
+    state = _verified_stack()
+    state.rounds.clear()
+    finding = dict(
+        severity="low",
+        title="Custom URL can produce a false pass",
+        file="smoke.py",
+        evidence="restart(db)",
+        evidence_impact=impact,
+        affected_checks=["C8"],
+        evidence_reason="Check the service URL",
+    )
+    apply_review(state, ReviewReply("approve", "", [], [finding], ""), {"smoke.py"})
+    state = LoopState.from_json(state.to_json())
+    assert v.level(state) == level
+    assert "Check the service URL" in report(state, {})
+    assert state.ledger["F1"].evidence_checks == "C8"
+    if impact == "invalidated":
+        assert decide_after_review(state) == ("fix", "findings")
+        assert "C8" not in v.evidence_list(state)
+        assert "persistence" in v.missing(state)
+        assert "C7" in v.evidence_list(state)
+        state.config.require_checks = state.config.require_functional = False
+        state.ledger["F1"].status = "fixed"
+        assert state.needs_checks() and decide_after_review(state) == ("fix", "checks")
+    else:
+        assert decide_after_review(state) == ("done", Stop.APPROVED)
+        assert state.ledger["F1"].status == "parked"
+        assert ("Potentially affected" in v.summary(state)) == (level == 4)
+
+
+def test_compaction_savings_cache_rates_and_preserved_recent_results():
+    from polyglot_ai.core.ai.context_budget import prepare
+
+    source = "line\n" * 400
+    success = "collecting\n" * 1200 + "12 passed"
+    failed = "collecting\n" * 1200 + "FAILED\n[exit code: 1]"
+    history = [dict(role="user", content="do it")]
+    for i, (tool, output) in enumerate(
+        [
+            ("file_read", source),
+            ("shell_exec", success),
+            ("shell_exec", failed),
+            ("file_read", source),
+            ("file_read", source),
+        ]
+    ):
+        call = dict(id=str(i), function=dict(name=tool, arguments="{}"))
+        history.extend(
+            [
+                dict(role="assistant", tool_calls=[call]),
+                dict(role="tool", tool_call_id=str(i), content=output),
+            ]
+        )
+    original = json.dumps(history)
+    req = prepare(history, source, None, "claude")
+    smaller = v.compact_request(req, source)
+    assert smaller.messages[-4:] == history[-4:]
+    assert smaller.messages[6]["content"] == failed
+    assert "shortened" in smaller.messages[4]["content"]
+    assert "project context" in smaller.messages[2]["content"]
+    assert smaller.saved_tokens == req.estimated - smaller.estimated > 0
+    assert json.dumps(history) == original
+    metrics = v.request_metrics(smaller, dict(prompt_tokens=200, cached_tokens=150))
+    state = _state()
+    state.usage = [{"phase": "build", "in": 200, **metrics}]
+    text = v.efficiency(LoopState.from_json(state.to_json()))
+    assert "75.0%" in text and f"{smaller.saved_tokens:,} tokens" in text
+    assert "peak reported input 200" in text
+
+
+def test_budget_compaction_and_prefix_invalidation():
+    from polyglot_ai.core.ai.context_budget import RequestPrefix, prepare
+
+    prefix = RequestPrefix()
+    tools = [dict(function=dict(name="read"))]
+    messages = [dict(role="user", content="old " * 2000), dict(role="user", content="new")]
+    for prompt in ["one", "one", "new system"]:
+        for name in ("read", "write_file"):
+            tools[0]["function"]["name"] = name
+            req = prepare(messages, prompt, tools, "m", output=100, window=1000, prefix=prefix)
+            assert req == prepare(messages, prompt, tools, "m", output=100, window=1000)
+            assert req.saved_tokens == estimate(messages) - estimate(req.messages) > 0
+
+
+def test_invalidated_claim_requires_current_ids_and_quoted_evidence():
+    from polyglot_ai.core.review.loop import ReviewReply
+
+    state = _verified_stack()
+    finding = dict(
+        evidence_impact="invalidated", affected_checks=["C8", "C20"], evidence="restart(db)"
+    )
+    reply = ReviewReply("approve", "", [], [finding], "")
+    assert v.impact_problem(state, reply)
+    finding["affected_checks"] = ["C8"]
+    assert not v.impact_problem(state, reply)
+    finding.pop("evidence")
+    assert v.impact_problem(state, reply)
+    assert v.level(state) == 5
+
+
+def test_legacy_false_pass_finding_warns_until_reassessed():
+    from polyglot_ai.core.review.loop import ReviewReply, apply_review
+
+    state = _verified_stack()
+    state.rounds.clear()
+    finding = dict(
+        severity="low",
+        title="Custom smoke-test URLs can produce a false persistence pass",
+        body="A different service can pass without restarting the tested database.",
+    )
+    apply_review(state, ReviewReply("approve", "", [], [finding], ""), set())
+    assert "Evidence warning" in v.summary(state) and v.level(state) == 4
+    state.round += 1
+    apply_review(
+        state, ReviewReply("approve", "", [dict(id="F1", status="withdrawn")], [], ""), set()
+    )
+    assert not v.concerns(state) and v.level(state) == 5
+
+
+def test_prefix_preserves_tool_order_but_never_restores_removed_permissions():
+    from polyglot_ai.core.ai.context_budget import RequestPrefix
+
+    prefix = RequestPrefix()
+    read = dict(function=dict(name="file_read"))
+    write = dict(function=dict(name="file_write"))
+    original = prefix.tools([read, write])
+    assert prefix.tools([write, read]) is original
+    assert prefix.tools([read]) == [read]
+    read["function"]["name"] = "list_directory"
+    assert prefix.tools([read]) == [read]
+    assert original[0]["function"]["name"] == "file_read"
+
+
+def test_new_duplicate_between_compactions_keeps_previous_prompt_prefix():
+    messages = [dict(role="user", content="first"), dict(role="tool", content="a" * 2000)]
+    messages += [dict(role="assistant", content=str(i)) for i in range(10)]
+    before = v.compact_history(messages)
+    messages.extend(
+        [dict(role="assistant", content="again"), dict(role="tool", content="a" * 2000)]
+    )
+    assert v.compact_history(messages)[: len(before)] == before
+    messages.extend([dict(role="assistant", content="done")] * 6)
+    assert "Identical" in v.compact_history(messages)[1]["content"]
+
+
+def test_reopened_legacy_report_flags_false_persistence_pass_without_rewriting_verdict():
+    from polyglot_ai.core.review.loop import Finding
+
+    state = _verified_stack()
+    state.ledger["F1"] = Finding(
+        "F1",
+        "low",
+        "smoke.py",
+        2,
+        "Custom URLs can produce a false persistence pass",
+        status="parked",
+    )
+    data = json.loads(state.to_json())
+    for key in ("evidence_impact", "evidence_reason", "evidence_checks"):
+        data["ledger"]["F1"].pop(key)
+    restored = LoopState.from_json(json.dumps(data))
+    assert restored.converged and v.level(restored) == 4
+    assert "Evidence warning" in v.summary(restored)
+
+
+def test_stale_requirement_citation_cannot_keep_level_five():
+    state = _verified_stack()
+    state.checks[2]["check_id"] = 9
+    assert not v.missing(state)
+    assert v.level(state) == 4 and "references checked" not in v.summary(state)
+    state.requirements[0]["note"] = "C9"
+    assert v.level(state) == 5
+    state.checks[0]["output"] = "2 passed 1 failed"
+    assert v.level(state) == 4
+
+
+def test_a_versioned_smoke_script_is_recognised_but_a_helper_is_not():
+    for name in ("smoke_test.py", "smoke_v2.py", "smoke_test2.py", "smoke-test-v3.sh", "e2e_2.js"):
+        assert v.runner(["python", f"scripts/{name}"]) == "functional", name
+    for name in ("smoke_data.py", "smoke_test_setup.py", "smoke_v2.txt", "mysmoke_v2.py"):
+        assert v.runner(["python", f"scripts/{name}"]) == "", name

@@ -16,6 +16,7 @@ from polyglot_ai.constants import (
     COMMAND_TIMEOUT,
     DANGEROUS_COMMANDS,
 )
+from polyglot_ai.core.ai.tool_results import ToolFailure
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 _OWN_GROUP: dict = {"start_new_session": True} if os.name == "posix" else {}
 
 
-class SandboxBlocked(str):
+class SandboxBlocked(ToolFailure):
     """A policy refusal from the execution boundary. Child output is always plain text."""
 
 

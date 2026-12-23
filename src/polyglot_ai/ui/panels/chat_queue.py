@@ -160,20 +160,32 @@ def queue_message(panel: "ChatPanel", text: str) -> None:
     panel._attachments.clear()
 
 
-def deliver(panel: "ChatPanel") -> bool:
-    """Give the waiting messages to the model that is working. True if any were."""
-    queue = panel._message_queue
+def pending(panel: "ChatPanel") -> list[QueuedMessage]:
+    """Only the corrections addressed to this conversation and running model."""
     conversation = panel._current_conversation
-    if not queue.items or conversation is None:
-        return False
+    if not panel._message_queue.items or conversation is None:
+        return []
     loop = panel._review_loop
     if loop is not None and panel._workflow_read_only:
-        return False  # approved already: only the commit message is being written
-    if any(item.conversation is not conversation for item in queue.items):
-        return False
+        return []  # approved already: only the commit message is being written
     recipient = loop.state.builder_id if loop is not None else panel._run_model
-    if not recipient or any(item.model != recipient for item in queue.items):
-        return False  # for another model: sent, or handed back, when this one ends
+    if not recipient:
+        return []
+    return [
+        item
+        for item in panel._message_queue.items
+        if item.conversation is conversation and item.model == recipient
+    ]
+
+
+def deliver(panel: "ChatPanel") -> bool:
+    """Give the waiting messages to the model that is working. True if any were."""
+    items = pending(panel)
+    if not items:
+        return False
+    queue = panel._message_queue
+    conversation = panel._current_conversation
+    loop = panel._review_loop
     from polyglot_ai.ui.panels.chat_review_loop import ImageUnavailable
 
     task = next(
@@ -181,7 +193,8 @@ def deliver(panel: "ChatPanel") -> bool:
         None,
     )
     delivered = False
-    for item in queue.take():
+    for item in items:
+        queue.remove(item)
         if loop is not None:
             try:
                 message = loop.follow_up(item)

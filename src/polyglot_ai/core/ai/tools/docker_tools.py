@@ -9,6 +9,8 @@ import re
 import shutil
 import subprocess
 
+from polyglot_ai.core.ai.tool_results import ToolContent
+
 logger = logging.getLogger(__name__)
 
 # Environment variable names that likely contain secrets. Values are
@@ -164,8 +166,8 @@ async def docker_container_logs(args: dict) -> str:
         # Truncate very long logs
         if len(output) > 10_000:
             output = output[-10_000:]
-            return f"[logs truncated, showing last 10000 chars]\n{output}"
-        return output
+            output = f"[logs truncated, showing last 10000 chars]\n{output}"
+        return ToolContent(output)
     except subprocess.TimeoutExpired:
         return "Error: Command timed out"
     except Exception as exc:

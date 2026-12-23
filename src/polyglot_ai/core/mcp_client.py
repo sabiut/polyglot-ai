@@ -643,7 +643,10 @@ class MCPClient:
 
             output = redact_sensitive_output(output)
             output = redact_secrets_in_content(output)
-            return output
+            from polyglot_ai.core.ai.tool_results import ToolContent, ToolFailure
+
+            failed = getattr(result, "isError", False) is True
+            return ToolFailure(output) if failed else ToolContent(output)
         except Exception as e:
             from polyglot_ai.core.security import sanitize_error
 

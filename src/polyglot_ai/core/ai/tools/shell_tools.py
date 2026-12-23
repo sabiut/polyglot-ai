@@ -135,7 +135,11 @@ async def shell_exec(sandbox, args: dict) -> str:
     result = output if output else "(no output)"
     if returncode != 0:
         result += f"\n[exit code: {returncode}]"
-    return SandboxBlocked(result) if blocked else result
+    if blocked:
+        return SandboxBlocked(result, returncode)
+    from polyglot_ai.core.ai.tool_results import ToolContent, ToolFailure
+
+    return ToolFailure(result, returncode) if returncode != 0 else ToolContent(result)
 
 
 def _extract_real_url(ddg_url: str) -> str:

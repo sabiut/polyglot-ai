@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS review_loops (
 """
 
 # Latest schema version
-LATEST_VERSION = 9
+LATEST_VERSION = 10
 
 
 class Database:
@@ -135,6 +135,7 @@ class Database:
             7: self._migrate_v7,
             8: self._migrate_v8,
             9: self._migrate_v9,
+            10: self._migrate_v10,
         }
         assert max(migration_steps) == LATEST_VERSION, (
             f"LATEST_VERSION ({LATEST_VERSION}) != max migration ({max(migration_steps)})"
@@ -256,6 +257,13 @@ class Database:
         """Add review_loops: a review loop's state, per conversation."""
         await self._conn.executescript(SCHEMA_V9_SQL)
 
+    async def _migrate_v10(self) -> None:
+        """Keep execution status separate from tool text across reloads and forks."""
+        if not await self._column_exists("messages", "tool_status"):
+            await self._conn.execute("ALTER TABLE messages ADD COLUMN tool_status TEXT")
+        if not await self._column_exists("messages", "tool_exit"):
+            await self._conn.execute("ALTER TABLE messages ADD COLUMN tool_exit INTEGER")
+
     async def _migrate_v8(self) -> None:
         """Message provenance and stable task identity. Never infer origin from a prefix."""
         if not await self._column_exists("messages", "origin"):
@@ -312,6 +320,8 @@ class Database:
             "project_root",
             "origin",
             "task_id",
+            "tool_status",
+            "tool_exit",
         }
     )
 
@@ -441,11 +451,16 @@ class Database:
         task_id: str | None = None,
     ) -> int:
         tc_json = json.dumps(tool_calls) if tool_calls else None
+        status = code = None
+        if role == "tool":
+            from polyglot_ai.core.ai.tool_results import stored_status
+
+            status, code = stored_status(content)
         cursor = await self.execute(
             """INSERT INTO messages
                (conversation_id, role, content, tool_calls, tool_call_id,
-                model, tokens_in, tokens_out, reasoning_content, origin, task_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                model, tokens_in, tokens_out, reasoning_content, origin, task_id, tool_status, tool_exit)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 conversation_id,
                 role,
@@ -458,6 +473,8 @@ class Database:
                 reasoning_content,
                 origin,
                 task_id,
+                status,
+                code,
             ),
         )
         await self.execute(
@@ -472,6 +489,10 @@ class Database:
             (conversation_id,),
         )
         for row in rows:
+            if row.get("tool_status") and row["role"] == "tool":
+                from polyglot_ai.core.ai.tool_results import restore
+
+                row["content"] = restore(row["content"], row["tool_status"], row["tool_exit"])
             if row.get("tool_calls"):
                 row["tool_calls"] = json.loads(row["tool_calls"])
         return rows
@@ -621,7 +642,7 @@ class Database:
 
         messages = await self.fetchall(
             "SELECT id, role, content, tool_calls, tool_call_id, model, tokens_in, tokens_out, "
-            "reasoning_content, origin, task_id "
+            "reasoning_content, origin, task_id, tool_status, tool_exit "
             "FROM messages WHERE conversation_id = ? AND id <= ? ORDER BY id",
             (conv_id, fork_message_id),
         )
@@ -660,8 +681,8 @@ class Database:
                 cursor2 = await self._conn.execute(
                     """INSERT INTO messages
                        (conversation_id, role, content, tool_calls, tool_call_id,
-                        model, tokens_in, tokens_out, reasoning_content, origin, task_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        model, tokens_in, tokens_out, reasoning_content, origin, task_id, tool_status, tool_exit)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         new_conv_id,
                         msg["role"],
@@ -674,6 +695,8 @@ class Database:
                         msg["reasoning_content"],
                         msg["origin"],
                         msg["task_id"],
+                        msg["tool_status"],
+                        msg["tool_exit"],
                     ),
                 )
                 new_msg_id = cursor2.lastrowid

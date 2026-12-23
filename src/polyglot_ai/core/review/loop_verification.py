@@ -183,7 +183,10 @@ def runner(argv: list[str]) -> str:
         if rest[:1] in (["test:e2e"], ["e2e"], ["smoke"], ["test:smoke"]):
             return "functional"
     if re.fullmatch(
-        r"(?:smoke[_-]?test|test[_-]?smoke|e2e|test[_-]?e2e|smoke)\.(?:py|sh|js|mjs)", base
+        # A version may follow: a repaired script is often saved as smoke_v2.py.
+        r"(?:smoke[_-]?test|test[_-]?smoke|e2e|test[_-]?e2e|smoke)(?:[_-]?v?\d+)?"
+        r"\.(?:py|sh|js|mjs)",
+        base,
     ):
         return "functional"
     if base == "pytest" and _pytest_workflow(rest):
@@ -293,7 +296,7 @@ def _snapshot_checks(state):
 
 
 def current(state):
-    return [c for c in _snapshot_checks(state) if c.get("passed")]
+    return [c for c in _snapshot_checks(state) if c.get("passed") and not c.get("invalidated")]
 
 
 def runtime_unconfirmed(state):
@@ -363,8 +366,201 @@ def assign_ids(previous, found):
         known[key] = check["check_id"]
 
 
+def numbered(state):
+    """Use saved IDs even if checks were reordered. Legacy checks get unused IDs."""
+    used = {c["check_id"] for c in state.checks if "check_id" in c}
+    fallback = 1
+    for check in state.checks:
+        number = check.get("check_id")
+        if number is None:
+            while fallback in used:
+                fallback += 1
+            number = fallback
+            fallback += 1
+        yield f"C{number}", check
+
+
+def cited_checks(state):
+    valid = {id(c) for c in current(state)}
+    return {key: c for key, c in numbered(state) if id(c) in valid}
+
+
+def affected_ids(raw):
+    targets = raw.get("affected_checks")
+    if isinstance(targets, str):
+        targets = targets.replace(",", " ").split()
+    return {str(key).strip().upper() for key in targets} if isinstance(targets, list) else set()
+
+
+def impact_problem(state, reply):
+    """Ask for repair before letting a claim invalidate another check."""
+    from polyglot_ai.core.review.loop import _evidence
+
+    sources = cited_checks(state)
+    for raw in reply.findings:
+        if str(raw.get("evidence_impact", "")).lower().strip() != "invalidated":
+            continue
+        ids = affected_ids(raw)
+        if not ids or not ids <= sources.keys() or not _evidence(raw.get("evidence")):
+            return (
+                "For an invalidated result quote the faulty assertion in evidence and list "
+                "the current passing check IDs in affected_checks. If the impact is uncertain, "
+                "use potentially_affected. Return the complete corrected review JSON."
+            )
+    return ""
+
+
+def assess_finding(finding, raw, sources):
+    """Keep reviewer assessments separate from check output and severity."""
+    impact = str(raw.get("evidence_impact", "")).lower().strip().replace(" ", "_")
+    if impact not in {"unaffected", "potentially_affected", "invalidated"}:
+        # Older reviewers can flag a false pass in prose. Never infer a
+        # confirmed failure from wording alone.
+        if not sources or not re.search(
+            r"false (?:positive|(?:\w+ ){0,2}pass)\b|can pass (?:even |when |without )|"
+            r"does not (?:assert|verify)|can mask (?:a )?failure",
+            finding.title + " " + finding.body,
+            re.I,
+        ):
+            return
+        impact = "potentially_affected"
+    ids = affected_ids(raw) & sources.keys()
+    finding.evidence_checks = ", ".join(key for key in sources if key in ids)
+    finding.evidence_impact = impact
+    finding.evidence_reason = " ".join(
+        str(raw.get("evidence_reason") or finding.body or finding.title).split()
+    )[:400]
+    if impact == "invalidated":
+        for key in ids:
+            check = sources[key]
+            if test_count(check):
+                check["require_count"] = True
+            check.update(invalidated=True, passed=False)
+
+
+def invalidated(state):
+    return any(c.get("invalidated") for c in state.checks)
+
+
+def note_known_checks(state):
+    """Remember which commands existed when a check was invalidated.
+
+    Only one added since can take its place: an older one was no answer
+    to the finding.
+    """
+    newest = max((c.get("check_id", 0) for c in state.checks), default=0)
+    for check in state.checks:
+        if check.get("invalidated"):
+            check.setdefault("known_checks", newest)
+
+
+def replace_invalidated(state, *, reviewed=False):
+    """Let a new command take the place of an invalidated one.
+
+    Repairing a check often renames it, and the old command then has
+    nothing left to run. The reviewer must have confirmed every finding
+    that invalidated it, and the new command must pass on the final files
+    and prove the same steps. A check that recorded no steps can only be
+    matched by kind, so that needs ``reviewed``: a review that saw the
+    new command.
+    """
+    for old in [c for c in state.checks if c.get("invalidated")]:
+        ref = f"C{old.get('check_id')}"
+        findings = [
+            f
+            for f in state.ledger.values()
+            if f.evidence_impact == "invalidated" and ref in f.evidence_checks.split(", ")
+        ]
+        if (
+            "known_checks" not in old
+            or not findings
+            or any(f.status not in ("fixed", "withdrawn") for f in findings)
+        ):
+            continue
+        goals = set(old.get("observations", []))
+        for new in current(state):
+            if (
+                new.get("check_id", 0) > old["known_checks"]
+                and new.get("kind") == old.get("kind")
+                and (goals <= set(new.get("observations", [])) if goals else reviewed)
+                and (test_count(new) or not old.get("require_count"))
+            ):
+                # Held to the same rule from here on: a later edit means
+                # running it again.
+                new["reverified"] = True
+                if old.get("require_count"):
+                    new["require_count"] = True
+                new["known_checks"] = max(c.get("check_id", 0) for c in state.checks)
+                state.checks = [c for c in state.checks if c is not old]
+                break
+
+
+def rerun_text(check):
+    """An invalidated check in a few words, with what its last run left unproven."""
+    text = "invalidated, rerun required"
+    if check.get("unproven"):
+        text += "; the last run passed but didn't show " + ", ".join(
+            f"PASS {goal}"
+            if goal in ("runtime", "functional", "browser", "persistence")
+            else LABELS[goal]
+            for goal in check["unproven"]
+        )
+    elif check.get("uncounted"):
+        text += "; the last run passed but didn't show how many tests ran"
+    return text
+
+
+def concerns(state):
+    return [
+        f
+        for f in state.ledger.values()
+        if f.evidence_impact in ("potentially_affected", "invalidated")
+        and f.status not in ("fixed", "withdrawn")
+    ]
+
+
+def impact_text(f):
+    checks = f" ({f.evidence_checks})" if f.evidence_checks else ""
+    return (
+        f"{f.id} · {f.evidence_impact.replace('_', ' ').capitalize()}{checks} — {f.evidence_reason}"
+    )
+
+
+def test_count(check):
+    """Only count an explicit positive summary from this test run."""
+    if check.get("kind") != "test" or not check.get("passed"):
+        return 0
+    if re.search(r"\b(?:[1-9]\d* (?:failed|errors?)|FAIL(?:ED)?)\b", check.get("output", "")):
+        return 0
+    summaries = re.findall(
+        r"\b(?:([1-9]\d{0,8}) passed|Ran ([1-9]\d{0,8}) tests?)\b", check.get("output", "")
+    )
+    if not summaries:
+        return 0
+    return int(next(filter(None, summaries[-1])))
+
+
+def evidence_rows(state):
+    checks = cited_checks(state)
+    done = verified(state)
+    for key, label in LABELS.items():
+        if (
+            key not in state.verification_plan
+            and key not in done
+            and not (key == "runtime" and runtime_unconfirmed(state))
+        ):
+            continue
+        refs = [
+            ref for ref, c in checks.items() if key in c.get("observations", []) and key in done
+        ]
+        yield label, refs
+    regression = [ref for ref, c in checks.items() if not c.get("observations") and test_count(c)]
+    if regression:
+        yield "Regression tests", regression
+
+
 def _references(state):
-    return {f"C{c.get('check_id', i)}": c["command"] for i, c in enumerate(current(state), 1)}
+    return {key: c["command"] for key, c in cited_checks(state).items()}
 
 
 def evidence_list(state) -> str:
@@ -408,17 +604,29 @@ def evidence_problem(state, rows, patches) -> str:
         note = row.get("note", "")
         if row["status"] not in ("met", "withdrawn"):
             return "A requirement is still unverified."
-        if row["status"] == "met" and not (
-            sources.intersection(re.findall(r"\bC[1-9]\d*\b", note)) or _changed_line(note, patches)
-        ):
+        cited = set(re.findall(r"\bC[1-9]\d*\b", note))
+        if row["status"] == "met" and cited - sources:
+            return "Replace outdated or unknown check IDs with current evidence."
+        if row["status"] == "met" and not (cited or _changed_line(note, patches)):
             return "Each met requirement needs a current check ID or a changed file:line reference."
     return ""
+
+
+def references_current(state):
+    if not state.evidence_verified or invalidated(state):
+        return False
+    ids = cited_checks(state).keys()
+    return all(
+        set(re.findall(r"\bC[1-9]\d*\b", row.get("note", ""))) <= ids
+        for row in state.requirements
+        if row["status"] == "met"
+    )
 
 
 def level(state) -> int:
     if not state.rounds or (state.audit and state.round == 1):
         return 0
-    if not state.checks_ok() or not current(state):
+    if invalidated(state) or not state.checks_ok() or not current(state):
         return 1
     done = verified(state)
     if runtime_unconfirmed(state):
@@ -428,81 +636,127 @@ def level(state) -> int:
         return 2
     if "functional" not in done:
         return 3
-    regression = any(
-        c.get("kind") == "test"
-        and not c.get("observations")
-        and re.search(r"\b(?:[1-9]\d* passed|Ran [1-9]\d* tests?)\b", c.get("output", ""))
-        for c in current(state)
-    )
+    regression = any(test_count(c) and not c.get("observations") for c in current(state))
     if (
         state.converged
         and regression
+        and not concerns(state)
         and state.verification_plan
         and not missing(state)
-        and state.evidence_verified
+        and references_current(state)
         and not state.waived
     ):
         return 5
     return 4
 
 
-def summary(state) -> str:
+def summary(state, *, show_count=True) -> str:
     score = level(state)
     lines = [
         f"**Verification · Level {score} · {LEVELS[score]}**"
         if score
         else "**Verification · Awaiting review**"
     ]
-    done = verified(state)
-    for key in LABELS:
-        if (
-            key not in state.verification_plan
-            and key not in done
-            and not (key == "runtime" and runtime_unconfirmed(state))
-        ):
-            continue
-        lines.append(f"- {LABELS[key]} — " + ("passed" if key in done else "not verified"))
+    checks = cited_checks(state)
+    if state.checks and show_count:
+        lines.append(f"Checks passed on these files · {len(checks)}/{len(state.checks)}")
+    rows = list(evidence_rows(state))
+    if rows:
+        lines.extend(["", "| Verification | Evidence |", "|---|---|"])
+    for label, refs in rows:
+        details = []
+        for ref in refs:
+            check = checks[ref]
+            goals = check.get("observations", [])
+            # A browser run can also establish runtime and workflow coverage.
+            # Show the count once on its most specific row.
+            primary = (
+                "browser" if "browser" in goals else "functional" if "functional" in goals else None
+            )
+            count = test_count(check) if not primary or label == LABELS[primary] else 0
+            if count:
+                # Django's "Ran N tests" can include skips. Report the run count.
+                ran = re.search(r"\bRan \d+ tests?\b", check["output"])
+                unit = f"test{'s' if count != 1 else ''} run" if ran else "passed"
+                details.append(f"{ref} ({count} {unit})")
+            else:
+                details.append(ref)
+        result = "passed" if refs else "not verified"
+        lines.append(f"| {label} — {result} | {', '.join(details) or '—'} |")
+    if rows:
+        lines.append("")
+    parked = len(state.by_status("parked"))
+    if parked:
+        lines.append(f"{parked} non-blocking finding{'s' if parked != 1 else ''} parked")
+    if invalidated(state):
+        lines.append("**Evidence invalidated. Rerun the affected checks on the final files.**")
+    for f in concerns(state):
+        lines.append("- **Evidence warning** · " + impact_text(f))
     if state.requirements:
+        if lines[-1]:
+            lines.append("")
         total = [r for r in state.requirements if r["status"] != "withdrawn"]
         met = sum(r["status"] == "met" for r in total)
         lines.append(
             f"Requirements met · {met}/{len(total)} · "
-            + ("references checked" if state.evidence_verified else "reviewer assessment")
+            + ("references checked" if references_current(state) else "reviewer assessment")
         )
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip()
 
 
-def compact_history(messages):
+def compact_history(messages, system=""):
     """Trim only older, redundant tool payloads in a copy for this request."""
     result = list(messages)
-    shells = {
-        call.get("id")
+    functions = {
+        call["id"]: call.get("function") or {}
         for msg in messages
         if msg.get("role") == "assistant"
         for call in msg.get("tool_calls") or []
-        if isinstance(call, dict)
-        and (call.get("function") or {}).get("name") == "shell_exec"
-        and call.get("id")
+        if isinstance(call, dict) and call.get("id")
     }
+    # Compact in batches. Appending a tool exchange between boundaries
+    # leaves the previous request's prefix byte-for-byte intact.
+    cutoff = max(0, len(messages) - 4)
+    if cutoff >= 8:
+        cutoff -= cutoff % 8
     seen = set()
-    for index in range(len(messages) - 1, -1, -1):
+    for index in range(min(len(messages), cutoff + 4) - 1, -1, -1):
         message = messages[index]
         text = message.get("content")
         if message.get("role") != "tool" or not isinstance(text, str) or len(text) < 1200:
             continue
-        if index < len(messages) - 4:
-            if text in seen:
+        if index < cutoff:
+            name = functions.get(message.get("tool_call_id"), {}).get("name")
+            if name == "file_read" and system and text in system:
+                result[index] = dict(
+                    message, content="[Identical content included in project context.]"
+                )
+            elif text in seen:
                 result[index] = dict(
                     message, content="[Identical result repeated later in this conversation.]"
                 )
             elif (
-                message.get("tool_call_id") in shells
+                name == "shell_exec"
+                and not re.search(r"\[exit code: -?[1-9]\d*\]\s*$", text)
                 and len(text) > 6000
                 and re.search(r"(?m)^(?:#\d+ |Step \d+/\d+ : |\[\+\] Building )", text)
             ):
                 result[index] = dict(
                     message,
                     content=text[:1000] + "\n[Earlier build log shortened]\n" + text[-3000:],
+                )
+            elif (
+                name == "shell_exec"
+                and len(text) > 10000
+                and re.search(r"\b(?:[1-9]\d* passed|Ran [1-9]\d* tests?)\b", text[-1000:])
+                and not re.search(r"\[exit code: -?[1-9]\d*\]\s*$", text)
+                and not re.search(r"(?im)\b(?:error|failed|failure|warning|traceback)\b", text)
+            ):
+                result[index] = dict(
+                    message,
+                    content=text[:1500]
+                    + "\n[Earlier successful command output shortened]\n"
+                    + text[-2500:],
                 )
         seen.add(text)
     return result
@@ -525,6 +779,11 @@ def efficiency(state):
             if peak
             else f"{role} · {len(rows)} requests · token usage unavailable"
         )
+        measured = [u["in"] for u in rows if u.get("in")]
+        if len(measured) > 1:
+            lines.append(
+                f"Average reported input · {sum(measured) / len(measured):,.0f} tokens per request"
+            )
         known = [u for u in rows if "cached" in u]
         if known:
             cached = sum(u["cached"] for u in known)
@@ -532,8 +791,15 @@ def efficiency(state):
             lines.append(
                 f"Cache data for {len(known)}/{len(rows)} requests · {cached:,} cached · {uncached:,} uncached input tokens"
             )
+            if cached + uncached:
+                lines[-1] += f" · {cached / (cached + uncached):.1%} of reported input cached"
         else:
             lines.append("Cache usage unavailable")
+        saved = [u["saved_tokens"] for u in rows if "saved_tokens" in u]
+        if saved:
+            lines.append(
+                f"Estimated input removed by compaction · {sum(saved):,} tokens across {len(saved)} request{'s' if len(saved) != 1 else ''}"
+            )
     if any(u.get("request") for u in state.usage):
         lines.append(
             f"Requests with compacted history · {sum(bool(u.get('compacted')) for u in state.usage)}"
@@ -542,12 +808,12 @@ def efficiency(state):
     return "\n\n".join(lines) if len(lines) > 1 else "Request metrics unavailable."
 
 
-def compact_request(request):
+def compact_request(request, system=""):
     """Work on the already fitted history so a duplicate always has a surviving copy."""
     from dataclasses import replace
     from polyglot_ai.core.ai.context_budget import estimate
 
-    shortened = compact_history(request.messages)
+    shortened = compact_history(request.messages, system)
     changed = sum(a is not b for a, b in zip(request.messages, shortened))
     if not changed:
         return request
@@ -556,12 +822,14 @@ def compact_request(request):
         request,
         messages=shortened,
         trimmed=request.trimmed + changed,
+        saved_tokens=request.saved_tokens + saved,
         estimated=max(0, request.estimated - saved),
     )
 
 
 def request_metrics(request, usage):
     result = {"request": True, "compacted": bool(request.trimmed or request.omitted)}
+    result["saved_tokens"] = request.saved_tokens
     usage = usage or {}
     cached = usage.get("cached_tokens")
     if type(cached) is int and 0 <= cached <= (usage.get("prompt_tokens") or 0):

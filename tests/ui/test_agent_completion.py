@@ -431,3 +431,51 @@ async def test_restart_preserves_task_and_distinguishes_user_and_app_text(qtbot,
         assert "Remember this" in json.dumps(request.messages)
     finally:
         await db.close()
+
+
+# ── What comes before the check ─────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_what_the_user_sent_is_read_before_the_check(qtbot):
+    from polyglot_ai.ui.panels.chat_queue import QueuedMessage
+
+    class Provider(_Scripted):
+        async def stream_chat(self, **kw):
+            async for chunk in super().stream_chat(**kw):
+                if len(self.requests) == 2:  # sent as the reply is finishing
+                    panel._message_queue.add(
+                        QueuedMessage(
+                            "Do not edit second.py",
+                            "Do not edit second.py",
+                            conversation,
+                            model="fake:m",
+                        )
+                    )
+                yield chunk
+
+    provider = Provider(["read:a.py", "Done.", "Understood.", "All done."])
+    panel, conversation = _panel(qtbot, provider, _Registry())
+
+    await panel._stream_response()
+
+    # The model answers the user first, and only then checks its work.
+    assert provider.requests[2][-1]["content"] == "Do not edit second.py"
+    assert COMPLETION_CHECK not in [m.get("content") for m in provider.requests[2]]
+    assert provider.requests[3][-1]["content"] == COMPLETION_CHECK
+    assert _checks(conversation) == 1 and len(provider.requests) == 4
+    assert not panel._message_queue.items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "checks"),
+    [("completed", 0), ("needs_input — three or five", 0), ("blocked — no key", 0)],
+)
+async def test_a_stated_outcome_is_not_checked(qtbot, status, checks):
+    provider = _Scripted(["read:a.py", f"Summary.\nSTATUS: {status}", "STATUS: completed"])
+    panel, conversation = _panel(qtbot, provider, _Registry())
+
+    await panel._stream_response()
+
+    assert _checks(conversation) == checks
