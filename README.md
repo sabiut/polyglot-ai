@@ -8,7 +8,7 @@ Choose the builder and reviewer from OpenAI, Claude, Gemini and DeepSeek. You ca
 
 [Install](#install) · [Review loop](wiki/Chat.md#review-loop) · [Connect and switch providers](#connect-and-switch-ai-providers) · [Explore AWS](#aws-panel) · [User guide](https://sabiut.github.io/polyglot-ai/) · [Releases](https://github.com/sabiut/polyglot-ai/releases)
 
-![Polyglot AI Screenshot](docs/images/screenshot.png)
+![Polyglot AI showing the report of a finished review loop, with its verification results and security check](docs/images/screenshot.png)
 
 ## Connect and switch AI providers
 
