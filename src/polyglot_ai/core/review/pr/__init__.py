@@ -1,7 +1,5 @@
-"""PR Review: two models review someone else's pull request, and you decide what to say.
+"""Review GitHub pull requests and GitLab merge requests in private snapshots.
 
-``github`` asks GitHub about it, ``snapshot`` fetches it into a private
-copy, ``review`` holds the prompts, the quote check and the report, and
-``models`` what is kept. ``ui/panels/chat_pr_review.py`` drives them.
-Nothing here changes the project, runs the pull request's code or posts.
+The automated review is read-only. The workspace offers separately confirmed
+GitHub posting, container tests and a handoff to the normal local fix loop.
 """

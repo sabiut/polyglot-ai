@@ -3,8 +3,7 @@
 The rules live in ``core.review.pr``; this module drives them with the
 chat panel. The pull request is fetched into a private copy, so your
 project, branch and unfinished work are never touched, and you can go on
-editing meanwhile. Nothing is posted: **Copy review** puts what you
-ticked on the clipboard.
+editing meanwhile. Posting is a separate, user-confirmed action.
 
 What the models found is shown but isn't part of the conversation. It
 quotes a stranger's code and words, and the chat's own model has tools
@@ -41,7 +40,7 @@ from PyQt6.QtWidgets import (
 
 from polyglot_ai.core.ai import model_resolver
 from polyglot_ai.core.review.loop_changes import TrackingError, fingerprint_key
-from polyglot_ai.core.review.pr import github, report, snapshot as snapshots
+from polyglot_ai.core.review.pr import github, gitlab, report, snapshot as snapshots
 from polyglot_ai.core.review.pr.followup import FollowUp, stamp
 from polyglot_ai.core.review.pr.models import DEPTHS, PrReview, State
 from polyglot_ai.core.review.pr.review import Model, Reviewer, ReviewStopped, merge, reading
@@ -71,7 +70,7 @@ USAGE = (
     "Review a pull request with `/pr 142` or `/pr <link>`. `/pr list` shows the open ones. "
     "Add `--depth quick`, `standard` or `deep` to choose how far it goes. `/pr 142 again` checks "
     "what became of your last review's findings and reads what is new. `/pr reviews` lists your "
-    "past ones."
+    "past ones. Use /pr gitlab or /pr !142 for GitLab."
 )
 
 
@@ -92,8 +91,10 @@ def parse(arg: str) -> tuple[str, str] | None:
     if len(words) != 1:
         return None
     what = words[0]
-    if what.lower() == "list":
-        return "list", depth
+    if what.lower() in ("list", "gitlab"):
+        return what.lower(), depth
+    if re.fullmatch(r"![1-9][0-9]{0,8}", what) or gitlab.parse_link(what):
+        return what, depth
     if re.fullmatch(r"#?[1-9][0-9]{0,8}", what):
         return what.lstrip("#"), depth
     return (what, depth) if github.parse_link(what) else None
@@ -109,10 +110,10 @@ def handle_pr_command(panel: "ChatPanel", arg: str) -> None:
         show_past(panel)
         return
     parsed = parse(" ".join(words))
-    if parsed is None or (again and parsed[0] == "list"):
+    if parsed is None or (again and parsed[0] in ("list", "gitlab")):
         panel._add_system_message(USAGE)
-    elif parsed[0] == "list":
-        show_open(panel, parsed[1])
+    elif parsed[0] in ("list", "gitlab"):
+        show_open(panel, parsed[1], parsed[0] == "gitlab")
     else:
         begin(panel, *parsed, again=again)
 
@@ -124,7 +125,7 @@ def _busy(panel: "ChatPanel") -> bool:
     return False
 
 
-def show_open(panel: "ChatPanel", depth: str) -> None:
+def show_open(panel: "ChatPanel", depth: str, merge_requests: bool = False) -> None:
     """The project's open pull requests, each with a button that reviews it."""
     from polyglot_ai.core.async_utils import safe_task
 
@@ -135,29 +136,41 @@ def show_open(panel: "ChatPanel", depth: str) -> None:
     conversation = panel._current_conversation
 
     async def show() -> None:
+        prefix = "!" if merge_requests else "#"
         try:
-            rows = await asyncio.to_thread(github.list_open, Path(root))
+            rows = await asyncio.to_thread(
+                (gitlab if merge_requests else github).list_open, Path(root)
+            )
         except github.GitHubError as error:
             panel._add_system_message(str(error))
             return
         if conversation is not panel._current_conversation or root != panel._get_project_root():
             return
         if not rows:
-            panel._add_system_message("This repository has no open pull requests.")
+            panel._add_system_message(
+                "This project has no open merge requests."
+                if merge_requests
+                else "This repository has no open pull requests."
+            )
             return
         table = "\n".join(
-            f"| #{r['number']} | {report.plain(r['title'])}{' (draft)' if r['draft'] else ''} | "
+            f"| {prefix}{r['number']} | {report.plain(r['title'])}{' (draft)' if r['draft'] else ''} | "
             f"{report.plain(r['author'])} | {report.plain(r['base'])} | {r['files']} | {r['checks']} |"
             for r in rows
         )
         panel._add_system_message(
-            "**Open pull requests**\n\n| | Title | Author | Into | Files | GitHub checks |\n"
-            "|---|---|---|---|---|---|\n" + table
+            (
+                "**Open merge requests**\n\n| | Title | Author | Into | Files | GitLab checks |\n"
+                if merge_requests
+                else "**Open pull requests**\n\n| | Title | Author | Into | Files | GitHub checks |\n"
+            )
+            + "|---|---|---|---|---|---|\n"
+            + table
         )
         _add_actions(
             panel,
             [
-                (f"Review #{r['number']}", lambda url=r["url"]: begin(panel, url, depth))
+                (f"Review {prefix}{r['number']}", lambda url=r["url"]: begin(panel, url, depth))
                 for r in rows[:8]
             ],
         )
@@ -180,7 +193,7 @@ async def _finished_review(panel: "ChatPanel", pr) -> PrReview | None:
         except Exception:
             logger.warning("pull request review: a saved one can't be read", exc_info=True)
             continue
-        if review.state == State.READY:
+        if review.state == State.READY and review.pr.provider == pr.provider:
             return review
     return None
 
@@ -204,7 +217,7 @@ def show_past(panel: "ChatPanel") -> None:
             panel._add_system_message("You have no pull request reviews yet. " + USAGE)
             return
         table = "\n".join(
-            f"| {report.plain(review.pr.repository)} #{review.pr.number} | "
+            f"| {report.plain(review.pr.repository)} {review.pr.reference} | "
             f"{report.plain(review.pr.title)} | {row['created_at'][:10]} | {row['times']} | "
             f"{len(review.findings) if review.state == State.READY else 'not finished'} |"
             for row, review in rows
@@ -224,7 +237,7 @@ def show_past(panel: "ChatPanel") -> None:
             panel,
             [
                 (
-                    f"Open {review.pr.repo} #{review.pr.number}",
+                    f"Open {review.pr.repo} {review.pr.reference}",
                     lambda conv_id=row["conversation_id"]: reopen(conv_id),
                 )
                 for row, review in rows
@@ -269,7 +282,7 @@ def begin(panel: "ChatPanel", what: str, depth: str = "standard", *, again: bool
 
     if _busy(panel):
         return False
-    if not panel._get_project_root() and not github.parse_link(what):
+    if not panel._get_project_root() and not (github.parse_link(what) or gitlab.parse_link(what)):
         panel._add_system_message("Open a project first, or paste the pull request's link.")
         return False
     config = load_config(panel)
@@ -369,13 +382,13 @@ class PrRun:
     # ── The steps ──
 
     async def run(self) -> None:
-        panel, problem = self.panel, ""
+        panel, problem, chosen = self.panel, "", False
         try:
             await self._review()
         except _Declined:
-            problem = "The review was not started. Nothing was sent."
+            problem, chosen = "The review was not started. Nothing was sent.", True
         except asyncio.CancelledError:
-            problem = "Stopped by you."
+            problem, chosen = "Stopped by you.", True
         except (github.GitHubError, TrackingError, ReviewStopped) as error:
             problem = str(error)
         except Exception as error:
@@ -390,6 +403,8 @@ class PrRun:
             self.lock(False)
         if review is None:
             panel._add_system_message(problem)
+            if not chosen:  # fetching can take minutes, so you may be elsewhere
+                panel._notify_needs_you("Pull request review stopped", problem[:200])
             return
         if self.conversation is not panel._current_conversation:
             return
@@ -397,8 +412,10 @@ class PrRun:
         if not problem:
             count = len(review.findings)
             panel._notify_needs_you(
-                "Pull request reviewed",
-                f"PR #{review.pr.number}: {count or 'no'} finding{'s' if count != 1 else ''}.",
+                "Merge request reviewed"
+                if review.pr.provider == "gitlab"
+                else "Pull request reviewed",
+                f"{'MR' if review.pr.provider == 'gitlab' else 'PR'} {review.pr.reference}: {count or 'no'} finding{'s' if count != 1 else ''}.",
                 good_news=True,
             )
         elif problem != "Stopped by you.":
@@ -408,26 +425,35 @@ class PrRun:
         from polyglot_ai.constants import DATA_DIR
         from polyglot_ai.core.ai.tools.definitions import TOOL_DEFINITIONS
 
-        pr = await asyncio.to_thread(github.describe, self.what, self.project)
+        host = gitlab if self.what.startswith("!") or gitlab.parse_link(self.what) else github
+        pr = await asyncio.to_thread(host.describe, self.what, self.project)
         self.ensure_active()
-        await self._confirm(pr)
-        self.ensure_active()
-        earlier = await _finished_review(self.panel, pr)
-        self.ensure_active()
-        self._own_conversation(pr, earlier)
-        if not self.again:
-            earlier = None
-        review = self.review = PrReview(
-            uuid.uuid4().hex, pr, self.reviewer, self.challenger, self.depth
-        )
-        await self.panel._persist_conversation()
-        await save(self.panel, review, self.conversation)
+        if pr.provider != "gitlab":
+            await self._confirm(pr)
+            self.ensure_active()
+        # The candidate can change while fetching. Keep it out of the chat
+        # and database until consent covers the final revision.
+        review = PrReview(uuid.uuid4().hex, pr, self.reviewer, self.challenger, self.depth)
 
         folder = DATA_DIR / "pr-reviews"
         await asyncio.to_thread(snapshots.prune, folder)
         key = await asyncio.to_thread(fingerprint_key, DATA_DIR)
         copy = await self._fetch(review, folder, key)
         try:
+            # GitLab statistics come from the local snapshot. A replacement
+            # revision fetched after a push needs its own size check as well.
+            if review.pr.provider == "gitlab" or review.pr is not pr:
+                await self._confirm(review.pr)
+                self.ensure_active()
+            earlier = await _finished_review(self.panel, review.pr)
+            self.ensure_active()
+            self._own_conversation(review.pr, earlier)
+            self.review = review
+            if not self.again:
+                earlier = None
+            await self.panel._persist_conversation()
+            self.ensure_active()
+            await save(self.panel, review, self.conversation)
             if copy.changes.empty:
                 raise ReviewStopped("This pull request changes no files.")
             work = Reviewer(
@@ -454,7 +480,7 @@ class PrRun:
             await asyncio.to_thread(copy.close)
         self._status("checking that it is still current...")
         review.freshness, review.freshness_note = await asyncio.to_thread(
-            github.freshness, review.pr
+            _host(review.pr).freshness, review.pr
         )
         review.state = State.READY.value
 
@@ -513,7 +539,7 @@ class PrRun:
             except snapshots.Updated:
                 if attempt == 2:
                     raise
-                review.pr = await asyncio.to_thread(github.describe, pr.url, None)
+                review.pr = await asyncio.to_thread(_host(pr).describe, pr.url, None)
                 self.ensure_active()
 
     def _model(self, full_id: str) -> Model:
@@ -545,7 +571,8 @@ class PrRun:
             panel._persisted_message_count = 0
         self.conversation = panel._current_conversation
         panel._welcome.hide()
-        text = f"Review pull request #{pr.number} of {pr.repository}"
+        kind = "merge request !" if pr.provider == "gitlab" else "pull request #"
+        text = f"Review {kind}{pr.number} of {pr.repository}"
         if self.again and earlier:
             text += " again"
         self.conversation.messages.append(Message(role="user", content=text))
@@ -580,14 +607,16 @@ class PrRun:
         wanted = {model_catalog.provider_of(i) for i in ids}
         lines = pr.additions + pr.deletions
         large = pr.files > MANY_FILES or lines > MANY_LINES
-        if wanted <= agreed and not large:
+        if wanted <= agreed and not large and not pr.partial_stats:
             return
         text = (
-            f"Pull request #{pr.number} of {pr.repository}, by {pr.author}.\n\n"
+            f"{'Merge request' if pr.provider == 'gitlab' else 'Pull request'} {pr.reference} of {pr.repository}, by {pr.author}.\n\n"
             "Its code, description and discussion, and files of the repository around the "
             "changes, go to the models below. Check that your team allows this. Nothing is "
             "posted, and the pull request's code is not run."
         )
+        if pr.partial_stats:
+            text += "\n\nSome changes could not be counted. The full review size is unknown."
         if large:
             text += (
                 f"\n\nThis one is large: {pr.files} files, {lines:,} changed lines. "
@@ -646,9 +675,13 @@ async def restore(panel: "ChatPanel", conv_id: int) -> None:
         show(panel, review)
 
 
+def _host(pr):
+    return gitlab if pr.provider == "gitlab" else github
+
+
 async def _refresh(panel, review, conversation):
     live = replace(review.pr, checks=list(review.pr.checks))
-    status, note = await asyncio.to_thread(github.freshness, live)
+    status, note = await asyncio.to_thread(_host(live).freshness, live)
     if conversation is not panel._current_conversation:
         return False
     if (status, note, live.checks) != (review.freshness, review.freshness_note, review.pr.checks):
@@ -673,26 +706,36 @@ def show(panel: "ChatPanel", review: PrReview) -> None:
     if review.state == State.READY:
         actions.append(("Copy review", lambda: copy(panel, review)))
     actions.append(("Review again", again))
-    actions.append(("Open on GitHub", lambda: _open(review.pr.url)))
+    actions.append((f"Open on {review.pr.service}", lambda: _open(review.pr.url)))
     if review.freshness == "stale" and len(actions) == 3:
         actions[0], actions[1] = actions[1], actions[0]  # the next step comes first
-    _add_actions(panel, actions)
+    if review.state == State.READY:
+        from polyglot_ai.ui.panels import pr_workspace
+
+        actions.append(("Review workspace", lambda: pr_workspace.show(panel, review)))
+        if review.pr.provider == "github" and not review.posted_id:
+            actions.append(("Post review…", lambda: pr_workspace.post(panel, review)))
+        if review.findings:
+            actions.append(("Fix these…", lambda: pr_workspace.fix(panel, review)))
+    for button in _add_actions(panel, actions) or ():
+        if button.text() == "Post review…":
+            button.setProperty("prPostId", review.id)
 
 
 def _open(url: str) -> None:
     from PyQt6.QtGui import QDesktopServices
 
-    if github.parse_link(url):
+    if github.parse_link(url) or gitlab.parse_link(url):
         QDesktopServices.openUrl(QUrl(url))
 
 
 async def confirm_copy(panel: "ChatPanel", warnings: list[str], text: str) -> bool:
     """Show the full Markdown, including long reviews, without interpreting markup."""
     dialog = QDialog(panel)
-    dialog.setWindowTitle("Preview GitHub review")
+    dialog.setWindowTitle("Copy review to clipboard")
     dialog.resize(680, 480)
     layout = QVBoxLayout(dialog)
-    label = QLabel("\n".join(["Nothing will be posted to GitHub.", *warnings]))
+    label = QLabel("\n".join(["Nothing will be posted.", *warnings]))
     label.setWordWrap(True)
     layout.addWidget(label)
     preview = QPlainTextEdit(text)
@@ -733,24 +776,28 @@ def copy(panel: "ChatPanel", review: PrReview):
                 panel._add_system_message("Nothing copied. " + review.suggestion()[1])
             return
         if previous_checks != review.pr.checks:
-            panel._add_system_message("GitHub checks updated. " + report.checks_summary(review))
+            panel._add_system_message(
+                f"{review.pr.service} checks updated. " + report.checks_summary(review)
+            )
         while True:
             chosen = [f for f in review.findings if f.ticked]
             if not chosen and review.suggestion()[0] != "No problems found":
                 panel._add_system_message(
                     "Nothing copied. No findings selected. Check outstanding findings, coverage "
-                    "and GitHub checks before sharing this review."
+                    f"and {review.pr.service} checks before sharing this review."
                 )
                 return
             text = report.copy_text(review)
             checks = list(review.pr.checks)
-            warnings = ["GitHub checks · " + report.checks_summary(review)]
+            warnings = [f"{review.pr.service} checks · " + report.checks_summary(review)]
             if any(f.grave and not f.ticked for f in review.findings):
                 warnings.append("Some serious findings are excluded.")
             if any(not f.verified for f in chosen):
                 warnings.append("Some selected findings lack exact evidence.")
             if review.pr.count("failed") or review.pr.count("running"):
-                warnings.append("GitHub checks failed or are still running.")
+                warnings.append(f"{review.pr.service} checks failed or are still running.")
+            if review.pr.count("outdated") or review.pr.count("unavailable"):
+                warnings.append("No pipeline result verified for this revision.")
             if not await confirm_copy(panel, warnings, text):
                 return
             if conversation is not panel._current_conversation:
@@ -763,7 +810,8 @@ def copy(panel: "ChatPanel", review: PrReview):
                 return
             if checks != review.pr.checks:
                 panel._add_system_message(
-                    "GitHub checks changed during preview. " + report.checks_summary(review)
+                    f"{review.pr.service} checks changed during preview. "
+                    + report.checks_summary(review)
                 )
                 continue
             if text != report.copy_text(review):
@@ -815,6 +863,7 @@ def _add_choice(panel: "ChatPanel", review: PrReview) -> None:
         # The title wraps beside the box; see ``_add_audit_choice``.
         tick = QCheckBox(f"{finding.id} [{finding.severity}]")
         tick.setObjectName("prReviewFinding")
+        tick.setProperty("reviewKey", f"{review.id}/{finding.id}")
         tick.setChecked(finding.ticked)
         tick.setStyleSheet(style)
         title = _TickLabel(

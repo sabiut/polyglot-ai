@@ -125,7 +125,7 @@ affects. Suggest the fix, and a test that would catch it where one makes sense.
 before it.
 - If someone already raised the same problem in the discussion, still list it, with \
 "raised": true.
-- GitHub's check results are given for context. A failed check is not a finding by itself.
+- The host's check results are given for context. A failed check is not a finding by itself.
 - Use severities critical, high, medium, low, info. Don't inflate them.
 
 Finish your reply with this JSON object and nothing after it:
@@ -200,7 +200,7 @@ def _about(pr: PullRequest, block: _Blocks, *, discussion: int) -> list[str]:
             + block("discussion", "\n\n".join(said) or "(nothing)")
         )
         checks = "\n".join(f"{c['result']}: {c['name']}" for c in pr.checks[:60])
-        parts.append("GitHub's check results:\n" + block("checks", checks or "(none)"))
+        parts.append(f"{pr.service}'s check results:\n" + block("checks", checks or "(none)"))
     return parts
 
 
@@ -695,6 +695,7 @@ class Reviewer:
                 on_status=lambda text: self.on_status(f"{model.name} · {text}"),
                 result=result,
                 own_tools=("file_before",),
+                merge_correction=False,  # PR review reconciles quotes in _with_first.
                 on_delivery=self._delivered if phase == "review" else None,
                 **options,
             )

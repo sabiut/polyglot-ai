@@ -120,14 +120,32 @@ async def show_card(panel: "ChatPanel", state: LoopState, mode: str | None = Non
     if not _current(panel, state, conversation) or state.shipped.get("commit"):
         return
     root = Path(panel._get_project_root()).resolve()
+
+    async def still_current(facts=None):
+        if not _current(panel, state, conversation):
+            return False
+        if state.pr_checkout:
+            from polyglot_ai.core.review.pr.workspace import checkout_problem
+
+            problem = await asyncio.to_thread(
+                checkout_problem, root, state.pr_checkout, facts=facts
+            )
+            if not _current(panel, state, conversation):
+                return False
+            if problem:
+                panel._add_system_message(problem)
+                return False
+        return True
+
     facts = await asyncio.to_thread(ship.read_facts, root)
-    if not _current(panel, state, conversation):
+    if not await still_current(facts):
         return
     pr = None
     if facts.gh and facts.remote and facts.branch and not facts.on_default:
         pr = await asyncio.to_thread(ship.open_pr, root, facts.branch)
-    if not _current(panel, state, conversation):
-        return
+        # The hosting CLI may take long enough for a checkout change.
+        if not await still_current():
+            return
     mode = mode or project_mode(panel)
     keys, why = ship.routes(facts, mode, pr)
     if why:
@@ -422,6 +440,11 @@ async def run(op: _Operation, route: str, pr, plan: Plan, *, existing=False) -> 
                     + ". Review the changes again before committing."
                 )
                 return
+        if state.pr_checkout and not existing:
+            from polyglot_ai.core.review.pr.workspace import checkout_problem
+
+            if problem := await asyncio.to_thread(checkout_problem, root, state.pr_checkout):
+                raise ship.ShipError(problem)
         if route == ship.BRANCH_PR:
             await op.checkout(branch, parent)
             await asyncio.to_thread(ship.switch_branch, root, plan.branch, at=parent)

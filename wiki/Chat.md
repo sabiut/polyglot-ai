@@ -81,7 +81,7 @@ later in a message or for a path such as `/home/me/notes.txt`.
 | `/workflow …` | Run a multi-step workflow — see [Workflows](#workflows) below |
 | `/loop [task] [--builder M] [--reviewer M] [--rounds N] [--floor S] [--depth D] [--security M] [--from-commit] [--audit]` | One model builds, another reviews, until approved — see [Review loop](#review-loop). No task opens its setup |
 | `/audit [what to look at]` | The reviewer reads the code as it is and lists what it finds; you choose which findings the builder fixes — see [Reviewing a project you already have](#reviewing-a-project-you-already-have). Takes the same options as `/loop` |
-| `/pr [number, link or list] [--depth D]` | Two models review someone's pull request; you choose what to say — see [Reviewing a pull request](#reviewing-a-pull-request). Nothing is posted |
+| `/pr [number, link or list] [--depth D]` | [Review a GitHub pull request or GitLab merge request](#reviewing-a-pull-request). GitHub posting requires confirmation |
 
 ### Each command in detail
 
@@ -1110,6 +1110,64 @@ Click **Loop** beside **Agent** to save defaults. Enable **Use the review loop f
 
 Family choices resolve when a loop starts. **Subscription preferred** favors subscription access and provider ordering. **Recommended** prioritizes featured models. **Latest available** uses catalogue order and version comparisons, which can differ from release dates. Family choices favor stable models. The loop keeps both exact IDs through retries and restarts. If a model disappears, reconnect it or start another loop with an available model.
 
+### Following up on earlier suggestions
+
+If you type `/loop implement the improvements you suggested`, check the
+editable list before the fresh chat starts. Requests such as “fix all six
+issues” or “implement the above” also open this checklist. A task that
+brings its own list doesn't. The draft
+keeps descriptions under numbered headings and skips sections labelled
+as completed checks or test results. The app looks for the latest
+numbered or bulleted list in the last exchange. Mention “earlier” or
+“previous” to search up to four exchanges in the current conversation.
+If no list is found, you can enter it yourself. Include any constraints
+from the earlier discussion that still apply. Remove unrelated items and
+private details before continuing.
+
+Each line becomes a requirement, up to 32 items and 6,000 characters.
+Only the confirmed list carries over from the old conversation. Cancel
+to keep the original chat. The builder and reviewer receive the same
+requirements, and the IDs (`R1`, `R2`, …) survive restarts.
+For this checklist, each item needs its own assessment and a current
+passing check, added source line or removed line, even if **Require
+evidence for requirements** is off. The reviewer cites a removed line as
+`file:-12`, with its old line number. The app validates the references. The reviewer
+judges how well each reference supports the claim. A valid citation cannot
+cover an invalid one in the same assessment. For a line range, every line
+must be part of the current diff. Evidence corrections preserve
+other supported findings. Withdrawing one requires an explicit reason.
+The loop checks the full evidence before shortening long notes for display,
+including citations to files such as `Dockerfile` and `Makefile`. If a
+finding and its requirement contradict each other, the reviewer gets a
+chance to resolve the conflict before approval.
+
+Some items have nothing to cite, such as “don't touch `second.py`” in a
+project without tests. If the reviewer approves but the app can't confirm
+an item, the loop pauses. Choose **Accept without evidence**, or reply
+`Accept R1`, `Drop R1` or what the reviewer should look at. The report
+says which items you accepted.
+
+During a build loop, an additional instruction such as “Also add a
+30-second timeout” gets its own requirement ID. This also applies to
+instructions sent when resuming a paused build. Use one action per line.
+Answers such as “Allow it” or “Keep going”, and pasted errors, add
+nothing. The chat shows what was added or dropped.
+The original task stays on the checklist when new work arrives before
+the first review. Questions like “Should we use pytest?” remain
+clarifications. Both models see them.
+
+To change the work, send `Replace R1 with Add a timeout`, `Drop R1` or
+`Drop R1 and R3` as a separate message. The loop records your instruction beside the
+withdrawn item and keeps the other IDs stable across restarts. Use the
+ID when wording could match multiple items. The app identifies actions
+from wording, so check the list in the report. Audit and verification-only
+runs keep their original scope.
+
+Later fix rounds keep the paths and outcomes of earlier successful writes
+while omitting large file bodies from the builder's request. The saved
+transcript remains intact. Reviewers receive identical patches once per
+request and can still request the full cumulative diff.
+
 ### What happens
 
 1. **Build.** The builder starts a fresh chat if the current chat has messages. It uses Agent mode, your enabled tools and context, and the usual approval cards. The app asks before first use of a provider connection in each project. The builder is told it's in a review loop: the review follows automatically, so it doesn't ask you how to get one, and it doesn't commit or push during the loop. If you asked for a commit, it says that's left for after the review. If a direct test command isn't available, it looks for the project's own way to run the tests (a Makefile, package scripts, Docker) before giving up. When the work needs a command that requires your approval, such as installing packages or rebuilding containers, the builder is told to request it, so you get the usual approval card, instead of stopping to ask you in words first *(from 0.18.38)*.
@@ -1326,12 +1384,17 @@ Reopen the original conversation and project to continue after a restart. A loop
 /pr https://github.com/company/backend/pull/142
 /pr 142 --depth deep
 /pr 142 again
+/pr gitlab
+/pr !142
+/pr !142 again
 /pr reviews
 ```
 
 The app fetches the pull request into a private copy, away from your project. You can go on editing your own files meanwhile. When the review ends, the copy is deleted.
 
 **What you need:** the [GitHub CLI](https://cli.github.com) (`gh`), signed in with `gh auth login`. Pull requests from forks work, and so do merged and closed ones.
+
+For [GitLab merge requests](https://docs.gitlab.com/api/merge_requests/), install [glab](https://docs.gitlab.com/cli/api/) and sign in with `glab auth login` for the host. Use `/pr gitlab` to list open requests in the current project, `/pr !142` to open one, or paste an HTTPS merge-request URL after `/pr`. Nested groups work. The review includes recent discussion and the pipeline status. An outdated pipeline belongs to another commit. Unavailable means the app could not verify a result. Neither counts as passing. The app counts changed lines from the original files in a temporary copy before redacting them. Large reviews and uncertain sizes require confirmation. If you cancel at that prompt, the app discards the copy and leaves your conversation and review history unchanged. Use **Copy review** to share feedback on GitLab.
 
 ### What happens
 
@@ -1356,7 +1419,7 @@ New secrets are looked for at every depth.
 
 ### Reading the report
 
-- **The suggestion** (*request changes*, *comment* or *no problems found*) follows fixed rules in the app. No model writes it, so text in the pull request can't talk it round. The app never approves anything.
+- **The suggestion** (*request changes*, *comment* or *no problems found*) follows fixed rules in the app. No model writes it, so text in the pull request can't talk it round. Only you can choose to submit an approval.
 - **No suggestion** means the review isn't complete enough to say. The report gives the reason: a file that couldn't be shown or was only partly opened, a check that didn't finish, or GitHub's checks failing.
 - **Coverage** says how many changed files were sent and how many were opened. A shortened file read counts as partial unless the reviewer received the full file or its complete diff elsewhere. Earlier saved reviews with uncertain coverage need rechecking. Coverage cannot tell you what a model paid attention to.
 - **Look at these lines yourself** names new lines where the app hid text that looks like a secret but may be code. The models didn't see that text, so check it on GitHub.
@@ -1372,12 +1435,21 @@ When the author has pushed changes, click **Review again** or type `/pr 142 agai
 
 `/pr 142` without `again` starts afresh. `/pr reviews` lists the ten pull requests you reviewed last, with a button that opens the latest review of each. Earlier ones are in the conversation list. Deleting a conversation deletes its review.
 
-### What it doesn't do
+### Posting a GitHub review
 
-- **It doesn't run the pull request's code**, not even the tests. It shows GitHub's results instead.
-- **It posts nothing**, and changes nothing on GitHub.
-- **It doesn't follow instructions in the pull request.** Its text and files are treated as something to judge. A model can still be misled about what code does, which is why the second one checks and you decide.
-- **The chat's own model doesn't see the review.** To discuss a finding, paste it.
+Select the findings you want to share, edit the wording and choose **Post review…**. Check the destination, signed-in account, commit, checks and full text. The preview marks inline comments with the file, line and side. **LEFT** means removed code and **RIGHT** means added code. Findings without an exact changed line go in the review body. Check any mentions you typed yourself.
+
+**Comment** is the default. On another person's open, non-draft PR you can also choose **Approve** or, with findings selected, **Request changes**. Confirm the labeled action to send one [GitHub review](https://docs.github.com/en/rest/pulls/reviews). Cancel leaves GitHub untouched. This never merges the PR.
+
+A changed revision requires **Review again**. If the account or checks change during preview, open a new preview. The app saves the GitHub receipt with the original review even if you switch chats during submission. After a timeout the app looks for a hidden review ID on GitHub. An uncertain delivery blocks another attempt from that saved review. Check GitHub before starting a fresh review.
+
+### Review workspace
+
+Open **Review workspace** on a completed review to inspect the report, evidence and findings together. You can change the selection or edit comments there. The initial review does not execute project code. The following actions are optional.
+
+- **Code search** fetches the reviewed revision on first use. Search for a whole identifier, ignoring case. The local index lasts for the open workspace. A partial index means files were omitted or the index reached its size limit. A search with no matches then covers only the indexed text.
+- **Container tests** requires Docker and a trusted, locally installed Linux image with `sh`, `tar` and any test dependencies. For example, enter `python:3.12-slim` and `python -m unittest discover` for a standard-library project. Review the command and image before confirming. The app sends filtered text files to a non-root container with no network or host mounts and a two-minute time limit. The container preserves original line endings and Git’s executable bit for regular text files. Results report omissions and flag files changed by redaction or encoding conversion. Check those warnings before relying on a result. Private files, environment templates, binaries and dependencies may be missing. Containers share a kernel with their host. Only run code whose risk you accept. Output stays local and does not count toward approval.
+- **Fix these…** starts a separate, normal build and review loop. It requires your own open request and a clean checkout of the reviewed source branch at that exact commit. Open the repository root. The app checks the branch, commit and remote on resume, at each builder pass and immediately before dispatching a tool that can change files, including after an approval wait. If you changed any of them, restore the original checkout to continue or start a fresh review. The app never switches branches for this action. GitLab forks are excluded. Review the selected text and trust the checkout before starting. This loop can edit files and run commands under your usual permissions.
 
 The review is kept with its conversation, with your ticks and edits. Reopen it any time.
 

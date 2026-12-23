@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 import unicodedata
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -66,6 +67,9 @@ class Snapshot:
     hidden: list[str] = field(default_factory=list)
     #: What the pull request does to each changed file, as a keyed fingerprint.
     versions: dict[str, str] = field(default_factory=dict)
+    total_files: int = 0
+    executables: set[str] = field(default_factory=set)
+    transformed: set[str] = field(default_factory=set)
 
     def before_text(self, path: str) -> str | None:
         """A changed file as it was at the merge base, without its secrets."""
@@ -334,13 +338,77 @@ def fetch(
     ``url`` and ``protocol`` are for tests, which have no network.
     """
     if not _SHA.fullmatch(pr.head) or not _SHA.fullmatch(pr.merge_base):
-        raise TrackingError("GitHub gave no commits for this pull request.")
+        raise TrackingError("The host gave no commits for this pull request.")
     folder.mkdir(mode=0o700, parents=True)
     try:
         return _fetch(pr, folder, key, stop or threading.Event(), url, protocol)
     except BaseException:
         remove(folder)
         raise
+
+
+def _gitlab_size(pr, git, changed, before, after, old, wanted):
+    """Compare original blobs in memory, retaining only counts for consent."""
+    from ..loop_changes import _blocks, _DIFF_ALL, _DIFF_FILE
+
+    pr.files = len(changed)
+    pr.additions = pr.deletions = 0
+    pr.partial_stats = False
+    pairs = []
+    remaining = MAX_TOTAL
+    for name in sorted(changed):
+        if (
+            (name in before and name not in old)
+            or (name in after and name not in wanted)
+            or env_template.is_template(name)
+        ):
+            pr.partial_stats = True
+            continue
+        left, right = old.get(name), wanted.get(name)
+        if left and right and left[2] == right[2]:
+            continue
+        remaining -= sum(entry[3] for entry in (left, right) if entry)
+        if remaining < 0:
+            pr.partial_stats = True
+            break
+        pairs.append((left, right))
+
+    def check():
+        if git.stop.is_set():
+            raise Stopped
+
+    def lines(data):
+        # Latin-1 maps each byte one-to-one. Keep CR and missing final LF distinct.
+        return [s for s in re.split(r"(?<=\n)", data.decode("latin1")) if s]
+
+    deadline = time.monotonic() + _DIFF_ALL
+    shas = (entry[2] for pair in pairs for entry in pair if entry)
+    with closing(git.blobs(shas)) as blobs:
+        for left, right in pairs:
+            check()
+            if time.monotonic() >= deadline:
+                pr.partial_stats = True
+                break
+            a = next(blobs) if left else b""
+            b = next(blobs) if right else b""
+            if b"\0" in a or b"\0" in b or a.startswith(_LFS) or b.startswith(_LFS):
+                pr.partial_stats = True
+                continue
+            if not a or not b:
+                pr.additions += b.count(b"\n") + int(bool(b) and not b.endswith(b"\n"))
+                pr.deletions += a.count(b"\n") + int(bool(a) and not a.endswith(b"\n"))
+                continue
+            if a.count(b"\n") + b.count(b"\n") > 250_000:
+                pr.partial_stats = True
+                continue
+            groups = _blocks(
+                lines(a), lines(b), min(deadline, time.monotonic() + _DIFF_FILE), check
+            )
+            for group in groups:
+                for kind, i, j, k, end in group:
+                    if kind != "equal":
+                        pr.deletions += j - i
+                        pr.additions += end - k
 
 
 def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
@@ -353,8 +421,13 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
     if not url:
         url = f"https://{pr.host}/{pr.owner}/{pr.repo}.git"
         # The token goes to this fetch and nothing else; Git runs the helper.
-        gh = shlex.quote(Path(shutil.which("gh") or "gh").as_posix())
-        credentials = ["-c", f"credential.helper=!{gh} auth git-credential"]
+        cli = "glab" if pr.provider == "gitlab" else "gh"
+        if pr.provider == "gitlab":
+            from .gitlab import environment
+
+            git.env = environment(git.env)
+        helper = shlex.quote(Path(shutil.which(cli) or cli).as_posix())
+        credentials = ["-c", f"credential.helper=!{helper} auth git-credential"]
     git.run(
         *credentials,
         "fetch",
@@ -364,7 +437,7 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
         "--depth=1",
         url,
         pr.merge_base,
-        f"+refs/pull/{pr.number}/head:refs/review/head",
+        f"+refs/{'merge-requests' if pr.provider == 'gitlab' else 'pull'}/{pr.number}/head:refs/review/head",
         timeout=_FETCH_TIMEOUT,
     )
     if git.run("rev-parse", "refs/review/head").decode().strip() != pr.head:
@@ -386,6 +459,8 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
         if (before.get(name) or ())[:3] != (after.get(name) or ())[:3]
     }
     snapshot = Snapshot(root, folder, ChangeTracker(root, store, None, key=key), "", "")
+    snapshot.total_files = len(after)
+    snapshot.executables = {name for name, entry in after.items() if entry[0] == 0o100755}
     wanted, reasons = {}, {}
     total = 0
     # Changed files first, so that the size limit only costs unchanged ones.
@@ -410,10 +485,13 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
         else:
             old[name] = before[name]
 
+    if pr.provider == "gitlab":
+        _gitlab_size(pr, git, changed, before, after, old, wanted)
     entries: tuple[dict, dict] = ({}, {})
     suspects: dict[str, dict[int, str]] = {}
     tracker = snapshot.tracker
     for name, data in zip(wanted, git.blobs(e[2] for e in wanted.values())):
+        pointer = data.startswith(_LFS) and len(data) < 1024
         if name in changed:
             entry = tracker._entry_from_bytes(name, data, after[name][0])
             entries[1][name] = entry
@@ -422,14 +500,20 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
                     reasons[name] = entry[3]
                 continue  # Never materialise templates for the model's file tools.
             if entry[1] == "text":
-                if data.startswith(_LFS) and len(data) < 1024:
+                if pointer:
                     reasons[name] = "kept in Git LFS"
                 redacted = tracker._read(entry[3])
                 if odd := _suspects(data.decode("utf-8", "replace"), redacted):
                     suspects[name] = odd
-                data = redacted.encode()  # without its secrets
+                safe = redacted.encode()
+                if safe != data:
+                    snapshot.transformed.add(name)
+                data = safe
             else:
                 reasons[name] = "private" if entry[1] == "withheld" else "not a text file"
+        # Keep the pointer in the diff, but never index or test it as file content.
+        if pointer:
+            continue
         if name in clashing:
             continue  # its diff is shown; there is no file to open
         path = root / name
@@ -478,5 +562,7 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
         )
         text = json.dumps([file.old_path, *(side and side[:3] for side in sides)])
         snapshot.versions[file.path] = hmac.new(key, text.encode(), "sha256").hexdigest()[:32]
+    if pr.provider == "gitlab":
+        pr.partial_stats |= bool(snapshot.skipped)
     snapshot.left_out = [_shown(name) for name in sorted(reasons) if name not in changed]
     return snapshot

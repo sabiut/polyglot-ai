@@ -89,6 +89,9 @@ from polyglot_ai.core.review.loop import (
     project_outline,
     report,
     review_request,
+    review_conflict,
+    conflicting,
+    requirement_note,
     reviewer_system_prompt,
     rule_on_dispute,
 )
@@ -354,6 +357,26 @@ def _recheck_sign_ins(panel: "ChatPanel", specs, again, *, what: str = "The revi
     return True
 
 
+def _confirm_checklist(panel, draft: str) -> list[str] | None:
+    from PyQt6.QtWidgets import QInputDialog
+    from polyglot_ai.core.review.loop_scope import checklist
+
+    label = (
+        "Check the earlier suggestions before starting the new chat. Edit or remove items, "
+        "one requirement per line. Both models receive this list. Leave out private values."
+        if draft
+        else "I couldn't identify the earlier list. Enter one requirement per line for both models."
+    )
+    while True:
+        draft, ok = QInputDialog.getMultiLineText(panel, "Review loop requirements", label, draft)
+        if not ok:
+            return None
+        try:
+            return checklist(draft)
+        except ValueError as error:
+            label = str(error)
+
+
 def start_loop(
     panel: "ChatPanel",
     task: str,
@@ -362,6 +385,8 @@ def start_loop(
     attachments: tuple[str, list] | None = None,
     verification_only: bool = False,
     goals: tuple[str, ...] = (),
+    pr_target=None,
+    pr_items=(),
     again=None,
 ) -> bool:
     """Start a loop on ``task``. False, with a message, when it can't start.
@@ -398,7 +423,7 @@ def start_loop(
         ),
     ):
         return False
-    named = mentioned_extra_folders(panel, task) if root else {}
+    named = mentioned_extra_folders(panel, task) if root and not pr_target else {}
     if named:
         # Asked before anything is sent: a build aimed at a folder the
         # builder can't change spends a whole run and changes nothing.
@@ -460,6 +485,38 @@ def start_loop(
     except ImageUnavailable as error:
         panel._add_system_message(str(error))
         return False
+    from polyglot_ai.core.review import loop_scope
+
+    confirmed = list(pr_items)
+    if pr_target:
+        from polyglot_ai.core.review.pr.workspace import check_checkout
+        from polyglot_ai.core.review.pr.github import GitHubError
+        from polyglot_ai.core.review.loop_ship import ShipError
+
+        try:
+            if Path(panel._get_project_root()) != Path(pr_target[0]):
+                raise GitHubError("The project changed. Preview the fixes again.")
+            binding = check_checkout(*pr_target)
+        except (GitHubError, ShipError, OSError) as error:
+            panel._add_system_message(str(error))
+            return False
+    elif not audit and not verification_only and loop_scope.refers_back(task):
+        conversation = panel._current_conversation
+        earlier = bool(re.search(r"\b(?:earlier|previously|previous|before)\b", task, re.I))
+        draft = (
+            loop_scope.suggestions(conversation.messages, earlier=earlier) if conversation else ""
+        )
+        confirmed = _confirm_checklist(panel, draft)
+        if (
+            not confirmed
+            or panel._current_conversation is not conversation
+            or not panel._get_project_root()
+            or panel._context_key(panel._get_project_root()) != project_key
+            or panel._streaming
+            or panel._workflow_running
+        ):
+            panel._add_system_message("The review loop was not started.")
+            return False
     if panel._current_conversation and panel._current_conversation.messages:
         panel._new_conversation()
         panel._welcome.hide()
@@ -467,9 +524,13 @@ def start_loop(
         panel._current_conversation = Conversation(model=builder.full_id)
         panel._persisted_message_count = 0
     state = LoopState(config=config, task=task + extra)
+    state.requirements = [dict(text=item, status="unverified", note="") for item in confirmed]
+    state.confirmed_count = len(confirmed)
+    if pr_target:
+        state.pr_checkout = binding
     state.verification_only = verification_only
     state.verification_plan = list(goals) or verification.plan(
-        task, required=config.require_functional
+        verification.request_text(state), required=config.require_functional
     )
     state.images = records
     if images:
@@ -771,6 +832,12 @@ def resume_loop(
             "Reopen the original project to resume this loop. Older loops without a project ID must be restarted."
         )
         return False
+    if state.pr_checkout:
+        from polyglot_ai.core.review.pr.workspace import checkout_problem
+
+        if problem := checkout_problem(panel._get_project_root(), state.pr_checkout):
+            panel._add_system_message(problem)
+            return False
     if skip_scan and not (state.security_pending and state.scan_failed):
         return False
     if waive_checks and (answer or not state.paused_for_checks):
@@ -903,7 +970,8 @@ def resume_loop(
     if answer:
         if added:
             extra += "\n\nAttached: " + ", ".join(image["filename"] for image in added)
-        state.answers.append(answer + extra)
+        if said := state.record_answer(answer + extra):
+            panel._add_system_message(said)
         state.images += added
         state.waiting_for_user = False
         say_who_sees_images(panel, state, len(added))
@@ -1282,6 +1350,7 @@ class ReviewLoop:
         self.check_trees = {}
         self._reads = set()
         self.rejected = False
+        self.checkout_error = ""
 
     def active(self):
         return (
@@ -1294,6 +1363,17 @@ class ReviewLoop:
         if not self.active():
             raise asyncio.CancelledError
 
+    async def checkout_ready(self) -> bool:
+        """Recheck after model/approval waits. A mismatch stops the entire tool batch."""
+        if self.state.pr_checkout and not self.checkout_error:
+            from polyglot_ai.core.review.pr.workspace import checkout_problem
+
+            self.checkout_error = await asyncio.to_thread(
+                checkout_problem, self.panel._get_project_root(), self.state.pr_checkout
+            )
+            self.ensure_active()
+        return not self.checkout_error
+
     async def execute(self, call, arguments):
         self.ensure_active()
         command = check_command(call)
@@ -1303,8 +1383,12 @@ class ReviewLoop:
         self.check_trees.pop(call.id, None)
         before = await self.tracker.snapshot() if command else None
         self.ensure_active()
-        # A snapshot can take long enough for new instructions to arrive.
-        if command and chat_queue.pending(self.panel):
+        from .chat_panel import _REVIEW_TOOLS
+
+        if call.function_name not in _REVIEW_TOOLS and not await self.checkout_ready():
+            return self.checkout_error
+        # Both snapshotting and checking Git can take long enough for new instructions.
+        if call.function_name not in _REVIEW_TOOLS and chat_queue.pending(self.panel):
             return tool_results.DeferredTool()
         output = await self._registry.execute(call.function_name, arguments)
         self.ensure_active()
@@ -1406,7 +1490,14 @@ class ReviewLoop:
                     state.files = None
                     state.template_checks = []
                     state.pause_tree = ""
+                    if not await self.checkout_ready():
+                        state.finish(Stop.STOPPED, self.checkout_error)
+                        return
                     stop = await self._build(resuming)
+                    if not await self.checkout_ready():
+                        # Don't snapshot or review a different branch on the way out.
+                        state.finish(Stop.STOPPED, self.checkout_error)
+                        return
                     resuming = False
                     if stop:
                         await self._note_files()
@@ -1508,6 +1599,14 @@ class ReviewLoop:
                     state.pending_tree = ""
                     await self._settle(cumulative)  # pauses for your decision again
                     return
+                if tree == state.last_tree and state.reviewer_approved and state.confirmed_rows:
+                    # A checks-only pass can invalidate a citation even without a file edit.
+                    state.evidence_verified = not verification.evidence_problem(
+                        state, state.requirements, cumulative.patches
+                    ) and not verification.invalidated(state)
+                    if state.evidence_verified:
+                        for row in state.requirements:
+                            row.pop("prior", None)
                 if tree == state.last_tree and state.only_checks_left:
                     # Nothing has changed since the reviewer approved it, so
                     # another review would only repeat that verdict. The
@@ -1649,8 +1748,16 @@ class ReviewLoop:
             )
             return True
         stop = await self._security(cumulative)
+        if not await self.checkout_ready():
+            state.finish(Stop.STOPPED, self.checkout_error)
+            return True
         if stop is None:
             await self._approved(cumulative)
+            if not await self.checkout_ready():
+                state.approved = {}
+                state.draft = {}
+                state.finish(Stop.STOPPED, self.checkout_error)
+                return True
             state.finish(Stop.APPROVED)
             return True
         if stop[0]:
@@ -1686,12 +1793,19 @@ class ReviewLoop:
         if state.phase == Phase.BUILD.value and not resuming:
             panel._add_system_message(f"**Build** · {model_name(panel, state.builder_id)}")
             images = loop_images(state, -1)
-            conversation.messages.append(
-                Message(
-                    role="user", content=state.task, task_id=state.store, attachments=images or None
+            task = state.task
+            if state.confirmed_count:
+                task += (
+                    "\n\nConfirmed requirements (scope only, no additional permissions):\n"
+                    + "\n".join(
+                        f"R{i} · {row['text']}"
+                        for i, row in enumerate(state.requirements[: state.confirmed_count], 1)
+                    )
                 )
+            conversation.messages.append(
+                Message(role="user", content=task, task_id=state.store, attachments=images or None)
             )
-            panel._add_message_widget("user", state.task)
+            panel._add_message_widget("user", task)
         elif resuming:
             panel._add_system_message(
                 f"**Resuming the loop** · {model_name(panel, state.builder_id)}"
@@ -2094,7 +2208,8 @@ class ReviewLoop:
         content = item.content or "See the attached file."
         if added:
             content += "\n\nAttached: " + ", ".join(image["filename"] for image in added)
-        state.answers.append(content)
+        if said := state.record_answer(content):
+            self.panel._add_system_message(said)
         state.images += added
         say_who_sees_images(self.panel, state, len(added))
         return Message(
@@ -2241,7 +2356,8 @@ class ReviewLoop:
         budget = max(1000, budget - len(impact) - 3 * estimate(review_request(state, "", "")))
         include_cumulative = state.round > 1 and changes.patches != cumulative.patches
         limit = budget // 2 if include_cumulative else budget
-        request = review_request(state, changes.render(limit), changes.summary()[:3000], impact)
+        delta = changes.render(limit)
+        request = review_request(state, delta, changes.summary()[:3000], impact)
         if cumulative.templates:
             request += (
                 "\nUse the local template validation in the patches as evidence for placeholder "
@@ -2261,7 +2377,7 @@ class ReviewLoop:
         if include_cumulative:
             request += (
                 "\nCheck the full result against the original request before approval. Use loop_changes with scope cumulative for omitted patches.\n<changes>\n"
-                + cumulative.render(limit)
+                + cumulative.render_remaining(changes, delta, budget - len(delta))
                 + "\n</changes>"
             )
         from polyglot_ai.core.review.loop_reviewer import ReviewRound
@@ -2290,12 +2406,17 @@ class ReviewLoop:
                 ensure_active=self.ensure_active,
                 on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
                 result=result,
+                requirements=state.requirements,
+                confirmed=state.confirmed_rows,
+                conflicts=lambda reply: conflicting(state, reply),
                 follow_up=lambda reply: (
-                    verification.impact_problem(state, reply)
+                    review_conflict(state, reply)
+                    or verification.impact_problem(state, reply)
                     or evidence_request(reply, state.floor)
                     or (
                         verification.evidence_problem(state, reply.requirements, cumulative.patches)
-                        if state.config.require_evidence and reply.verdict == "approve"
+                        if (state.confirmed_rows or state.config.require_evidence)
+                        and reply.verdict == "approve"
                         else ""
                     )
                 ),
@@ -2311,6 +2432,9 @@ class ReviewLoop:
             # Tokens a failed or stopped review used are still in the report.
             record_usage()
             panel._set_agent_status("Review loop · recording the review...")
+        if not await self.checkout_ready():
+            self.state.stop_detail = self.checkout_error
+            return "done", Stop.STOPPED
         if result.reply is None:
             add_review_card(panel, result.text or "(no reply)", reviewer)
             self.state.stop_detail = "The reviewer's reply had no verdict the app could read."
@@ -2321,6 +2445,9 @@ class ReviewLoop:
             )
             return "done", Stop.CHANGED
         self.ensure_active()
+        if conflict := review_conflict(state, result.reply):
+            self.state.stop_detail = conflict + " Retry the review."
+            return "done", Stop.FAILED
         invalid = verification.impact_problem(state, result.reply)
         if invalid:
             self.state.stop_detail = (
@@ -2337,11 +2464,24 @@ class ReviewLoop:
             not state.audit and not problem and not verification.invalidated(state)
         )
         if (
-            state.config.require_evidence
+            (state.confirmed_rows or state.config.require_evidence)
             and problem
             and result.reply.verdict == "approve"
             and not state.blocking()
         ):
+            refs = verification.unproven(state, result.reply.requirements, cumulative.patches)
+            if refs:
+                # A rule such as "don't touch X", or a project without tests, may
+                # have nothing to cite. Then it is yours to decide.
+                names = ", ".join(refs)
+                self.state.unproven = refs
+                self.state.waiting_for_user = True
+                self.state.stop_detail = (
+                    f"The reviewer approved the changes, but the app can't confirm {names}. "
+                    f"{problem} Choose **Accept without evidence**, or reply: "
+                    f"`Accept {refs[0]}`, `Drop {refs[0]}`, or what the reviewer should look at."
+                )
+                return "done", Stop.NEEDS_YOU
             self.state.stop_detail = problem + " Retry the review to obtain evidence."
             return "done", Stop.FAILED
         state.answers_reviewed = len(state.answers)
@@ -3828,8 +3968,8 @@ def review_card(state: LoopState, result) -> str:
         lines.append(
             "| What you asked for | Review |\n|---|---|\n"
             + "\n".join(
-                f"| {r['text'].replace('|', '/')} | {r['status']}"
-                + (f": {r['note'].replace('|', '/')}" if r.get("note") else "")
+                f"| {' '.join(r['text'].split()).replace('|', '/')} | {r['status']}"
+                + (f": {requirement_note(r).replace('|', '/')}" if r.get("note") else "")
                 + " |"
                 for r in state.requirements
             )
@@ -4117,6 +4257,9 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
             actions.append(
                 ("Continue without the scan", lambda: resume_loop(panel, state, skip_scan=True))
             )
+    elif state.unproven and state.waiting_for_user:
+        accept = "Accept " + ", ".join(state.unproven)
+        actions = [("Accept without evidence", lambda: resume_loop(panel, state, answer=accept))]
     elif state.paused_for_checks:
         actions = [("Approve anyway", lambda: resume_loop(panel, state, waive_checks=True))]
     if state.can_accept_risk:
@@ -4209,7 +4352,7 @@ _SIDE_ACTIONS = (
 )
 
 
-def _add_actions(panel: "ChatPanel", actions) -> None:
+def _add_actions(panel: "ChatPanel", actions) -> list[QPushButton]:
     """A row of buttons under the report. The first is the next step, if it is one."""
     row = QWidget()
     row.setObjectName("reviewLoopActions")
@@ -4253,6 +4396,7 @@ def _add_actions(panel: "ChatPanel", actions) -> None:
         layout.addWidget(button)
     panel._message_layout.addWidget(row)
     panel._scroll_to_bottom()
+    return buttons
 
 
 # ── Setup ───────────────────────────────────────────────────────────

@@ -626,3 +626,156 @@ def test_again_needs_a_pull_request(qtbot, project, text):  # noqa: F811
     panel, *_ = _chat(qtbot, project)
     handle_slash_command(panel, "/pr " + text)
     assert "Review a pull request with" in _shown(panel) and not panel._workflow_running
+
+
+@pytest.mark.asyncio
+async def test_workspace_selection_and_search_on_real_review(qtbot, project, pull, asked):  # noqa: F811
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QDialog, QLineEdit, QListWidget
+
+    panel, _, _ = _chat(
+        qtbot, project, [_reply(*FINDINGS)], [_opinion(F1="confirmed", F2="rejected")]
+    )
+    await _run(panel)
+    _button(panel, "Review workspace").click()
+    dialog = next(d for d in panel.findChildren(QDialog) if d.windowTitle() == "Review workspace")
+    choices = dialog.findChild(QListWidget)
+    item = choices.findItems("F1 ", Qt.MatchFlag.MatchStartsWith)[0]
+    assert item.checkState() == Qt.CheckState.Checked
+    item.setCheckState(Qt.CheckState.Unchecked)
+    assert _ticks(panel) == {"F1": False, "F2": False}
+    query = next(
+        q for q in dialog.findChildren(QLineEdit) if q.placeholderText().startswith("Function")
+    )
+    query.setText("charge")
+    query.returnPressed.emit()
+    for _ in range(200):
+        if any("util.py:1" in e.toPlainText() for e in dialog.findChildren(QPlainTextEdit)):
+            break
+        await asyncio.sleep(0.01)
+    else:
+        pytest.fail("The workspace did not find charge in the unchanged file")
+    dialog.reject()
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_review_merge_request_and_copy_with_gitlab(qtbot, project, pull, asked, monkeypatch):  # noqa: F811
+    from polyglot_ai.core.review.pr import gitlab
+    from tests.core.test_pr_review import git
+
+    git(pull.origin.root, "update-ref", "refs/merge-requests/7/head", pull.head)
+    pull.host = "gitlab.com"
+    pull.url = "https://gitlab.com/acme/shop/-/merge_requests/7"
+    pull.provider = "gitlab"
+    monkeypatch.setattr(gitlab, "describe", lambda what, project: pull)
+    monkeypatch.setattr(gitlab, "freshness", lambda pr: ("current", ""))
+    monkeypatch.setattr(github, "freshness", lambda pr: pytest.fail("Wrong provider"))
+    panel, _, _ = _chat(
+        qtbot, project, [_reply(*FINDINGS)], [_opinion(F1="confirmed", F2="rejected")]
+    )
+    await _run(panel, "!7")
+    assert "MR !7" in _shown(panel)
+    assert not any(b.text() == "Post review…" for b in panel.findChildren(QPushButton))
+    _button(panel, "Open on GitLab")
+    QApplication.clipboard().setText("untouched")
+    _button(panel, "Copy review").click()
+    for _ in range(100):
+        if QApplication.clipboard().text() != "untouched":
+            break
+        await asyncio.sleep(0.01)
+    assert "Never charged" in QApplication.clipboard().text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["large", "changed", "unknown"])
+async def test_gitlab_rechecks_size_before_sending(qtbot, project, pull, asked, monkeypatch, case):  # noqa: F811
+    from dataclasses import replace
+    from polyglot_ai.core.review.pr import gitlab
+    from tests.core.test_pr_review import git
+
+    origin = pull.origin
+    old = replace(
+        pull,
+        host="gitlab.com",
+        url="https://gitlab.com/acme/shop/-/merge_requests/7",
+        provider="gitlab",
+        files=0,
+    )
+    git(origin.root, "update-ref", "refs/merge-requests/7/head", old.head)
+    monkeypatch.setattr(gitlab, "describe", lambda what, project: old)
+    monkeypatch.setattr(gitlab, "freshness", lambda pr: ("current", ""))
+    panel, reader, _ = _chat(qtbot, project, [_reply()])
+    await _run(panel, "!7", depth="quick")
+    assert len(asked) == 1 and reader.requests
+    reader.requests.clear()
+    asked.answer = False
+    if case == "unknown":
+        origin.write("big.py", "x" * (snapshots.MAX_BYTES + 1))
+    else:
+        origin.write("large.py", "row\n" * 20001)
+        origin.write(".gitattributes", "large.py -diff\n")
+    head = origin.commit()
+    git(origin.root, "update-ref", "refs/merge-requests/7/head", head)
+    current = replace(old, head=head, files=0, additions=0, deletions=0)
+    answers = [old, current] if case == "changed" else [current]
+    monkeypatch.setattr(gitlab, "describe", lambda what, project: answers.pop(0))
+    await _run(panel, "!7", depth="quick")
+    assert not answers and not reader.requests and len(asked) == 2
+    assert ("size is unknown" if case == "unknown" else "This one is large") in asked[-1]
+
+
+@pytest.mark.asyncio
+async def test_gitlab_decline_leaves_no_review_or_conversation(
+    qtbot,
+    project,  # noqa: F811
+    pull,
+    asked,
+    db,
+    monkeypatch,
+):
+    from polyglot_ai.core.review.pr import gitlab
+    from polyglot_ai.constants import DATA_DIR
+    from tests.core.test_pr_review import git
+
+    git(pull.origin.root, "update-ref", "refs/merge-requests/7/head", pull.head)
+    pull.host = "gitlab.com"
+    pull.url = "https://gitlab.com/acme/shop/-/merge_requests/7"
+    pull.provider = "gitlab"
+    pull.body = "private description"
+    monkeypatch.setattr(gitlab, "describe", lambda what, project: pull)
+    panel, reader, second = _chat(qtbot, project)
+    panel._db = db
+    original = panel._current_conversation
+    original.messages.append(Message(role="user", content="earlier task"))
+    asked.answer = False
+    await _run(panel, "!7")
+    assert len(asked) == 1 and not reader.requests and not second.requests
+    assert panel._current_conversation is original
+    assert [m.content for m in original.messages] == ["earlier task"]
+    assert not await db.list_pr_reviews()
+    assert not await db.fetchall("SELECT id FROM conversations")
+    assert not any((DATA_DIR / "pr-reviews").iterdir())
+
+
+@pytest.mark.asyncio
+async def test_recovered_receipt_disables_post_button(qtbot, project, pull, asked, monkeypatch):  # noqa: F811
+    from polyglot_ai.core.review.pr import posting
+
+    panel, _, _ = _chat(
+        qtbot, project, [_reply(*FINDINGS)], [_opinion(F1="confirmed", F2="rejected")]
+    )
+    await _run(panel)
+
+    def recovered(review):
+        raise posting.AlreadyPosted(82)
+
+    monkeypatch.setattr(posting, "prepare", recovered)
+    button = _button(panel, "Post review…")
+    button.click()
+    for _ in range(100):
+        if not panel._pr_pending:
+            break
+        await asyncio.sleep(0.01)
+    assert not button.isEnabled() and button.text() == "Posted · 82"
+    assert "Found existing GitHub review 82" in _shown(panel)

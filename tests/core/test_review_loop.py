@@ -1741,7 +1741,11 @@ def test_a_long_requirement_note_is_kept_or_visibly_cut():
     def note(text):
         rows = [dict(REQUIREMENTS[1], status="met", note=text)]
         reply = {"verdict": "approve", "summary": "", "findings": [], "requirements": rows}
-        return parse_review(json.dumps(reply)).requirements[0]["note"]
+        from polyglot_ai.core.review.loop import requirement_note
+
+        row = parse_review(json.dumps(reply)).requirements[0]
+        assert row["note"] == text.strip()
+        return requirement_note(row)
 
     assert note("word " * 300) == ("word " * 300).strip()
     assert note("word " * 900).endswith("word … (shortened)")
@@ -1779,3 +1783,38 @@ def test_an_unrecognised_template_value_isnt_counted_as_a_secret(severity, found
     apply_security(state, [row], None)
     state.security = {"files": 1}
     assert f"Secrets: {found} in 1 changed file" in loop_security.section(state)
+
+
+@pytest.mark.parametrize(
+    "change", [dict(status="withdrawn"), dict(text="Wrong title", status="met")]
+)
+def test_changes_requested_cannot_erase_confirmed_requirement(change):
+    state = _state()
+    state.requirements = [dict(text="Add tags", status="unverified")]
+    state.confirmed_count = 1
+    _apply(state, requirements=[dict(text="Add tags", status="missing")])
+    _apply(
+        state,
+        previous=[dict(id="F1", status="withdrawn", note="out of scope")],
+        requirements=[dict({"id": "R1", "text": "Add tags"}, **change)],
+        findings=[_finding()],
+    )
+    saved = LoopState.from_json(state.to_json())
+    assert saved.requirements[0]["status"] == "missing"
+    assert saved.ledger["F1"].status == "open"
+    assert saved.ledger["F2"].status == "open"
+
+
+def test_legacy_link_recovered_during_merge_cannot_override_explicit_open():
+    state = _state()
+    _apply(state, requirements=[REQUIREMENTS[1]])
+    state.ledger["F1"].requirement_id = ""
+    _apply(
+        state,
+        verdict="approve",
+        previous=[dict(id="F1", status="open", note="Still absent")],
+        requirements=[dict(REQUIREMENTS[1], status="met")],
+    )
+    assert state.ledger["F1"].status == "open"
+    assert state.requirements[0]["status"] == "missing"
+    assert decide_after_review(state) != ("done", Stop.APPROVED)

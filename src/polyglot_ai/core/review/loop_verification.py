@@ -110,7 +110,16 @@ def plan(task: str, paths=(), *, required=False) -> list[str]:
 
 def request_text(state) -> str:
     """Use the original instructions and clarifications, excluding attached file bodies."""
-    return "\n".join(text.split("\n\n--- ", 1)[0] for text in (state.task, *state.answers))
+    dropped = [row for row in state.requirements if row.get("user_withdrawn")]
+    gone = {row["text"].strip() for row in dropped}
+    # The message that dropped it names it too.
+    notes = [row.get("note", "") for row in dropped]
+    kept = []
+    for text in (state.task, *(row["text"] for row in state.requirements), *state.answers):
+        text = text.split("\n\n--- ", 1)[0].strip()
+        if text and text not in gone and not any(note.endswith(": " + text) for note in notes):
+            kept.append("\n".join(line for line in text.splitlines() if line.strip() not in gone))
+    return "\n".join(kept)
 
 
 def _pytest_workflow(args: list[str]) -> bool:
@@ -567,49 +576,160 @@ def evidence_list(state) -> str:
     return "\n".join(f"{key} {command}" for key, command in _references(state).items())
 
 
-def _changed_line(note, patches):
-    for match in re.finditer(r"([^\s`'\"]+):(\d{1,9})\b", note):
-        patch = patches.get(match[1])
-        if not patch:
+_CITATION = re.compile(
+    r"(?:\x60([^\x60\n]+)\x60|([^\s\x60'\"()[\]{},;]+)):(-?)(\d+)(?:[-–](\d+))?\b"
+)
+#: What names a file, unlike an image tag, a port or a header: a suffix, or a known name.
+_FILE = re.compile(
+    r"(?:^|/)(?:[^/:]*\.[A-Za-z][A-Za-z0-9]{0,9}|(?:Docker|Make|Jenkins|Proc|Rake|Gem|Vagrant|Brew)file|"
+    r"LICENSE|README|CMakeLists)$"
+)
+_HOST = re.compile(r"[\w.-]+\.(?:com|org|net|io|dev|local|localhost|internal|example|test)", re.I)
+
+
+def _removed_lines(patch: str) -> set[int]:
+    """Line numbers in the earlier version, for work that only takes something away."""
+    removed = set()
+    number = None
+    for line in patch.split("\n"):
+        hunk = re.match(r"@@ -(\d+)", line)
+        if hunk:
+            number = int(hunk[1])
+        elif number is not None and line.startswith((" ", "-")):
+            if line.startswith("-"):
+                removed.add(number)
+            number += 1
+    return removed
+
+
+def _added_lines(patch: str) -> set[int]:
+    added = set()
+    number = None
+    for line in patch.split("\n"):
+        hunk = re.match(r"@@ -[\d,]+ \+(\d+)", line)
+        if hunk:
+            number = int(hunk[1])
+        elif number is not None and line.startswith((" ", "+")):
+            if line.startswith("+"):
+                added.add(number)
+            number += 1
+    return added
+
+
+def _source_references(note, patches, cache):
+    """Check every cited line, including both ends and the interior of ranges."""
+    found = False
+    for path in patches:
+        if " " in path:  # a space would end the name
+            note = note.replace(path, path.replace(" ", "\0"))
+    for match in _CITATION.finditer(note):
+        path, start, end = (match[1] or match[2]).replace("\0", " "), match[4], match[5]
+        if column := re.fullmatch(r"(.+?):(\d+)", path):  # file:line:column
+            path, start, end = column[1], column[2], None
+        path = path.replace("\\", "/").removeprefix("./")
+        # A time, port, image tag or count isn't a source citation.
+        if path not in patches and (
+            "://" in path or _HOST.fullmatch(path) or not _FILE.search(path)
+        ):
             continue
-        target = int(match[2])
-        number = None
-        for line in patch.splitlines():
-            hunk = re.match(r"@@ -[\d,]+ \+(\d+)", line)
-            if hunk:
-                number = int(hunk[1])
-            elif number is not None and line.startswith((" ", "+")):
-                if number == target and line.startswith("+"):
-                    return True
-                number += 1
-    return False
+        end = end or start
+        if path not in patches or max(len(start), len(end)) > 9:
+            return False, match[0].replace("\0", " ")
+        key = (path, match[3])
+        if key not in cache:
+            cache[key] = (_removed_lines if match[3] else _added_lines)(patches[path])
+        lines = cache[key]
+        first, last = int(start), int(end)
+        if not 0 < last - first + 1 <= len(lines) or any(
+            n not in lines for n in range(first, last + 1)
+        ):
+            return False, match[0].replace("\0", " ")
+        found = True
+    return found, ""
 
 
 def evidence_problem(state, rows, patches) -> str:
-    if state.audit:
-        return ""
-    if not rows or not any(r["status"] != "withdrawn" for r in rows):
-        return "Provide the requested requirements checklist."
-    # Use the same identity and correction rules as the findings ledger.
-    from polyglot_ai.core.review.loop import _merge_requirements
+    return next((text for _ref, text in _evidence_problems(state, rows, patches)), "")
 
+
+def unproven(state, rows, patches) -> list[str]:
+    """Your confirmed items that only you can settle: nothing the app can check shows them."""
+    refs = [ref for ref, _text in _evidence_problems(state, rows, patches)]
+    return [ref for ref in state.confirmed_rows if ref in refs]
+
+
+def _evidence_problems(state, rows, patches):
+    """``(R number or "", what is wrong)``, first problem first."""
+    if state.audit:
+        return
+    from polyglot_ai.core.review.loop import (
+        _merge_requirements,
+        _requirement_key,
+        confirmed_problem,
+        own_words,
+    )
+
+    confirmed = state.confirmed_rows
+    accepted = {ref for ref, row in confirmed.items() if row.get("user_accepted")}
+    # What the reviewer added to your list needs evidence only if you asked for that.
+    everything = state.config.require_evidence or not confirmed
+    rows = own_words(confirmed, rows)
+    for item in rows:
+        if issue := confirmed_problem(confirmed, item):
+            yield issue.split()[1 if issue.startswith("Return") else 0], issue
+    names = {_requirement_key(item["text"]) for item in rows}
+    missing = [
+        ref
+        for ref, row in confirmed.items()
+        if ref not in accepted and _requirement_key(row["text"]) not in names
+    ]
+    for ref in missing:
+        yield (
+            ref,
+            "Recheck "
+            + ", ".join(missing)
+            + " separately. Include original text and current evidence for each.",
+        )
+    if not rows or not any(r["status"] != "withdrawn" for r in rows):
+        if not accepted and any(not r.get("user_withdrawn") for r in state.requirements or [{}]):
+            yield "", "Provide the requested requirements checklist."
+    # Use the same identity and correction rules as the findings ledger.
     merged = [dict(r) for r in state.requirements]
     seen = _merge_requirements(merged, rows)
-    for i, prior in enumerate(state.requirements):
-        if prior["status"] != "withdrawn" and i not in seen:
-            return f"Recheck requirement R{i + 1} on the current files and include its evidence."
-    rows = merged
+    cache = {}
     sources = set(_references(state))
-    for row in rows:
+    for index, row in enumerate(merged, 1):
+        ref = f"R{index}"
+        if row["status"] == "withdrawn" or ref in accepted:
+            continue
+        if not everything and ref not in confirmed:
+            continue
+        if index <= len(state.requirements) and index - 1 not in seen:
+            yield ref, f"Recheck requirement {ref} on the current files and include its evidence."
+            continue
         note = row.get("note", "")
-        if row["status"] not in ("met", "withdrawn"):
-            return "A requirement is still unverified."
+        prefix = f"{ref}: " if confirmed else ""
+        if row["status"] != "met":
+            yield ref, prefix + "A requirement is still unverified."
+            continue
         cited = set(re.findall(r"\bC[1-9]\d*\b", note))
-        if row["status"] == "met" and cited - sources:
-            return "Replace outdated or unknown check IDs with current evidence."
-        if row["status"] == "met" and not (cited or _changed_line(note, patches)):
-            return "Each met requirement needs a current check ID or a changed file:line reference."
-    return ""
+        if cited - sources:
+            yield ref, prefix + "Replace outdated or unknown check IDs with current evidence."
+            continue
+        found, bad = _source_references(note, patches, cache)
+        if bad:
+            yield (
+                ref,
+                prefix + f"Replace invalid source citation {bad} with a current added line, or "
+                "file:-line for a removed one.",
+            )
+        elif not (cited or found):
+            yield (
+                ref,
+                prefix
+                + "Each met requirement needs a current check ID or a changed file:line reference. "
+                "For removed code use file:-line with its old line number.",
+            )
 
 
 def references_current(state):
@@ -702,6 +822,69 @@ def summary(state, *, show_count=True) -> str:
             + ("references checked" if references_current(state) else "reviewer assessment")
         )
     return "\n".join(lines).rstrip()
+
+
+def compact_earlier_writes(messages):
+    """Keep paths and tool pairs, dropping large successful write bodies from prior passes."""
+    from polyglot_ai.core.ai import tool_results
+
+    boundary = next(
+        (
+            i
+            for i in range(len(messages) - 1, -1, -1)
+            if messages[i].get("role") == "user"
+            and messages[i].get("origin") == "app"
+            and str(messages[i].get("content")).startswith("[Polyglot AI · review loop]")
+        ),
+        0,
+    )
+    if not boundary:
+        return messages, 0
+    result = list(messages)
+    outcomes = {}
+    count = 0
+    for i in range(boundary - 1, -1, -1):
+        message = messages[i]
+        if message.get("role") == "tool":
+            outcomes[message.get("tool_call_id")] = message.get("content")
+            continue
+        calls = message.get("tool_calls") or []
+        updated = list(calls)
+        for j, call in enumerate(calls):
+            function = call.get("function") or {}
+            raw = function.get("arguments")
+            output = outcomes.get(call.get("id"))
+            if (
+                function.get("name") != "file_write"
+                or not call.get("id")
+                or not isinstance(raw, str)
+                or len(raw) < 4000
+                or not isinstance(output, str)
+                or not output
+                or tool_results.failed(output)
+            ):
+                continue
+            try:
+                args = json.loads(raw)
+            except ValueError:
+                continue
+            if (
+                not isinstance(args, dict)
+                or not isinstance(args.get("content"), str)
+                or len(args["content"]) < 4000
+            ):
+                continue
+            args["content"] = (
+                "[Earlier successful write omitted. Read the current file before editing.]"
+            )
+            updated[j] = dict(
+                call, function=dict(function, arguments=json.dumps(args, ensure_ascii=False))
+            )
+            count += 1
+        outcomes.clear()
+        if updated != calls:
+            result[i] = dict(message, tool_calls=updated)
+    return result, count
 
 
 def compact_history(messages, system=""):

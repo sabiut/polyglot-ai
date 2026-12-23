@@ -26,7 +26,14 @@ from dataclasses import dataclass, field
 
 from polyglot_ai.core.ai.models import FINISH_ERROR, FINISH_STOP, ToolCall
 from polyglot_ai.core.ai.tool_streaming import ToolCallAccumulator
-from polyglot_ai.core.review.loop import ReviewReply, parse_review
+from polyglot_ai.core.review.loop import (
+    ReviewReply,
+    _evidence,
+    _last_json_object,
+    _requirement_key,
+    own_words,
+    parse_review,
+)
 from polyglot_ai.core.review.loop_verification import compact_request, request_metrics
 
 logger = logging.getLogger(__name__)
@@ -131,6 +138,75 @@ Execute = Callable[[str, str], Awaitable[str]]
 CHANGES_PAGE = 12_000
 
 
+def _merge_correction(
+    first: ReviewReply,
+    reply: ReviewReply,
+    text: str,
+    requirements: list[dict],
+    confirmed: dict[str, dict],
+    conflicts: set[str],
+) -> None:
+    """A correction can be partial. Keep separate unresolved claims from the first answer."""
+    first.requirements = own_words(confirmed, first.requirements)
+    reply.requirements = own_words(confirmed, reply.requirements)
+    ids = {_requirement_key(row["text"]): f"R{i}" for i, row in enumerate(requirements, 1)}
+
+    def key(row):
+        name = _requirement_key(row["text"])
+        return (
+            ("id", row.get("id") or ids[name]) if row.get("id") or name in ids else ("text", name)
+        )
+
+    corrected = {key(row) for row in reply.requirements}
+    # Asked which of two contradicting answers holds, the new one replaces the old.
+    settled = {("id", ref) for ref in conflicts} & corrected
+    named = {("id", ref) for ref in confirmed}
+    kept = [
+        row
+        for row in first.requirements
+        if key(row) not in settled
+        and (key(row) not in corrected or row["status"] in ("missing", "partial"))
+        # One row for "all of it" is what the separate answers replace.
+        and not (named & corrected and key(row)[0] == "text" and row["status"] == "met")
+    ]
+    reply.requirements = kept + reply.requirements
+    # A citation correction is not permission to silently drop an existing F ID.
+    reply.previous = [
+        row
+        for row in reply.previous
+        if row["status"] != "withdrawn"
+        or (isinstance(row.get("note"), str) and row["note"].strip())
+    ]
+    ruled = {row["id"].strip().upper() for row in reply.previous}
+    reply.previous += [row for row in first.previous if row["id"].strip().upper() not in ruled]
+
+    withdrawals = (_last_json_object(text) or {}).get("withdrawals")
+    reasons = (
+        {
+            item["id"]: item["reason"].strip()[:500]
+            for item in withdrawals
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and isinstance(item.get("reason"), str)
+            and item["reason"].strip()
+        }
+        if isinstance(withdrawals, list)
+        else {}
+    )
+    for i, original in enumerate(first.findings, 1):
+        if not _evidence(original.get("evidence")):
+            continue
+        if reason := reasons.get(f"N{i}"):
+            reply.summary += f"\nWithdrawn after correction: {original['title']} — {reason}"
+            continue
+        if not any(
+            all(item.get(k) == original.get(k) for k in ("title", "file", "line", "severity"))
+            and _evidence(item.get("evidence"))
+            for item in reply.findings
+        ):
+            reply.findings.append(original)
+
+
 async def run_review(
     provider,
     model_id: str,
@@ -148,6 +224,10 @@ async def run_review(
     follow_up: Callable[[ReviewReply], str] | None = None,
     images: list | None = None,
     parse: Callable[[str], object | None] = parse_review,
+    requirements: list[dict] | None = None,
+    merge_correction: bool = True,
+    confirmed: dict[str, dict] | None = None,
+    conflicts: Callable[[ReviewReply], set[str]] | None = None,
     own_tools: tuple[str, ...] = (),
     on_delivery: Callable[[ToolCall, str, str | None], None] | None = None,
 ) -> ReviewRound:
@@ -235,13 +315,30 @@ async def run_review(
             # The answer to the follow-up. Unreadable, and the verdict
             # it was asked about stands as it was.
             if reply is not None:
-                # An evidence-only follow-up can omit the original checklist.
-                reply.requirements = first.requirements + reply.requirements
+                if merge_correction:
+                    _merge_correction(
+                        first,
+                        reply,
+                        text,
+                        requirements or [],
+                        confirmed or {},
+                        conflicts(first) if conflicts else set(),
+                    )
                 result.text, result.reply = text, reply
             return result
         result.text, result.reply = text, reply
         question = follow_up(reply) if reply is not None and follow_up else ""
         if question:
+            if merge_correction and reply.previous:
+                question += (
+                    " To withdraw an existing F ID, explain why in its previous entry's note."
+                )
+            if merge_correction and any(_evidence(f.get("evidence")) for f in reply.findings):
+                question += (
+                    " Earlier supported findings remain open. To explicitly withdraw one, include "
+                    '"withdrawals": [{"id":"N1","reason":"specific justification"}] '
+                    "using its 1-based position in the original findings array."
+                )
             first = reply
             messages.append({"role": "assistant", "content": text})
             messages.append({"role": "user", "origin": "app", "content": question})

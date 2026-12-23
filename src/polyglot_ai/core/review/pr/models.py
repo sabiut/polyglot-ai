@@ -64,12 +64,22 @@ class PullRequest:
     files: int = 0
     additions: int = 0
     deletions: int = 0
-    #: GitHub's results: {"name": ..., "result": passed | failed | running | skipped}
+    #: Host results (GitLab also reports outdated and unavailable): {"name": ..., "result": passed | failed | running | skipped}
     checks: list[dict] = field(default_factory=list)
     #: What people already said: {"author": ..., "where": ..., "text": ...}
     discussion: list[dict] = field(default_factory=list)
     #: Earlier parts of it that were left out.
     unread: int = 0
+    provider: str = "github"
+    partial_stats: bool = False
+
+    @property
+    def reference(self) -> str:
+        return ("!" if self.provider == "gitlab" else "#") + str(self.number)
+
+    @property
+    def service(self) -> str:
+        return "GitLab" if self.provider == "gitlab" else "GitHub"
 
     @property
     def repository(self) -> str:
@@ -190,6 +200,7 @@ class PrReview:
     #: "" as far as known | current | stale | unknown
     freshness: str = ""
     freshness_note: str = ""
+    posted_id: int | None = None
 
     def to_json(self) -> str:
         return json.dumps({**asdict(self), "exact_quotes": True, "review_evidence_version": 3})
@@ -283,9 +294,12 @@ class PrReview:
         if gaps := self.gaps():
             return "", "No findings, but " + ", ".join(gaps) + "."
         if self.pr.count("failed"):
-            return "", "No findings, but GitHub's checks failed."
+            return "", f"No findings, but {self.pr.service}'s checks failed."
+        for status in ("outdated", "unavailable"):
+            if self.pr.count(status):
+                return "", f"No findings, but the {self.pr.service} pipeline is {status}."
         if self.pr.count("running"):
-            return "", "No findings, but GitHub's checks are still running."
+            return "", f"No findings, but {self.pr.service}'s checks are still running."
         return "No problems found", ""
 
 

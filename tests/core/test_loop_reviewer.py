@@ -406,3 +406,37 @@ async def test_evidence_followup_does_not_drop_an_unfinished_requirement():
     )
     result = await _review(provider, follow_up=_ask_once)
     assert result.reply.requirements == [requirement]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["", "Same branch is unreachable after the guard"])
+async def test_backed_finding_requires_explicit_reason_to_withdraw(reason):
+    correction = json.dumps(
+        dict(verdict="approve", findings=[], withdrawals=[dict(id="N1", reason=reason)])
+    )
+    provider = _Reviewer(
+        [[StreamChunk(delta_content=body, finish_reason="stop")] for body in (BACKED, correction)]
+    )
+    result = await _review(provider, follow_up=lambda _: "Correct R1")
+    assert bool(result.reply.findings) == (not reason)
+    assert "withdrawals" in provider.requests[-1]["messages"][-1]["content"]
+    if reason:
+        assert reason in result.reply.summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("note", ["", "  ", "The new guard prevents this path"])
+async def test_correction_withdrawal_of_prior_finding_needs_reason(note):
+    def message(status, reason):
+        return [
+            StreamChunk(
+                delta_content=json.dumps(
+                    dict(verdict="approve", previous=[dict(id="F1", status=status, note=reason)])
+                ),
+                finish_reason="stop",
+            )
+        ]
+
+    provider = _Reviewer([message("open", "Still broken"), message("withdrawn", note)])
+    result = await _review(provider, follow_up=lambda _: "Correct citation")
+    assert result.reply.previous[0]["status"] == ("withdrawn" if note.strip() else "open")

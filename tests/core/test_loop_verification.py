@@ -585,3 +585,91 @@ def test_a_versioned_smoke_script_is_recognised_but_a_helper_is_not():
         assert v.runner(["python", f"scripts/{name}"]) == "functional", name
     for name in ("smoke_data.py", "smoke_test_setup.py", "smoke_v2.txt", "mysmoke_v2.py"):
         assert v.runner(["python", f"scripts/{name}"]) == "", name
+
+
+def test_earlier_write_compaction_protects_errors_and_active_calls():
+    content = "x" * 9000
+
+    def exchange(result):
+        call = dict(
+            id="reused",
+            function=dict(name="file_write", arguments=json.dumps(dict(path="a", content=content))),
+        )
+        return [
+            dict(role="assistant", tool_calls=[call]),
+            dict(role="tool", tool_call_id="reused", content=result),
+        ]
+
+    marker = dict(role="user", origin="app", content="[Polyglot AI · review loop] Fix F1")
+    messages = exchange("Error: rejected") + exchange("OK") + [marker] + exchange("OK")
+    compact, n = v.compact_earlier_writes(messages)
+    assert n == 1 and compact[:2] == messages[:2] and compact[3:] == messages[3:]
+    assert content in str(messages[2]) and content not in str(compact[2])
+    marker["origin"] = "user"
+    assert v.compact_earlier_writes(messages)[1] == 0
+
+
+@pytest.mark.parametrize("bad", ["src/app.py:999", "gone.py:1", "src/app.py:1-999", "src/app.py:2"])
+def test_each_source_citation_needs_current_evidence(bad):
+    state = _state()
+    patches = {"src/app.py": "@@ -1 +1,2 @@\n+added\n existing"}
+    rows = [dict(text="Add tags", status="met", note=f"src/app.py:1 and {bad}")]
+    assert bad in v.evidence_problem(state, rows, patches)
+    rows[0]["note"] = "See (src/app.py:1) and ./src/app.py:1"
+    assert not v.evidence_problem(state, rows, patches)
+
+
+def test_passing_check_cannot_cover_invalid_source_reference():
+    state = _state()
+    state.checks = [dict(command="pytest", tree="snapshot", passed=True)]
+    row = dict(text="Limit retries", status="met", note="C1 and src/app.py:9")
+    assert "src/app.py:9" in v.evidence_problem(state, [row], {})
+
+
+@pytest.mark.parametrize("filename", ["Dockerfile", "Makefile", "Jenkinsfile", "Procfile"])
+def test_extensionless_citation_cannot_hide_behind_valid_line(filename):
+    state = _state()
+    patches = {"app.py": "@@ -0,0 +1 @@\n+x"}
+    bad = f"{filename}:999"
+    assert bad in v.evidence_problem(
+        state, [dict(text="T", status="met", note="app.py:1 and " + bad)], patches
+    )
+    assert not v.evidence_problem(
+        state, [dict(text="T", status="met", note="app.py:1 at 12:30 on localhost:3000")], patches
+    )
+
+
+@pytest.mark.parametrize("citation", ["app.py:999", "C99"])
+def test_evidence_past_display_limit_is_validated(citation):
+    from polyglot_ai.core.review.loop import parse_review
+
+    rows = [dict(text="Save", status="met", note="app.py:1 " + "word " * 500 + citation)]
+    reply = parse_review(json.dumps(dict(verdict="approve", requirements=rows)))
+    assert v.evidence_problem(_state(), reply.requirements, {"app.py": "@@ -0,0 +1 @@\n+save()"})
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "C1 passed; compose uses postgres:16",
+        "src/app.py:1 pins python:3.12-slim",
+        "C1; it listens on db:5432 and returns status:200",
+        "C1 max-age:3600 from example.com:443",
+        "src/app.py:1:5",
+        "src\\app.py:1",
+        "docs/my file.md:1",
+        "`docs/my file.md:1`",
+        "gone: src/old.py:-2",
+    ],
+)
+def test_only_file_names_are_read_as_citations(note):
+    state = _state()
+    state.checks = [dict(command="pytest", tree="snapshot", passed=True)]
+    patches = {
+        "src/app.py": "@@ -0,0 +1 @@\n+a",
+        "docs/my file.md": "@@ -0,0 +1 @@\n+a",
+        "src/old.py": "@@ -1,2 +1 @@\n kept\n-gone",
+    }
+    row = dict(text="T", status="met", note=note)
+    assert not v.evidence_problem(state, [row], patches)
+    assert v.evidence_problem(state, [dict(row, note="src/old.py:-1")], patches)

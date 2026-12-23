@@ -1,6 +1,6 @@
 # Design: PR Review (two models review someone else's pull request)
 
-**Status:** phases 1 and 2 are built. Phases 3 and 4 are proposed. The
+**Status** · Phases 1–4 are implemented. The
 [chat guide](../../wiki/Chat.md#reviewing-a-pull-request) describes the controls.
 
 The app has two ways to work on code. This adds a third, with its own
@@ -24,9 +24,7 @@ pull the branch, stash their work or switch folders.
 4. The user sees every finding with both opinions, and ticks the ones worth
    raising.
 5. **Copy review** puts the ticked findings on the clipboard as Markdown.
-
-Later releases add review history, **Review again** and posting to GitHub
-(see [Phases](#13-phases)).
+6. The user can open the workspace, review again or explicitly preview and confirm a GitHub review.
 
 ### Commands
 
@@ -41,11 +39,11 @@ Later releases add review history, **Review again** and posting to GitHub
 A link to a repository other than the project's is allowed, and asks first: its
 code would be sent to the providers without being a project the user opened.
 
-### Not goals
+### Outside the automatic review
 
 - Changing, merging or closing the pull request.
 - Replacing the team's human reviewer. The app never approves by itself.
-- Running the pull request's code. See [Trust](#4-trust-and-permissions).
+- Running the pull request's code without a separate user action. See [Trust](#4-trust-and-permissions).
 
 ## 2. Decisions
 
@@ -129,7 +127,7 @@ to one. The app writes them itself from `git ls-tree` and
 - Files whose names differ only by case are compared but not written: on some
   disks one would replace the other, and the wrong one would be read.
 - Changed files are written without their secrets.
-- Git LFS files stay pointers, and are listed as skipped.
+- Changed Git LFS pointers appear as skipped. Search and container tests omit both changed and unchanged pointers and count them as missing files.
 
 The diff isn't taken from `git diff` either, for the same reason: `-diff` in
 `.gitattributes` turns a file's patch into "binary". The app builds a manifest
@@ -154,7 +152,7 @@ code, comments, file names, title, description, discussion and test output.
 | Text in the pull request tells the model to approve, or to ignore a file | All of it is sent inside marked data blocks, and the system prompt says it grants nothing. This lowers the risk but can't remove it, so the limits below don't depend on the model. |
 | A model is talked into doing something | Both models get read-only tools rooted in the snapshot. No shell, no web, no MCP tools, no `gh`, and no access to the project. |
 | `CLAUDE.md`, `AGENTS.md` or similar changed by the pull request | Never loaded as instructions. They are files under review like any other. |
-| The code runs on the user's computer | Nothing from the pull request is run: no tests, installs, builds or hooks. Test results come from GitHub. |
+| The code runs on the user's computer | Automatic reviews read host checks. Container tests and starting a normal fix loop each require separate confirmation. |
 | The user's keys and tokens | Not in the snapshot, and never in a request. The GitHub token is used by `gh` only. |
 | Secrets inside the pull request | Redacted before they are stored or sent. New ones are a finding, without the value. |
 | Code goes to a provider the team doesn't allow | The app can't know a company's policy. The first review of a repository names both providers and asks, separately from the loop's consent. |
@@ -295,8 +293,7 @@ when the user copies it, and before anything is posted.
 | Closed or merged | Said in the report |
 | GitHub can't be reached | "Couldn't check whether this is still current", never "current" |
 
-Copying an out-of-date review is allowed: the text names the commit it is
-about. Posting one is not.
+Copying and posting require a current, verified revision.
 
 ## 8. States
 
@@ -383,24 +380,34 @@ says that AI models helped, which the user can remove.
 - GitHub takes line comments only on lines in the diff. Others go in the
   review's text, with their place.
 - A preview shows exactly what will be sent, and is always confirmed.
+- The final account check and POST use the same transient [GitHub CLI credential](https://cli.github.com/manual/gh_auth_token) through the [CLI environment](https://cli.github.com/manual/gh_help_environment). The receipt ID is merged into the original review with a separate database update. Saving edits from an older view preserves that receipt.
 - **No double posts.** The text carries a hidden marker with the review's id. If
-  a request times out, the app looks for the marker before it offers to retry.
+  a request times out, the app checks for the marker, actor and commit. A local exclusive claim blocks another attempt after an uncertain delivery, even after restart. If the receipt appears later, choosing Post review again recovers it in the original conversation and disables the posting button without sending another review.
 - GitHub refuses approval of your own pull request, so it isn't offered there.
+
+### Workspace and GitLab (phase 4)
+
+The workspace reuses the saved findings and edits. Search and tests fetch the pinned revision on demand into a disposable snapshot. Search indexes filtered text in memory. Both search and container results report omissions relative to the head tree. Container results also identify files transformed when filtering the snapshot or preparing the archive. Unmodified text retains its line endings. The archive preserves the executable bit of regular files from Git metadata. Only the temporary work directory enables execution among the two temporary mounts. Tests pass a bounded tar archive of regular text files to a local Docker image by ID. No project mounts, network, image pulls or automatic execution are allowed.
+
+**Fix these** verifies authorship and the live source. It stops if the provider cannot identify the source repository’s default branch or if that branch is the PR source. It then checks a clean matching feature branch before handing the confirmed items to the normal loop. A saved fix loop retains the branch, commit, source repository and a fingerprint of its remote configuration. Resume, builder passes and modifying tool calls require the same checkout at the repository root. The tool check runs after any approval wait. The same checkout is required when the reviewer returns, when approval finishes, when Git actions are offered and before the first Git write. Pending Apply and Run buttons also check the original checkout. PR code blocks stay out of the generic Changes panel because it cannot retain that checkout information. A mismatch pauses the loop and skips the remaining calls in the batch. The loop allows its own pending edits. It never checks out a branch. GitLab supports same-project fixes. The app measures changes from the original Git blobs in memory. If a comparison is incomplete, the app asks for confirmation. It creates the review conversation and history entry only after the final revision passes the consent check. Use `/pr gitlab`, `/pr !142` or an HTTPS merge-request URL, with `again` for follow-up.
 
 ## 12. Code
 
 ```text
 core/review/pr/
 ├── models.py     PrReview, PrFinding, states, suggestion rules
-├── github.py     gh calls; later, posting
+├── github.py     gh calls and review submission
+├── gitlab.py     glab reads and pipeline status
+├── posting.py    preview, diff anchors and duplicate protection
+├── workspace.py  checkout validation, search and isolated tests
 ├── snapshot.py   fetching, writing files, manifests, clean-up
 ├── review.py     prompts, reviewer, challenger, quote check
 └── report.py     the report, and the copy for GitHub
 ui/panels/chat_pr_review.py   /pr, progress, findings, copy
+ui/panels/pr_workspace.py     workspace and confirmation dialogs
 ```
 
-A provider interface for GitLab and Bitbucket waits until there is a second
-provider to fit it to. Until then, only `github.py` may call `gh`.
+GitHub and GitLab share listing, description and freshness operations. GitLab uses merge-request refs and supports copying feedback. Posting is GitHub-only.
 
 | Reused | For |
 |---|---|
@@ -423,7 +430,7 @@ into it. The new module imports the few widgets it shares, as
 | **1. First release** | `/pr`, snapshot, reviewer, security check, quote check, challenger, findings, **Copy review** | A real pull request from a fork is reviewed without touching the project, and its copied review is usable as it is |
 | **2. History** | Past reviews, **Review again**: earlier findings are fixed, still open or can't tell, and only new changes are read afresh | A second review doesn't repeat the first |
 | **3. Posting** | Preview, line comments, no double posts | A timed-out post is never sent twice |
-| **4. Later** | A pull request screen, **Fix these** (a normal loop on your own branch), tests in an isolated container if asked, a search index, GitLab | Decided from use |
+| **4. Workspace** | A pull request screen, **Fix these** (a normal loop on your own branch), tests in an isolated container if asked, a search index, GitLab | Optional actions are separate from the read-only review |
 
 Phase 1 is built in this order, each usable by the next: snapshot and `gh`
 calls, reviewer and quote check, security check, challenger, then the report.

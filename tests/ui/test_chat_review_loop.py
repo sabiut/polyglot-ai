@@ -60,12 +60,15 @@ def _say(text: str) -> list[StreamChunk]:
     return [StreamChunk(delta_content=text, finish_reason="stop")]
 
 
-def _verdict(verdict="changes_requested", findings=(), previous=()) -> list[StreamChunk]:
+def _verdict(
+    verdict="changes_requested", findings=(), previous=(), requirements=()
+) -> list[StreamChunk]:
     body = {
         "verdict": verdict,
         "summary": "s",
         "findings": list(findings),
         "previous": list(previous),
+        "requirements": list(requirements),
     }
     return _say("I read the diff.\n" + json.dumps(body))
 
@@ -1015,7 +1018,20 @@ async def test_a_reply_while_paused_for_checks_is_shown_to_the_reviewer(
         project,
         monkeypatch,
         [_say("Done."), _say("No tests."), _run_command(2, "pytest"), _say("Ran them.")],
-        [_verdict("approve"), _verdict("approve")],
+        [
+            _verdict("approve"),
+            _verdict(
+                "approve",
+                requirements=[
+                    dict(text="Add a retry limit", status="met", note="src/upload.py:1"),
+                    dict(
+                        text="Run pytest, and it must also handle zero",
+                        status="met",
+                        note="src/upload.py:1",
+                    ),
+                ],
+            ),
+        ],
         lambda command: "3 passed",
     )
     state = await _run(panel)
@@ -1023,6 +1039,10 @@ async def test_a_reply_while_paused_for_checks_is_shown_to_the_reviewer(
     panel._on_send()
     await asyncio.wait_for(panel._workflow_task, timeout=20)
     assert state.stop == Stop.APPROVED and len(reviewer.requests) == 2
+    assert list(state.confirmed_rows) == ["R1", "R2"]
+    assert (
+        all(r["status"] == "met" for r in state.confirmed_rows.values()) and state.evidence_verified
+    )
     assert "must also handle zero" in reviewer.requests[1]["messages"][0]["content"]
 
 
@@ -6190,7 +6210,18 @@ async def test_a_follow_up_reaches_the_builder_and_the_reviewer(qtbot, project, 
         revised = _write(2, "src/upload.py", "x = 0\n")
         script = [_sends(ref, text, write), revised, done]
     builder = _Model("claude_oauth", script)
-    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(
+                "approve",
+                requirements=[
+                    dict(text="Add a retry limit", status="met", note="src/upload.py:1"),
+                    dict(text="Also handle zero", status="met", note="src/upload.py:1"),
+                ],
+            )
+        ],
+    )
     panel = _panel(qtbot, project, builder, reviewer)
     ref.append(panel)
     state = await _run(panel)
@@ -6222,7 +6253,14 @@ async def test_a_follow_up_during_the_review_is_read_before_the_fix_begins(qtbot
         "openai_oauth",
         [
             _sends(ref, "Also handle zero", _verdict(findings=[FINDING])),
-            _verdict("approve", previous=[{"id": "F1", "status": "fixed"}]),
+            _verdict(
+                "approve",
+                requirements=[
+                    dict(text="Add a retry limit", status="met", note="src/upload.py:1"),
+                    dict(text="Also handle zero", status="met", note="src/upload.py:1"),
+                ],
+                previous=[{"id": "F1", "status": "fixed"}],
+            ),
         ],
     )
     panel = _panel(qtbot, project, builder, reviewer)
@@ -6321,7 +6359,20 @@ async def test_builder_is_pinned_on_every_continuation(qtbot, project, follow_up
             _say("STATUS: completed"),
         ],
     )
-    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(
+                "approve",
+                requirements=[
+                    dict(text="Add a retry limit", status="met", note="src/upload.py:1"),
+                    dict(text="Also handle zero", status="met", note="src/upload.py:1"),
+                ]
+                if follow_up
+                else [],
+            )
+        ],
+    )
     panel = _panel(qtbot, project, builder, reviewer)
     state = await _run(panel)
 
@@ -6604,7 +6655,18 @@ async def test_a_queued_message_is_read_before_the_builder_is_sent_back(qtbot, p
             _say("Left it alone.\nSTATUS: completed"),
         ],
     )
-    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(
+                "approve",
+                requirements=[
+                    dict(text="Add a retry limit", status="met", note="src/upload.py:1"),
+                    dict(text="Do not edit second.py", status="met", note="src/upload.py:1"),
+                ],
+            )
+        ],
+    )
     panel = _panel(qtbot, project, builder, reviewer)
     panel._settings_for_test["ai.completion_check"] = True
     stream = builder.stream_chat
@@ -7046,3 +7108,560 @@ async def test_revert_to_baseline_preserves_builder_question(qtbot, project):
     await panel._workflow_task
     assert "Use three retries" in str(builder.requests[4]["messages"])
     assert state.stop == Stop.APPROVED and not state.deferred_blockers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["corrected", "missing", "invalid", "withdrawn", "generic"])
+async def test_confirmed_earlier_suggestions_require_individual_evidence(
+    qtbot, project, monkeypatch, case
+):
+    from polyglot_ai.core.ai.models import Message
+
+    builder = _Model(
+        "claude_oauth", [_write(1, "src/upload.py", "retries = 5\ndelay = 1\n"), _say("Done.")]
+    )
+    second = dict(id="R2", text="Add delay", status="met", note="src/upload.py:2")
+    if case == "withdrawn":
+        second["status"] = "withdrawn"
+    if case == "invalid":
+        second["note"] = "src/upload.py:90"
+    if case == "generic":
+        second["text"] = "Implemented suggestions"
+    correction = _say(json.dumps(dict(verdict="approve", findings=[], requirements=[second])))
+    reviewer = _Model(
+        "openai_oauth",
+        [_met("src/upload.py:1"), _met("src/upload.py:1") if case == "missing" else correction],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, require_evidence=False)
+    panel._current_conversation.messages.extend(
+        [
+            Message(role="user", content="Other private discussion"),
+            Message(role="tool", content="1. Tool output"),
+            Message(
+                role="assistant",
+                content="Suggestions\n1. Limit retries\n2. Add delay\n3. Remove me",
+                reasoning_content="Private reasoning",
+            ),
+        ]
+    )
+
+    def confirm(owner, draft):
+        assert draft == "Limit retries\nAdd delay\nRemove me"
+        return draft.splitlines()[:2]
+
+    monkeypatch.setattr(chat_review_loop, "_confirm_checklist", confirm)
+    state = await _run(panel, "Implement the suggested improvement features in the app")
+    saved = LoopState.from_json(state.to_json())
+    assert saved.confirmed_count == 2
+    assert [row["text"] for row in saved.requirements] == ["Limit retries", "Add delay"]
+    for model in (builder, reviewer):
+        sent = str(model.requests[0]["messages"])
+        assert "Limit retries" in sent and "Add delay" in sent
+        for private in (
+            "Other private discussion",
+            "Tool output",
+            "Remove me",
+            "Private reasoning",
+        ):
+            assert private not in sent
+    assert len(reviewer.requests) == 2
+    assert "R2" in reviewer.requests[1]["messages"][-1]["content"]
+    if case == "corrected":
+        assert state.stop == Stop.APPROVED and saved.evidence_verified, state.stop_detail
+        shown = "\n".join(_texts(panel))
+        assert "R1 · Limit retries" in shown and "R2 · Add delay" in shown
+    else:
+        assert state.stop == Stop.NEEDS_YOU and not state.evidence_verified
+        assert not state.converged
+
+
+def test_cancel_followup_keeps_original_chat(qtbot, project, monkeypatch):
+    from polyglot_ai.core.ai.models import Message
+
+    builder, reviewer = _Model("claude_oauth", []), _Model("openai_oauth", [])
+    panel = _panel(qtbot, project, builder, reviewer)
+    original = panel._current_conversation
+    original.messages.append(Message(role="assistant", content="No list here"))
+    monkeypatch.setattr(chat_review_loop, "_confirm_checklist", lambda panel, draft: None)
+    assert not start_loop(panel, "Apply your suggestions")
+    assert (
+        panel._current_conversation is original and not builder.requests and not reviewer.requests
+    )
+
+
+@pytest.mark.asyncio
+async def test_fix_round_omits_large_prior_write_only_on_wire(qtbot, project):
+    body = "retries = forever\n" + "# large content\n" * 500
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", body),
+            _say("Done."),
+            _write(2, "src/upload.py", "retries = 5\n"),
+            _say("F1: fixed — capped"),
+        ],
+    )
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(findings=[FINDING]),
+            _verdict("approve", previous=[dict(id="F1", status="fixed")]),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer)
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED
+    assert "large content" in str(builder.requests[1]["messages"])
+    later = str(builder.requests[2]["messages"])
+    assert "Earlier successful write omitted" in later and "large content" not in later
+    assert "Add a retry limit" in later and "Retries never stop" in later
+    assert "large content" in str(panel._current_conversation.messages)
+    assert any(r.get("saved_tokens", 0) > 1000 for r in state.usage)
+
+
+@pytest.mark.asyncio
+async def test_confirmed_source_reference_revalidated_after_checks_without_second_review(
+    qtbot, project, monkeypatch
+):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), _run_command(2, "pytest"), _say("They pass.")],
+        [_met("src/upload.py:1")],
+        lambda command: "3 passed",
+    )
+    monkeypatch.setattr(chat_review_loop, "_confirm_checklist", lambda *_: ["Limit retries"])
+    state = await _run(panel, "Apply your suggestions")
+    assert state.stop == Stop.APPROVED and state.evidence_verified
+    assert not state.requirements[0].get("prior") and len(reviewer.requests) == 1
+    state.requirements[0]["note"] = "C99"
+    assert not state.only_checks_left
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["omitted_finding", "withdrawal", "title", "queued"])
+async def test_checklist_correction_preserves_scope_and_findings(qtbot, project, monkeypatch, case):
+    row = dict(id="R1", text="Limit retries", status="met", note="src/upload.py:1")
+    initial = dict(row)
+    if case == "withdrawal":
+        initial["status"] = "withdrawn"
+    if case == "title":
+        initial["text"] = "Retry settings"
+    if case == "omitted_finding":
+        initial["note"] = "Needs citation"
+
+    def verdict(item, findings=()):
+        return _say(json.dumps(dict(verdict="approve", requirements=[item], findings=findings)))
+
+    ref = []
+    done = _say("Done.\nSTATUS: completed")
+    script = [
+        _write(
+            1,
+            "src/upload.py",
+            "retries = forever\n" if case == "omitted_finding" else "retries = 3\n",
+        )
+    ]
+    if case == "queued":
+        script.append(_sends(ref, "Also add a 30 second timeout", done))
+    builder = _Model("claude_oauth", [*script, done])
+    reviewer = _Model(
+        "openai_oauth",
+        [verdict(initial, [FINDING] if case == "omitted_finding" else []), verdict(row)],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=1)
+    ref.append(panel)
+    monkeypatch.setattr(chat_review_loop, "_confirm_checklist", lambda *_: ["Limit retries"])
+    state = await _run(panel, "Implement the suggestions")
+    assert len(reviewer.requests) == 2
+    if case == "omitted_finding":
+        assert state.stop == Stop.ROUND_CAP and state.ledger["F1"].status == "open"
+    elif case == "queued":
+        assert state.stop == Stop.NEEDS_YOU and "R2" in state.stop_detail
+        assert state.requirements[1]["text"] == "Also add a 30 second timeout"
+    else:
+        assert state.stop == Stop.APPROVED and state.evidence_verified
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrected", [True, False])
+async def test_contradictory_linked_review_requires_clarification(
+    qtbot, project, monkeypatch, corrected
+):
+    row = dict(id="R1", text="Limit retries", status="met", note="src/upload.py:1")
+    first = _verdict(requirements=[dict(row, status="missing", note="no limit")])
+    conflict = _verdict(
+        "approve", previous=[dict(id="F1", status="open", note="still missing")], requirements=[row]
+    )
+    correction = _verdict(
+        "approve", previous=[dict(id="F1", status="fixed", note="now capped")], requirements=[row]
+    )
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = forever\n"),
+            _say("Done."),
+            _write(2, "src/upload.py", "retries = 3\n"),
+            _say("F1: fixed — done"),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [first, conflict, correction if corrected else conflict])
+    panel = _panel(qtbot, project, builder, reviewer)
+    monkeypatch.setattr(chat_review_loop, "_confirm_checklist", lambda *_: ["Limit retries"])
+    state = await _run(panel, "Implement the suggestions")
+    assert len(reviewer.requests) == 3
+    prompt = reviewer.requests[-1]["messages"][-1]["content"]
+    assert "F1" in prompt and "R1" in prompt
+    assert state.stop == (Stop.APPROVED if corrected else Stop.FAILED)
+    assert state.ledger["F1"].status == ("fixed" if corrected else "open")
+
+
+@pytest.mark.asyncio
+async def test_only_queued_work_cannot_earn_approval(qtbot, project):
+    ref = []
+    done = _say("Done.\nSTATUS: completed")
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "timeout = 30\n"),
+            _sends(ref, "Also add a timeout", done),
+            done,
+        ],
+    )
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(
+                "approve",
+                requirements=[
+                    dict(text="Also add a timeout", status="met", note="src/upload.py:1")
+                ],
+            )
+        ]
+        * 2,
+    )
+    panel = _panel(qtbot, project, builder, reviewer)
+    ref.append(panel)
+    state = await _run(panel, "Limit retries")
+    assert state.stop == Stop.NEEDS_YOU and "R1" in state.stop_detail
+    assert list(state.confirmed_rows) == ["R1", "R2"]
+
+
+@pytest.mark.asyncio
+async def test_pr_fix_checked_before_build_and_after_restart(qtbot, project):
+    _git(project, "checkout", "-b", "feature")
+    _git(project, "remote", "add", "origin", "https://github.com/team/tool.git")
+    head = _git(project, "rev-parse", "HEAD").strip()
+    builder = _Model("claude_oauth", [_say("Done")])
+    panel = _panel(qtbot, project, builder, _Model("openai_oauth", []))
+    target = (project, "feature", head, "github.com/team/tool")
+    assert start_loop(panel, "Repair selected findings", pr_target=target, pr_items=["F1"])
+    _git(project, "checkout", "-b", "other")
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    state = panel._saved_loop = LoopState.from_json(panel._saved_loop.to_json())
+    assert state.stop == Stop.STOPPED and not builder.requests
+    assert state.pr_checkout["branch"] == "feature"
+    assert not chat_review_loop.resume_loop(panel, state)
+    _git(project, "checkout", "feature")
+    assert chat_review_loop.resume_loop(panel, state)
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    assert builder.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_at", ["model", "approval"])
+async def test_pr_fix_pauses_before_write_on_midpass_branch_change(
+    qtbot, project, monkeypatch, switch_at
+):
+    _git(project, "checkout", "-b", "feature")
+    _git(project, "remote", "add", "origin", "https://github.com/team/tool.git")
+    target = (
+        project,
+        "feature",
+        _git(project, "rev-parse", "HEAD").strip(),
+        "github.com/team/tool",
+    )
+
+    async def delayed():
+        if switch_at == "model":
+            _git(project, "checkout", "-b", "other")
+        calls = _write(1, "src/upload.py", "retries = 5\n")
+        second = _write(2, "src/second.py", "changed = True\n")[0].tool_calls[0]
+        calls[0].tool_calls.append({**second, "index": 1})
+        return calls
+
+    async def approve(*args):
+        _git(project, "checkout", "-b", "other")
+        return True
+
+    builder = _Model("claude_oauth", [delayed, _say("Done")])
+    panel = _panel(qtbot, project, builder, _Model("openai_oauth", []))
+    monkeypatch.setattr(
+        panel._tool_registry, "needs_approval", lambda *args: switch_at == "approval"
+    )
+    monkeypatch.setattr(panel, "_request_tool_approval", approve)
+    assert start_loop(panel, "Repair selected findings", pr_target=target, pr_items=["F1"])
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    assert _git(project, "branch", "--show-current").strip() == "other"
+    assert (project / "src/upload.py").read_text() == "retries = 0\n"
+    assert panel._saved_loop.stop == Stop.STOPPED
+    assert "PR fixes paused" in panel._saved_loop.stop_detail
+    assert len(builder.requests) == 1
+    assert not (project / "src/second.py").exists()
+    assert {
+        m.tool_call_id
+        for m in panel._current_conversation.messages
+        if m.role == "tool" and "PR fixes paused" in m.content
+    } == {"w1", "w2"}
+
+
+@pytest.fixture
+def pr_target(project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship
+
+    _git(project, "checkout", "-b", "feature")
+    _git(project, "remote", "add", "origin", "https://github.com/team/tool.git")
+    monkeypatch.setattr(chat_loop_ship.ship, "open_pr", lambda *args: None)
+    return project, "feature", _git(project, "rev-parse", "HEAD").strip(), "github.com/team/tool"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["review", "draft", "restore", "lookup"])
+async def test_pr_checkout_protected_through_approval_and_reopen(
+    qtbot, project, pr_target, stage, monkeypatch
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    async def review():
+        if stage == "review":
+            _git(project, "checkout", "-b", "different")
+        return _verdict(
+            "approve",
+            requirements=[
+                dict(
+                    id="R1",
+                    text="Limit retries",
+                    status="met",
+                    note="src/upload.py:1 shows retries = 5",
+                )
+            ],
+        )
+
+    async def draft():
+        if stage == "draft":
+            _git(project, "checkout", "-b", "different")
+        return _say("Limit retries")
+
+    panel = _panel(qtbot, project, _approved_builder(draft), _Model("openai_oauth", [review]))
+    if stage in ("restore", "lookup"):
+        monkeypatch.setattr(ui, "offer", lambda *args: None)
+    assert start_loop(
+        panel, "Repair selected findings", pr_target=pr_target, pr_items=["Limit retries"]
+    )
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    state = panel._saved_loop
+    if stage in ("review", "draft"):
+        assert state.stop == Stop.STOPPED and "PR fixes paused" in state.stop_detail
+        assert not state.approved
+        return
+    assert state.stop == Stop.APPROVED and state.approved
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    if stage == "lookup":
+        from dataclasses import replace
+
+        read = ui.ship.read_facts
+
+        def lookup(*args):
+            _git(project, "checkout", "-b", "different")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ui.ship, "read_facts", lambda root: replace(read(root), gh=True))
+            patch.setattr(ui.ship, "open_pr", lookup)
+            await ui.show_card(panel, state)
+    else:
+        _git(project, "checkout", "-b", "different")
+        await ui.show_card(panel, state)
+    assert not any(label.startswith("Commit") for label in _buttons(panel))
+    assert any("PR fixes paused" in message for message in _texts(panel))
+    # Even a card built with fresh facts for the wrong branch cannot commit.
+    facts = ui.ship.read_facts(project)
+    op = ui._Operation(panel, state, panel._current_conversation, project, facts)
+    await ui.run(
+        op,
+        ui.ship.COMMIT,
+        None,
+        ui.Plan(message="Limit retries", branch="", pr_title="", pr_body=""),
+    )
+    assert not state.shipped
+    assert _git(project, "rev-parse", "HEAD").strip() == pr_target[2]
+    _git(project, "checkout", "feature")
+    await ui.show_card(panel, state)
+    assert "Commit" in _buttons(panel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["Yes, apply", "Run", "queued run"])
+async def test_pr_delayed_chat_approval_requires_original_checkout(
+    qtbot, project, pr_target, monkeypatch, action
+):
+    from unittest.mock import AsyncMock
+    from polyglot_ai.core.ai import code_applier
+
+    run = AsyncMock(return_value=("ok", 0))
+    monkeypatch.setattr(code_applier, "run_command_safe", run)
+    fence = "`" * 3
+    answer = f"{fence}python src/sample.py\nretries = 6  # Retry transient upload errors.\n{fence}\n$ echo hello"
+    panel = _panel(
+        qtbot, project, _Model("claude_oauth", [_say(answer)]), _Model("openai_oauth", [])
+    )
+    assert start_loop(
+        panel, "Repair selected findings", pr_target=pr_target, pr_items=["Limit retries"]
+    )
+    await asyncio.wait_for(panel._workflow_task, timeout=15)
+    label = "Run" if action == "queued run" else action
+    button = next(b for b in panel.findChildren(QPushButton) if b.text() == label)
+    assert button.isEnabled()
+    if action == "queued run":
+        button.click()
+    _git(project, "checkout", "-b", "different")
+    if action != "queued run":
+        button.click()
+    await asyncio.sleep(0)
+    assert not (project / "src/sample.py").exists()
+    run.assert_not_awaited()
+    assert not button.isEnabled()
+    assert any("PR fixes paused" in message for message in _texts(panel))
+
+
+def _row(ref, text, note="src/upload.py:1", status="met"):
+    return dict(id=ref, text=text, status=status, note=note)
+
+
+def _with_checklist(monkeypatch, *rows):
+    monkeypatch.setattr(chat_review_loop, "_confirm_checklist", lambda *_: list(rows))
+
+
+@pytest.mark.asyncio
+async def test_your_ruling_on_a_checklist_item_is_final(qtbot, project, monkeypatch):
+    """The reviewer was told to verify it again, which nobody could ever satisfy."""
+    _with_checklist(monkeypatch, "Limit retries", "Add delay")
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "a\n"),
+            _say("Done."),
+            _say("F1: disputed — the platform already delays"),
+        ],
+    )
+    missing = [_row("R1", "Limit retries"), _row("R2", "Add delay", "absent", "missing")]
+    after = [_row("R1", "Limit retries"), _row("R2", "Add delay", "you decided", "withdrawn")]
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(requirements=missing),
+            _verdict(previous=[dict(id="F1", status="open", note="no")], requirements=missing),
+            _verdict("approve", requirements=after),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=5)
+    state = await _run(panel, "Apply your suggestions")
+    assert state.stop == Stop.DISAGREEMENT
+    _buttons(panel)["Builder is right"].click()
+    await panel._workflow_task
+    assert state.stop == Stop.APPROVED
+    assert state.requirements[1]["status"] == "withdrawn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["button", "Drop R1", "Accept R1"])
+async def test_an_item_without_evidence_is_yours_to_decide(qtbot, project, monkeypatch, reply):
+    _with_checklist(monkeypatch, "Do not touch second.py", "Limit retries")
+    rows = [_row("R1", "Do not touch second.py", "It is untouched."), _row("R2", "Limit retries")]
+    reviewer = _Model("openai_oauth", [_verdict("approve", requirements=rows)] * 6)
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "a\n"), _say("Done.")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    state = await _run(panel, "Apply your suggestions")
+    assert state.stop == Stop.NEEDS_YOU and state.unproven == ["R1"]
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    if reply == "button":
+        _buttons(panel)["Accept without evidence"]
+        assert chat_review_loop.resume_loop(panel, state, answer="Accept R1")
+    else:
+        panel._input.setPlainText(reply)
+        panel._on_send()
+    await panel._workflow_task
+    assert state.stop == Stop.APPROVED
+    assert "Checklist updated · R1" in "\n".join(_texts(panel))
+    assert bool(state.requirements[0].get("user_withdrawn")) == (reply == "Drop R1")
+
+
+@pytest.mark.asyncio
+async def test_removed_code_can_be_cited(qtbot, project, monkeypatch):
+    _with_checklist(monkeypatch, "Remove the unused upload line")
+    row = _row("R1", "Remove the unused upload line", "gone: src/upload.py:-1")
+    reviewer = _Model("openai_oauth", [_verdict("approve", requirements=[row])])
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", ""), _say("Done.")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    assert (await _run(panel, "Apply your suggestions")).stop == Stop.APPROVED
+
+
+@pytest.mark.asyncio
+async def test_a_plain_answer_adds_no_requirement(qtbot, project):
+    builder = _Model(
+        "claude_oauth",
+        [_say("May I change upload.py?"), _write(1, "src/upload.py", "a\n"), _say("Done.")],
+    )
+    row = dict(text="Add a retry limit", status="met", note="implemented")
+    reviewer = _Model("openai_oauth", [_verdict("approve", requirements=[row])])
+    panel = _panel(qtbot, project, builder, reviewer)
+    state = await _run(panel)
+    panel._input.setPlainText("Allow it")
+    panel._on_send()
+    await panel._workflow_task
+    assert state.stop == Stop.APPROVED and not state.confirmed_rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [True, False])
+async def test_a_consistent_second_answer_settles_a_conflict(qtbot, project, monkeypatch, listed):
+    _with_checklist(monkeypatch, "Limit retries")
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "a\n"),
+            _say("Done."),
+            _write(2, "src/upload.py", "b\n"),
+            _say("F1: fixed — limited"),
+        ],
+    )
+    fixed = [dict(id="F1", status="fixed", note="ok")]
+    partly = _row("R1", "Limit retries", "hm", "partial")
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(requirements=[_row("R1", "Limit retries", "no", "missing")]),
+            _verdict(previous=fixed, requirements=[partly]),
+            _verdict("approve", previous=fixed, requirements=[_row("R1", "Limit retries")]),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer)
+    task = "Apply your suggestions" if listed else "Limit retries"
+    assert (await _run(panel, task)).stop == Stop.APPROVED
+
+
+@pytest.mark.asyncio
+async def test_separate_answers_replace_one_for_everything(qtbot, project, monkeypatch):
+    _with_checklist(monkeypatch, "Limit retries")
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "a\n"), _say("Done.")])
+    everything = dict(text="Implement the suggestions", status="met", note="done")
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict("approve", requirements=[everything]),
+            _verdict("approve", requirements=[_row("R1", "Limit retries")]),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer)
+    state = await _run(panel, "Apply your suggestions")
+    assert state.stop == Stop.APPROVED and len(state.requirements) == 1

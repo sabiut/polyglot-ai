@@ -2886,7 +2886,9 @@ class ChatPanel(QWidget):
             await self._execute_tool_calls(
                 tool_calls, provider, model_id, display_model, system_prompt
             )
-            if self._review_loop and self._review_loop.rejected:
+            if self._review_loop and (
+                self._review_loop.rejected or self._review_loop.checkout_error
+            ):
                 return StreamOutcome.PAUSED
             results = {}
             if conversation is not None:
@@ -3242,11 +3244,11 @@ class ChatPanel(QWidget):
             if self._review_loop:
                 if not self._review_loop.active():
                     raise asyncio.CancelledError
-                if self._review_loop.rejected:
+                if self._review_loop.rejected or self._review_loop.checkout_error:
                     self._current_conversation.messages.append(
                         Message(
                             role="tool",
-                            content="Skipped after rejection.",
+                            content=self._review_loop.checkout_error or "Skipped after rejection.",
                             tool_call_id=tool_call.id,
                         )
                     )
@@ -3357,6 +3359,18 @@ class ChatPanel(QWidget):
                     args = _json.loads(tool_call.arguments) if tool_call.arguments else {}
                 except (ValueError, TypeError):
                     args = {}
+                if self._review_loop and not await self._review_loop.checkout_ready():
+                    self._current_conversation.messages.append(
+                        Message(
+                            role="tool",
+                            content=self._review_loop.checkout_error,
+                            tool_call_id=tool_call.id,
+                        )
+                    )
+                    continue
+                if chat_queue.pending(self):
+                    self._defer_tool(tool_call)
+                    continue
                 result = await self._mcp_client.call_tool(tool_call.function_name, args)
                 # Record each MCP execution, and whether it ran without a
                 # prompt. The tool name only: arguments can carry user data
@@ -4308,8 +4322,25 @@ class ChatPanel(QWidget):
         if not blocks and not commands:
             return
 
-        # Send proposed changes to the Changes panel for review
-        if blocks:
+        loop = self._saved_loop if self._loop_running else None
+        binding = loop.pr_checkout.copy() if loop and loop.pr_checkout else None
+
+        def current():
+            if self._get_project_root() != project_root:
+                return False
+            if binding:
+                from polyglot_ai.core.review.pr.workspace import checkout_problem
+
+                if self._saved_loop is not loop:
+                    return False
+                if problem := checkout_problem(project_root, binding):
+                    btn_bar.setEnabled(False)
+                    self._add_system_message(problem)
+                    return False
+            return True
+
+        # The generic Changes panel cannot retain a PR checkout binding.
+        if blocks and not binding:
             window = self.window()
             if hasattr(window, "_changeset_panel"):
                 for block in blocks:
@@ -4356,10 +4387,7 @@ class ChatPanel(QWidget):
                 QPushButton:hover {{ background-color: {tc.get("accent_primary_hover")}; }}
             """)
             apply_btn.clicked.connect(
-                lambda: (
-                    self._get_project_root() == project_root
-                    and self._approve_and_apply(blocks, btn_bar)
-                )
+                lambda: current() and self._approve_and_apply(blocks, btn_bar)
             )
             btn_layout.addWidget(apply_btn)
 
@@ -4377,9 +4405,7 @@ class ChatPanel(QWidget):
                     QPushButton:hover {{ background-color: {tc.get("bg_hover")}; }}
                 """)
                 run_btn.clicked.connect(
-                    lambda checked, c=cmd: (
-                        self._get_project_root() == project_root and self._approve_and_run(c)
-                    )
+                    lambda checked, c=cmd: current() and self._approve_and_run(c, guard=current)
                 )
                 btn_layout.addWidget(run_btn)
 
@@ -4434,7 +4460,7 @@ class ChatPanel(QWidget):
                 if file_path and file_path.is_file():
                     window.editor_panel.open_file(file_path)
 
-    def _approve_and_run(self, command: str) -> None:
+    def _approve_and_run(self, command: str, *, guard=None) -> None:
         project_root = self._get_project_root()
         if not project_root:
             return
@@ -4446,6 +4472,8 @@ class ChatPanel(QWidget):
         async def do_run():
             from polyglot_ai.core.ai.code_applier import run_command_safe
 
+            if guard and not guard():
+                return
             output, code = await run_command_safe(project_root, command, user_approved=True)
             status = "✓" if code == 0 else f"✗ Exit {code}"
             self._add_system_message(f"**{status}**\n```\n{output}\n```")
@@ -5118,8 +5146,16 @@ class ChatPanel(QWidget):
 
         tools = self._tools_for(model_id, getattr(provider, "name", ""))
         prefix = getattr(self._review_loop, "prefix", None)
+        removed = saved = 0
         if prefix:
+            from polyglot_ai.core.review.loop_verification import compact_earlier_writes
+            from polyglot_ai.core.ai.context_budget import estimate
+
             tools = prefix.tools(tools)
+            original = messages
+            messages, removed = compact_earlier_writes(messages)
+            if removed:
+                saved = max(0, estimate(original) - estimate(messages))
         request = prepare(
             messages,
             system_prompt,
@@ -5131,6 +5167,14 @@ class ChatPanel(QWidget):
             if self._setting("ai.task_notes") is not False
             else None,
         )
+        if removed:
+            from dataclasses import replace
+
+            request = replace(
+                request,
+                trimmed=request.trimmed + removed,
+                saved_tokens=request.saved_tokens + saved,
+            )
         if self._review_loop:
             request = compact_request(request, system_prompt)
         self._last_context = request.describe()

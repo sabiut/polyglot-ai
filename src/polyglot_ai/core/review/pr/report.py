@@ -93,6 +93,8 @@ def checks_summary(review: PrReview) -> str:
     pr = review.pr
     if not pr.checks:
         return "none reported"
+    if pr.provider == "gitlab" and len(pr.checks) == 1:
+        return "Pipeline " + pr.checks[0]["result"]
     ran = len(pr.checks) - pr.count("skipped")
     parts = [f"{pr.count('passed')} of {ran} passed"]
     parts += [f"{n} {word}" for word in ("failed", "running") if (n := pr.count(word))]
@@ -153,11 +155,13 @@ def report(review: PrReview, reviewer: str, challenger: str) -> str:
     pr = review.pr
     notes = [n for n, on in (("draft", pr.draft), (pr.state, pr.state != "open")) if on]
     head = (
-        f"**PR #{pr.number} · {plain(pr.title)}**\n\n"
+        f"**{'MR !' if pr.provider == 'gitlab' else 'PR #'}{pr.number} · {plain(pr.title)}**\n\n"
         f"{plain(pr.author)} · {plain(pr.branch)} → {plain(pr.base)} · `{pr.head[:7]}`"
         + (f" · {', '.join(notes)}" if notes else "")
     )
     lines = [head]
+    if review.posted_id:
+        lines.append(f"Posted on GitHub as review {review.posted_id}.")
     if review.freshness == "stale":
         lines.append(
             f"**Out of date.** {review.freshness_note} This review is about the earlier version."
@@ -196,7 +200,7 @@ def report(review: PrReview, reviewer: str, challenger: str) -> str:
                 *([("Since the last review", _since(review))] if review.follows else []),
                 ("Second model", _second(review, challenger)),
                 ("Security", _security(review)),
-                ("GitHub checks", checks_summary(review)),
+                (f"{pr.service} checks", checks_summary(review)),
                 ("Coverage", coverage(review)),
                 ("Not done", "Tests were not run on this computer"),
             )

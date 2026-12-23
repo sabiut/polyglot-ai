@@ -1,4 +1,4 @@
-"""What GitHub says about a pull request, through the GitHub CLI. Read-only.
+"""What GitHub says about a pull request, through the GitHub CLI. Only submit_review writes.
 
 Only this module may call ``gh``. It works with ``gh`` 2.46, which has no
 ``baseRefOid`` on ``pr view`` and no ``--json`` on ``pr checks``.
@@ -39,27 +39,42 @@ def parse_link(text: str) -> tuple[str, str, str, int] | None:
     return (match[1].lower(), match[2], match[3], int(match[4])) if match else None
 
 
-def _gh(args: list[str], cwd: Path | None) -> str:
+def _gh(args: list[str], cwd: Path | None, *, payload: bytes | None = None, token: str = "") -> str:
     gh = shutil.which("gh")
     if not gh:
         raise GitHubError(
             "Reviewing pull requests needs the GitHub CLI. Install `gh` from https://cli.github.com, "
             "then sign in with `gh auth login`."
         )
+    env = _env()
+    if token:
+        # Each gh invocation is independent. Keep verification and submission on
+        # the same credential even if the user switches accounts in another window.
+        env.pop("GH_DEBUG", None)
+        env.update(GH_TOKEN=token, GH_ENTERPRISE_TOKEN=token)
     try:
         result = subprocess.run(
             [gh, *args],
             cwd=cwd or Path.home(),
             capture_output=True,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if payload is None else None,
+            input=payload,
             timeout=_TIMEOUT,
-            env=_env(),
+            env=env,
         )
     except subprocess.TimeoutExpired as error:
         raise GitHubError("GitHub didn't answer in time. Try again.") from error
     except OSError as error:
         raise GitHubError(f"The GitHub CLI couldn't be started: {error}") from error
     if result.returncode:
+        if payload is not None:
+            if re.search(rb"HTTP (400|401|403|404|422)\b", result.stderr):
+                raise ReviewRejected(
+                    "GitHub refused the review. Check permissions and line locations."
+                )
+            raise GitHubError("Could not confirm delivery to GitHub.")
+        if token or args[:2] == ["auth", "token"]:
+            raise GitHubError("Could not verify the GitHub account. Check gh auth status.")
         raise GitHubError(_explain(result.stderr.decode("utf-8", "replace").strip()))
     return result.stdout.decode("utf-8", "replace")
 
@@ -308,3 +323,44 @@ def list_open(project: Path, limit: int = 30) -> list[dict]:
             }
         )
     return found
+
+
+class ReviewRejected(GitHubError):
+    """A definitive refusal, as distinct from a lost response."""
+
+
+def posting_token(host: str, login: str) -> str:
+    """Return a transient credential only after checking the preview identity."""
+    token = _gh(["auth", "token", "--hostname", host], None).strip()
+    if not token or any(c.isspace() for c in token):
+        raise GitHubError("Could not verify the GitHub account.")
+    try:
+        actor = json.loads(_gh(["api", "--hostname", host, "user"], None, token=token))["login"]
+    except (TypeError, KeyError, ValueError):
+        raise GitHubError("Could not verify the GitHub account.") from None
+    if actor != login:
+        raise GitHubError("The GitHub account changed. Preview again.")
+    return token
+
+
+def submit_review(pr: PullRequest, payload: dict, *, token: str) -> int:
+    """Send only the exact review the user confirmed, never via shell arguments."""
+    raw = _gh(
+        [
+            "api",
+            "--hostname",
+            pr.host,
+            "--method",
+            "POST",
+            f"repos/{pr.owner}/{pr.repo}/pulls/{pr.number}/reviews",
+            "--input",
+            "-",
+        ],
+        None,
+        payload=json.dumps(payload, ensure_ascii=False).encode(),
+        token=token,
+    )
+    try:
+        return int(json.loads(raw)["id"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise GitHubError("GitHub returned no receipt.") from error

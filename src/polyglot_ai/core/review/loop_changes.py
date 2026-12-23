@@ -256,6 +256,18 @@ class Changes:
             )
         return (header + "\n".join(shown) + note)[:max_chars]
 
+    def render_remaining(self, recent: Changes, delivered: str, budget: int) -> str:
+        """Don't send identical patches twice. Keep omitted and differing versions."""
+        remaining = Changes()
+        for change in self.files:
+            patch = self.patches.get(change.path)
+            if patch and recent.patches.get(change.path) == patch and patch in delivered:
+                continue
+            remaining.files.append(change)
+            if patch:
+                remaining.patches[change.path] = patch
+        return remaining.render(budget) or "(All cumulative patches already shown above.)"
+
     def for_path(self, path: str) -> str | None:
         path = (path or "").strip().removeprefix("./")
         return self.patches.get(path)

@@ -891,3 +891,11 @@ def test_a_line_of_a_wrapped_key_isnt_shown_as_a_setting(line):
 
     summary = env_template.validate(f"PORT=8000\n{line}\n".encode())
     assert summary.startswith(env_template.CHECK) and line.rstrip("=") not in summary
+
+
+def test_cumulative_review_omits_only_identical_delivered_patches():
+    files = [FileChange("modified", p) for p in ("a", "b", "c")]
+    delta = Changes(files, {"a": "patch A", "b": "patch B", "c": "recent C"})
+    cumulative = Changes(files, {"a": "patch A", "b": "patch B", "c": "full C"})
+    assert cumulative.render_remaining(delta, "patch A\nrecent C", 1000) == "patch B\nfull C"
+    assert cumulative.for_path("a") == "patch A"

@@ -578,8 +578,22 @@ class Database:
         await self.execute(
             "INSERT INTO pr_reviews (id, conversation_id, repository, number, head, state)"
             " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
-            " head = excluded.head, state = excluded.state, updated_at = datetime('now')",
+            # Another view may have loaded before the POST completed. A saved
+            # receipt is immutable even when that view subsequently saves edits.
+            " head = excluded.head, state = CASE"
+            " WHEN json_valid(pr_reviews.state) AND json_valid(excluded.state) THEN"
+            " CASE WHEN json_type(pr_reviews.state,'$.posted_id')='integer'"
+            " THEN json_set(excluded.state,'$.posted_id',json_extract(pr_reviews.state,'$.posted_id'))"
+            " ELSE excluded.state END ELSE excluded.state END, updated_at = datetime('now')",
             (review_id, conv_id, repository, number, head, state),
+        )
+
+    async def record_pr_receipt(self, review_id: str, conv_id: int, receipt: int) -> None:
+        """Merge the receipt without replacing edits made while posting."""
+        await self.execute(
+            "UPDATE pr_reviews SET state=json_set(state,'$.posted_id',?), updated_at=datetime('now')"
+            " WHERE id=? AND conversation_id=? AND json_extract(state,'$.posted_id') IS NULL",
+            (receipt, review_id, conv_id),
         )
 
     async def get_task_notes(self, conv_id: int) -> dict | None:
