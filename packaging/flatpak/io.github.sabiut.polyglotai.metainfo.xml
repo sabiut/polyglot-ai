@@ -29,6 +29,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.52" date="2026-12-23">
+      <description>
+        <p>Gemini and Claude sign-ins no longer disappear when the check at
+        startup is slow. The app asks again in the background, and once more
+        before a review loop or audit is refused. If it still gets no
+        answer it says so and offers to try again, instead of asking you to
+        choose another model.</p>
+        <p>In Bootstrap mode, an install command with anything else attached
+        to it now needs your approval. Several tool calls sent as one are
+        refused instead of showing an empty approval card, and the AWS panel
+        says a cluster was added to kubeconfig only once it was.</p>
+      </description>
+    </release>
     <release version="0.18.51" date="2026-12-23">
       <description>
         <p>The review loop now has a security check. Before a loop is
