@@ -28,6 +28,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.50" date="2026-12-23">
+      <description>
+        <p>Fixes a case where the review loop could approve failing tests
+        after the AI ran the same failing check several times in a row.
+        The reviewer can now also reject a check that passed for the wrong
+        reason, and it has to be run again before approval. A builder that
+        needs your decision always waits for it.</p>
+        <p>A message you send while the AI is working is read before its
+        next edit or command. Only the latest paused run can be continued,
+        in the same project and with the same model.</p>
+      </description>
+    </release>
     <release version="0.18.49" date="2026-12-23">
       <description>
         <p>You can send a follow-up message while the AI is working. It
