@@ -29,6 +29,21 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.56" date="2026-12-24">
+      <description>
+        <p>Post a finished pull request review to GitHub, with comments on
+        the lines they are about. You see a preview first, and nothing is
+        sent until you confirm.</p>
+        <p>Review GitLab merge requests with /pr !142, and copy the result.
+        This needs the GitLab CLI.</p>
+        <p>The new review workspace searches the reviewed code, runs tests in
+        an isolated Docker container, and can start a review loop that fixes
+        the findings on your own branch.</p>
+        <p>Ask the review loop to implement earlier suggestions, and it shows
+        them as a checklist you can edit first. Each item is checked on its
+        own. Reply to add, replace, drop or accept one.</p>
+      </description>
+    </release>
     <release version="0.18.55" date="2026-12-24">
       <description>
         <p>Review a pull request again after it changes: you see which
