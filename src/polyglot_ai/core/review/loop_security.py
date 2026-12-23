@@ -170,15 +170,18 @@ def secret_findings(rows: list[dict]) -> list[dict]:
 # ── The reviewer's contract ─────────────────────────────────────────
 
 
-def system_prompt(*, related_files: bool = False) -> str:
+def system_prompt(
+    *,
+    related_files: bool = False,
+    subject: str = "changes that another AI model made for a user's request",
+) -> str:
     finder = (
         "\n- related_files finds project files by what they are about: use it to see how the "
         "project protects similar code."
         if related_files
         else ""
     )
-    return f"""You are doing the security check of changes that another AI model made for a user's \
-request. The ordinary code review is already done: look only for security problems. You can read \
+    return f"""You are doing the security check of {subject}. The ordinary code review is already done: look only for security problems. You can read \
 the project with your tools but you cannot change anything.
 
 How to check:

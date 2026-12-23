@@ -127,6 +127,10 @@ def tool_definitions(all_tools: list[dict], *, related_files: bool = False) -> l
 Execute = Callable[[str, str], Awaitable[str]]
 
 
+#: Characters of a diff that one ``loop_changes`` call gives.
+CHANGES_PAGE = 12_000
+
+
 async def run_review(
     provider,
     model_id: str,
@@ -143,6 +147,8 @@ async def run_review(
     result: ReviewRound | None = None,
     follow_up: Callable[[ReviewReply], str] | None = None,
     images: list | None = None,
+    parse: Callable[[str], object | None] = parse_review,
+    own_tools: tuple[str, ...] = (),
 ) -> ReviewRound:
     """Run one review round to its verdict.
 
@@ -151,12 +157,14 @@ async def run_review(
     ``follow_up`` may return one more question about a readable verdict
     (findings without evidence); it is asked once, and the answer to it
     is the verdict if it can be read, else the first one stands.
+    ``parse`` reads the reply, for a caller that asks for other JSON than
+    a review's. ``own_tools`` are further reading tools ``execute`` answers.
     """
     from polyglot_ai.core.ai.context_budget import RequestPrefix, prepare
 
     prefix = RequestPrefix()
 
-    allowed = {t["function"]["name"] for t in tools} & {*READ_TOOLS, *OWN_TOOLS}
+    allowed = {t["function"]["name"] for t in tools} & {*READ_TOOLS, *OWN_TOOLS, *own_tools}
     first: dict = {"role": "user", "content": request}
     if images:
         # The owner's screenshots, in the shape every provider client reads.
@@ -207,7 +215,7 @@ async def run_review(
             if rounds >= max_tool_rounds:
                 messages.append({"role": "user", "origin": "app", "content": _VERDICT_NOW})
             continue
-        reply = None if calls else parse_review(text)
+        reply = None if calls else parse(text)
         if first is not None:
             # The answer to the follow-up. Unreadable, and the verdict
             # it was asked about stands as it was.
@@ -280,7 +288,7 @@ async def _run_tool(call: ToolCall, allowed: set[str], execute: Execute, loop_ch
             if args.get("scope") == "cumulative"
             else loop_changes(path)
         )
-        end = offset + 12000
+        end = offset + CHANGES_PAGE
         return content[offset:end] + (
             f"\n[More available. Call loop_changes again with offset {end}.]"
             if end < len(content)
@@ -307,6 +315,7 @@ def _status(call: ToolCall) -> str:
         "list_directory": "Listing",
         "git_show_file": "Reading",
         "loop_changes": "Reading the changes in",
+        "file_before": "Reading the earlier",
         "related_files": "Finding files about",
     }.get(call.function_name, "Using")
     target = target or (args.get("query") if call.function_name == "related_files" else "") or ""

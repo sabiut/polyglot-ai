@@ -702,3 +702,70 @@ async def test_an_unusable_ignore_file_hides_nothing(tmp_path):
     (root / ".gitignore").mkdir()
     tracker = await ChangeTracker.open(root, tmp_path / "store")
     assert list(tracker._paths()) == ["a.py"]
+
+
+def test_diffs_are_those_of_difflib():
+    import difflib
+    import random
+
+    from polyglot_ai.core.review.loop_changes import _unified
+
+    pick = random.Random(3)
+    for size in [0, 1, 2, 5, 30, 300] * 40:
+        old = [f"{pick.randrange(size + 1)}\n" for _ in range(size)]
+        new = [line for line in old if pick.random() > 0.1]
+        for _ in range(pick.randrange(4)):
+            new.insert(pick.randrange(len(new) + 1), "new\n")
+        ours = list(_unified(old, new, "a", "b", float("inf"), lambda: None))
+        assert ours == list(difflib.unified_diff(old, new, "a", "b"))
+
+
+def _applied(old, patch) -> tuple[list[str], list[str]]:
+    """What a patch says was there, and what it makes of it, over all of ``old``."""
+    import re
+
+    was, now, at = [], [], 0
+    for line in patch[2:]:
+        if found := re.match(r"@@ -(\d+)(?:,(\d+))? ", line):
+            start = int(found[1]) - (found[2] != "0")
+            was += old[at:start]
+            now += old[at:start]
+            at = start
+            continue
+        if line[0] in " -":
+            was.append(line[1:])
+            at += 1
+        if line[0] in " +":
+            now.append(line[1:])
+    return was + old[at:], now + old[at:]
+
+
+def test_a_diff_that_takes_too_long_still_shows_every_change():
+    import random
+
+    from polyglot_ai.core.review.loop_changes import _unified
+
+    pick = random.Random(5)
+    for size in [0, 1, 2, 5, 30, 300] * 60:
+        old = [f"{pick.randrange(3 * size + 1)}\n" for _ in range(size)]
+        new = [line for line in old if pick.random() > 0.1]
+        for _ in range(pick.randrange(5)):
+            new.insert(pick.randrange(len(new) + 1), f"{pick.randrange(9)}\n")
+        if pick.random() < 0.2:
+            pick.shuffle(new)
+        patch = list(_unified(old, new, "a", "b", 0, lambda: None))
+        assert _applied(old, patch) == (old, new)
+
+
+def test_a_long_lock_file_is_still_compared_in_detail():
+    from polyglot_ai.core.review.loop_changes import _unified
+
+    old = []
+    for i in range(6000):
+        old += [f'"pkg{i}": {{\n', f'"version": "{i % 90}"\n', f'"hash": "{i}"\n', '"dev": 1\n']
+        old += ["},\n"]
+    new = list(old)
+    for i in range(0, 6000, 100):
+        new[i * 5 + 2] = f'"hash": "new{i}"\n'
+    patch = list(_unified(old, new, "a", "b", 0, lambda: None))
+    assert sum(line[0] in "+-" for line in patch) == 2 + 2 * 60

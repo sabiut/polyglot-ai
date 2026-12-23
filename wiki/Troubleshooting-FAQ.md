@@ -338,6 +338,14 @@ says how many files that is. To have that work reviewed too, open **Loop**
 on the chat toolbar and turn on **Review from the last commit**, or add
 `--from-commit` to `/loop`.
 
+### `/pr` says it can't find the pull request
+
+- **"needs the GitHub CLI"** — install `gh` from [cli.github.com](https://cli.github.com), then run `gh auth login`.
+- **"isn't linked to a GitHub repository"** — the open project has no GitHub remote. Paste the pull request's link instead of its number.
+- **"your account has no access to it"** — run `gh auth status` to see which account is signed in.
+
+See [Reviewing a pull request](Chat#reviewing-a-pull-request).
+
 ### The review loop changed nothing, or the builder says a folder is read-only
 
 The loop changes files only in the project, the first folder in the

@@ -58,6 +58,11 @@ SLASH_COMMANDS: tuple[SlashCommand, ...] = (
         "[what to look at]",
         "One model audits the code as it is; you choose what the other fixes",
     ),
+    SlashCommand(
+        "pr",
+        "[number, link or list] [--depth D]",
+        "Two models review a pull request; you choose what to say",
+    ),
     SlashCommand("workflow", "[name] [--key value]", "Run a multi-step workflow"),
     SlashCommand("model", "[name]", "Show or switch model"),
     SlashCommand("agent", "[on|off]", "Show or switch Agent mode"),
@@ -221,6 +226,12 @@ def handle_slash_command(panel: "ChatPanel", text: str) -> bool:
             task = task or AUDIT_TASK
             overrides["audit"] = True
         panel._start_loop_from_input(task, text, overrides)
+        return True
+
+    if cmd == "/pr":
+        from polyglot_ai.ui.panels.chat_pr_review import handle_pr_command
+
+        handle_pr_command(panel, arg)
         return True
 
     if cmd == "/workflow":

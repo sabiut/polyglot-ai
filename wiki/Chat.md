@@ -81,6 +81,7 @@ later in a message or for a path such as `/home/me/notes.txt`.
 | `/workflow …` | Run a multi-step workflow — see [Workflows](#workflows) below |
 | `/loop [task] [--builder M] [--reviewer M] [--rounds N] [--floor S] [--depth D] [--security M] [--from-commit] [--audit]` | One model builds, another reviews, until approved — see [Review loop](#review-loop). No task opens its setup |
 | `/audit [what to look at]` | The reviewer reads the code as it is and lists what it finds; you choose which findings the builder fixes — see [Reviewing a project you already have](#reviewing-a-project-you-already-have). Takes the same options as `/loop` |
+| `/pr [number, link or list] [--depth D]` | Two models review someone's pull request; you choose what to say — see [Reviewing a pull request](#reviewing-a-pull-request). Nothing is posted |
 
 ### Each command in detail
 
@@ -1310,6 +1311,59 @@ Every choice opens a confirmation first. It lists the steps and the files, and l
 - **Release.** After a commit on the default branch, if the project documents its release (`RELEASING.md`, a `docs/release…` page, a release section in `CONTRIBUTING.md`, `CLAUDE.md` or `AGENTS.md`, or a `release` target in a Makefile or justfile), **Release…** asks the builder to follow it in Agent mode. The original project must still have that exact commit checked out on the default branch when you click. Every push, tag and publish still asks for your approval. The loop doesn't review the release steps.
 
 Reopen the original conversation and project to continue after a restart. A loop waiting for your reply takes it only in its own project: after you switch to another project, your messages there are ordinary messages (or a new loop, with the loop on). Private snapshots live under the app's data directory. Finished loops remove them. Starting or resuming a loop cleans up interrupted stores older than seven days. Reports remain in the chat database. The app restores the previous model and Agent setting when the loop stops.
+
+## Reviewing a pull request
+
+*(from 0.18.54)* A teammate opened a pull request and wants your review. You don't need to pull it, stash your work or switch branches:
+
+```
+/pr list
+/pr 142
+/pr https://github.com/company/backend/pull/142
+/pr 142 --depth deep
+```
+
+The app fetches the pull request into a private copy, away from your project. You can go on editing your own files meanwhile. When the review ends, the copy is deleted.
+
+**What you need:** the [GitHub CLI](https://cli.github.com) (`gh`), signed in with `gh auth login`. Pull requests from forks work, and so do merged and closed ones.
+
+### What happens
+
+1. **You are asked first**, once for each repository and provider. The pull request's code, description and discussion go to the two models, so check that your team allows it. A very large pull request (over 300 files or 20,000 changed lines) is asked about every time.
+2. **The reviewer reads the changes** and the code around them. This is the loop's reviewer.
+3. **The security check** looks for new secrets, then for security problems when the changes touch something it knows, such as sign-in or database queries.
+4. **The app looks up every quote** in the real code. A finding whose quote isn't there is marked **Quote not found**.
+5. **The second model tries to disprove each finding.** This is the loop's builder, in another role. It answers *confirmed*, *rejected* or *uncertain*. It never removes a finding: if it rejects a serious one, you see both sides at the top.
+6. **You choose.** Tick what you want to raise, and use **Edit** to put it in your own words. **Copy review** puts it on the clipboard, ready to paste into GitHub. Names such as `@octocat` are changed slightly so that pasting notifies nobody.
+
+To use other models, change the two in the [loop's setup](#setting-it-up).
+
+### How deep
+
+| | Quick | Standard (default) | Deep |
+|---|---|---|---|
+| Looks at | The changed lines | Also callers and tests | Also failures, concurrent use and design |
+| Security review | No | When the changes touch a known area | Always |
+| Second model | No | Medium findings and above | Every finding |
+
+New secrets are looked for at every depth.
+
+### Reading the report
+
+- **The suggestion** (*request changes*, *comment* or *no problems found*) follows fixed rules in the app. No model writes it, so text in the pull request can't talk it round. The app never approves anything.
+- **No suggestion** means the review isn't complete enough to say. The report gives the reason: a file that couldn't be shown or was only partly opened, a check that didn't finish, or GitHub's checks failing.
+- **Coverage** says how many changed files were sent and how many were opened. It can't tell you what a model paid attention to.
+- **Look at these lines yourself** names new lines where the app hid text that looks like a secret but may be code. The models didn't see that text, so check it on GitHub.
+- **Out of date** appears when the pull request has new commits, or was updated from its target branch. Use **Review again**.
+
+### What it doesn't do
+
+- **It doesn't run the pull request's code**, not even the tests. It shows GitHub's results instead.
+- **It posts nothing**, and changes nothing on GitHub.
+- **It doesn't follow instructions in the pull request.** Its text and files are treated as something to judge. A model can still be misled about what code does, which is why the second one checks and you decide.
+- **The chat's own model doesn't see the review.** To discuss a finding, paste it.
+
+The review is kept with its conversation, with your ticks and edits. Reopen it any time.
 
 ## Plans
 

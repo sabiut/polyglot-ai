@@ -1,0 +1,252 @@
+"""A pull request review as text: the report in the chat, and the copy for GitHub."""
+
+from __future__ import annotations
+
+import re
+
+from polyglot_ai.core.review.pr.models import PrFinding, PrReview, Quote, State, Verdict
+
+_VERDICTS = {
+    Verdict.CONFIRMED.value: "Confirmed",
+    Verdict.REJECTED.value: "Rejected",
+    Verdict.UNCERTAIN.value: "Uncertain",
+    Verdict.UNCHECKED.value: "Not checked",
+}
+_QUOTES = {
+    Quote.MOVED.value: "The quote was elsewhere in the file; the app corrected the line.",
+    Quote.MISSING.value: "**Quote not found**: the app couldn't find the quoted code in this file.",
+    Quote.NONE.value: "**No evidence**: the model quoted no code.",
+}
+
+
+def plain(text: str) -> str:
+    """Someone else's words on one line, with nothing that Markdown would act on."""
+    return re.sub(r"([\\`*_\[\]<>|~#])", r"\\\1", " ".join((text or "").split()))
+
+
+_CODE = re.compile(r"((?<!\\)```.*?(?:```|\Z)|(?<![\\`])`[^`\n]+`)", re.DOTALL)
+
+
+def _prose(text: str, *, mentions: bool = True) -> str:
+    """A model's own words. They may use Markdown, but not load a picture.
+
+    Without ``mentions``, "@name" outside code gets an invisible space, so
+    that pasting it on GitHub notifies nobody.
+    """
+    parts = _CODE.split(text or "")
+    for at in range(0, len(parts), 2):  # the others are code
+        part = parts[at].replace("![", "!\\[")
+        part = re.sub(r"<(?=[A-Za-z/!])", "&lt;", part)
+        parts[at] = part if mentions else re.sub(r"(?<![\w@])@(?=\w)", "@\u200b", part)
+    whole = "".join(parts)
+    # A block left open would take in everything after it.
+    left_open = len(re.findall(r"(?m)^ {0,3}```", whole)) % 2
+    return whole + "\n```" * left_open
+
+
+def fence(text: str) -> str:
+    """``text`` in a block that nothing inside it can close."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    ticks = "`" * max(3, longest + 1)
+    return f"{ticks}\n{text}\n{ticks}"
+
+
+def verdict_of(f: PrFinding) -> str:
+    return "Found by the app" if f.source == "scan" else _VERDICTS[f.verdict]
+
+
+def _tally(review: PrReview) -> str:
+    counts = [
+        f"{n} {severity}"
+        for severity in ("critical", "high", "medium", "low", "info")
+        if (n := sum(f.severity == severity for f in review.findings))
+    ]
+    return " · ".join(counts) or "none"
+
+
+def _checks(review: PrReview) -> str:
+    pr = review.pr
+    if not pr.checks:
+        return "none reported"
+    ran = len(pr.checks) - pr.count("skipped")
+    parts = [f"{pr.count('passed')} of {ran} passed"]
+    parts += [f"{n} {word}" for word in ("failed", "running") if (n := pr.count(word))]
+    return ", ".join(parts)
+
+
+def _second(review: PrReview, name: str) -> str:
+    if review.depth == "quick":
+        return "not used at quick depth"
+    asked = [f for f in review.findings if f.source != "scan"]
+    parts = [
+        f"{n} {word}"
+        for word in ("confirmed", "uncertain", "rejected")
+        if (n := sum(f.verdict == word for f in asked))
+    ]
+    left = sum(not f.verdict for f in asked)
+    if left:
+        parts.append(f"{left} not checked")
+    line = f"{' · '.join(parts) or 'nothing to check'} ({name})"
+    return line + (
+        f". **Not finished**: {review.challenge_error}" if review.challenge_error else ""
+    )
+
+
+def _security(review: PrReview) -> str:
+    record = review.security
+    if record.get("scan_error"):
+        scan = f"secrets **not scanned**: {record['scan_error']}"
+    else:
+        found = sum(f.source == "scan" for f in review.findings)
+        scan = f"{found or 'no'} new secret{'s' if found != 1 else ''} found"
+    if record.get("error"):
+        return f"{scan} · security review **not finished**: {record['error']}"
+    if record.get("reviewed"):
+        areas = ", ".join(record.get("areas") or [])
+        return f"{scan} · security review done" + (f" ({areas})" if areas else "")
+    why = "at quick depth" if review.depth == "quick" else "the changes touch nothing it knows"
+    return f"{scan} · no security review: {why}"
+
+
+def coverage(review: PrReview) -> str:
+    c = review.coverage
+    parts = [f"{len(c.get('sent', []))} changed files sent", f"{len(c.get('opened', []))} opened"]
+    for key, word in (
+        ("partly", "partly opened"),
+        ("unseen", "not looked at"),
+        ("skipped", "skipped"),
+    ):
+        if c.get(key):
+            parts.append(f"**{len(c[key])} {word}**")
+    return " · ".join(parts)
+
+
+def report(review: PrReview, reviewer: str, challenger: str) -> str:
+    """The report's head: what was reviewed, how far, and what it suggests."""
+    pr = review.pr
+    notes = [n for n, on in (("draft", pr.draft), (pr.state, pr.state != "open")) if on]
+    head = (
+        f"**PR #{pr.number} · {plain(pr.title)}**\n\n"
+        f"{plain(pr.author)} · {plain(pr.branch)} → {plain(pr.base)} · `{pr.head[:7]}`"
+        + (f" · {', '.join(notes)}" if notes else "")
+    )
+    lines = [head]
+    if review.freshness == "stale":
+        lines.append(
+            f"**Out of date.** {review.freshness_note} This review is about the earlier version."
+        )
+    elif review.freshness == "unknown":
+        lines.append(f"Couldn't check whether this is still current. {review.freshness_note}")
+    elif review.freshness_note:
+        lines.append(review.freshness_note)
+    if review.state != State.READY:
+        lines.append(f"**Not finished.** {review.detail}".strip())
+        if not review.findings and not review.coverage:
+            return "\n\n".join(lines)
+    suggestion, why = review.suggestion()
+    if suggestion:
+        lines.append(f"**Suggested: {suggestion.lower()}**" + (f" · {why}" if why else ""))
+    elif review.state == State.READY:
+        lines.append(f"**No suggestion.** {why}")
+    if review.summary:
+        lines.append(_prose(review.summary))
+    lines.append(
+        "| Review | Result |\n|---|---|\n"
+        + "\n".join(
+            f"| {label} | {' '.join(text.replace('|', '/').split())} |"
+            for label, text in (
+                ("Findings", _tally(review)),
+                ("Second model", _second(review, challenger)),
+                ("Security", _security(review)),
+                ("GitHub checks", _checks(review)),
+                ("Coverage", coverage(review)),
+                ("Not done", "Tests were not run on this computer"),
+            )
+        )
+    )
+    left = [f"{plain(s['path'])} ({s['why']})" for s in review.coverage.get("skipped", [])]
+    left += [f"{plain(p)} (partly)" for p in review.coverage.get("partly", [])]
+    left += [f"{plain(p)} (not looked at)" for p in review.coverage.get("unseen", [])]
+    if left:
+        more = f" and {len(left) - 12} more" if len(left) > 12 else ""
+        lines.append("Not covered: " + ", ".join(left[:12]) + more)
+    if hidden := review.coverage.get("hidden"):
+        more = f" and {len(hidden) - 12} more" if len(hidden) > 12 else ""
+        lines.append(
+            "**Look at these lines yourself:** "
+            + ", ".join(map(plain, hidden[:12]))
+            + f"{more}. The app hid text there because it looks like a secret, so the models "
+            "didn't see it. It may be code."
+        )
+    tokens = sum(u["in"] + u["out"] for u in review.usage)
+    lines.append(f"Reviewed by {reviewer} · depth {review.depth} · {tokens:,} tokens")
+    return "\n\n".join(lines)
+
+
+def details(review: PrReview, reviewer: str, challenger: str) -> str:
+    """Every finding in full, for the user to choose from."""
+    blocks = []
+    for f in review.in_order():
+        title = f"**{f.id} · {f.severity} · {verdict_of(f)}** — {plain(f.title)}"
+        part = [
+            title,
+            f"`{f.where.replace('`', '')}`" + (" (removed code)" if f.side == "before" else ""),
+        ]
+        if f.disputed:
+            part.append("**The models disagree about this one.** Look at both sides.")
+        if f.raised:
+            part.append("Already raised in the pull request's discussion.")
+        part += [_prose(f.body)] if f.body else []
+        part += [
+            f"{label}: {_prose(text)}"
+            for label, text in (("When", f.reproduce), ("Impact", f.impact))
+            if text
+        ]
+        if f.evidence:
+            part.append(fence(f.evidence) if f.source != "scan" else f.evidence)
+        if f.quote in _QUOTES:
+            part.append(_QUOTES[f.quote])
+        part += [
+            f"{label}: {_prose(text)}"
+            for label, text in (("Suggested fix", f.suggestion), ("Test", f.test))
+            if text
+        ]
+        if f.verdict:
+            part.append(f"{challenger}: {_VERDICTS[f.verdict].lower()}. {_prose(f.reason)}".strip())
+            if f.counter_evidence and f.verdict == Verdict.REJECTED:
+                part.append(fence(f.counter_evidence))
+        blocks.append("\n\n".join(part))
+    if review.checked:
+        blocks.append(f"{reviewer} looked at: {_prose(review.checked)}")
+    return "\n\n---\n\n".join(blocks)
+
+
+def comment(f: PrFinding) -> str:
+    """One finding as you would say it to the author."""
+    if f.edited:
+        return f.edited
+
+    def said(text: str) -> str:
+        return _prose(text, mentions=False)
+
+    title = re.sub(r"@(?=\w)", "@\u200b", plain(f.title))
+    parts = [f"**{title}** ({f.severity})", f"`{f.where.replace('`', '')}`"]
+    parts += [said(text) for text in (f.body, f.impact and f"Impact: {f.impact}") if text]
+    if f.evidence and f.source != "scan" and f.quote in (Quote.FOUND, Quote.MOVED):
+        parts.append(fence(f.evidence))
+    parts += [
+        said(f"{label}: {text}")
+        for label, text in (("Suggested fix", f.suggestion), ("Test", f.test))
+        if text
+    ]
+    return "\n\n".join(parts)
+
+
+def copy_text(review: PrReview, *, credit: bool = True) -> str:
+    """The ticked findings as Markdown, naming the commit they are about."""
+    chosen = [f for f in review.in_order() if f.ticked]
+    lines = [f"Review of `{review.pr.head[:7]}`"]
+    lines += [comment(f) for f in chosen] or ["No findings to raise."]
+    if credit:
+        lines.append("_Prepared with the help of AI models._")
+    return "\n\n".join(lines)

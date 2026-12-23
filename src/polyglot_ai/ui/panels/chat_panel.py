@@ -427,6 +427,8 @@ class ChatPanel(QWidget):
         # True while a review loop drives the chat (``chat_review_loop``).
         self._loop_running = False
         self._review_loop = None
+        # The pull request review that holds the chat (``chat_pr_review``).
+        self._pr_run = None
         # The current conversation's last review loop, running or stopped.
         self._saved_loop = None
         # The model's notes on the long task in this conversation, if it
@@ -3639,8 +3641,10 @@ class ChatPanel(QWidget):
                 title = self._review_loop.state.task.splitlines()[0][:80]
             # If a task is active, prefix the conversation title so it's
             # easy to spot in the conversation list.
-            if self._active_task is not None:
-                task_title = getattr(self._active_task, "title", "")
+            # A pull request review is about someone else's work, not the task.
+            task = None if self._pr_run else self._active_task
+            if task is not None:
+                task_title = getattr(task, "title", "")
                 if task_title:
                     title = f"[{task_title[:30]}] {title}"[:80]
             root = self._get_project_root()
@@ -3654,7 +3658,7 @@ class ChatPanel(QWidget):
             self._conv_list.insertItem(0, item)
             # Bind this freshly-created conversation to the active task
             # so future activations of the same task land back here.
-            if self._task_manager is not None and self._active_task is not None:
+            if self._task_manager is not None and task is not None:
                 try:
                     self._task_manager.update_active(chat_session_id=str(conv.id))
                     self._task_manager.add_note(
@@ -4024,7 +4028,13 @@ class ChatPanel(QWidget):
         if self._shipping:
             self._add_system_message(f"Wait for the Git operation to finish before you {action}.")
             return True
-        what = "A review loop" if self._loop_running else "A workflow"
+        what = (
+            "A review loop"
+            if self._loop_running
+            else "A pull request review"
+            if self._pr_run
+            else "A workflow"
+        )
         self._add_system_message(f"{what} is running. Click Stop before you {action}.")
         return True
 
@@ -4132,7 +4142,10 @@ class ChatPanel(QWidget):
         self._persisted_message_count = len(self._current_conversation.messages)
         from polyglot_ai.ui.panels.chat_review_loop import restore as restore_loop
 
+        from polyglot_ai.ui.panels.chat_pr_review import restore as restore_pr_review
+
         await restore_loop(self, conv_id)
+        await restore_pr_review(self, conv_id)
         self._scroll_to_bottom()
 
     async def _load_task_notes(self, conv_id: int) -> None:

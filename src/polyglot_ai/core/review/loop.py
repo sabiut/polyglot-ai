@@ -1450,7 +1450,12 @@ def _evidence(value: object) -> str:
     return quote
 
 
-def evidence_request(reply: ReviewReply, floor: Severity) -> str:
+def evidence_request(
+    reply: ReviewReply,
+    floor: Severity,
+    *,
+    otherwise: str = "A finding without evidence is not sent to the builder.",
+) -> str:
     """What to ask the reviewer when findings to be fixed have no evidence; "" if none."""
     bare = [
         str(f.get("title") or "").strip()
@@ -1464,7 +1469,7 @@ def evidence_request(reply: ReviewReply, floor: Severity) -> str:
         "These findings have no evidence:\n"
         + "\n".join(f"- {title}" for title in bare)
         + "\nFor each, quote the line or lines that show the problem, or drop the finding. "
-        "A finding without evidence is not sent to the builder. Reply with the whole JSON "
+        f"{otherwise} Reply with the whole JSON "
         "object again and nothing else; don't call any tools."
     )
 

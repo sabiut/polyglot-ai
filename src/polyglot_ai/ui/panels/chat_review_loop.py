@@ -271,7 +271,7 @@ def _missing_sign_ins(panel: "ChatPanel", specs) -> list[str]:
     return list(dict.fromkeys(missing))
 
 
-def _recheck_sign_ins(panel: "ChatPanel", specs, again) -> bool:
+def _recheck_sign_ins(panel: "ChatPanel", specs, again, *, what: str = "The review loop") -> bool:
     """Ask once more about a sign-in ``specs`` need, before refusing.
 
     True when it is being asked about: the caller starts nothing, and
@@ -315,10 +315,13 @@ def _recheck_sign_ins(panel: "ChatPanel", specs, again) -> bool:
             tools = " and ".join(_CLI_SIGN_INS[name][1] for name in silent)
             panel._add_system_message(
                 f"**Couldn't check your {told(silent)} sign-in**: {tools} didn't answer. You may "
-                "still be signed in; the connection or the computer may be busy. The review loop "
+                f"still be signed in; the connection or the computer may be busy. {what} "
                 "is waiting."
             )
-            _add_actions(panel, [("Try again", lambda: _recheck_sign_ins(panel, specs, again))])
+            _add_actions(
+                panel,
+                [("Try again", lambda: _recheck_sign_ins(panel, specs, again, what=what))],
+            )
         elif signed_out:
             needed = ", ".join(
                 dict.fromkeys(
@@ -336,14 +339,14 @@ def _recheck_sign_ins(panel: "ChatPanel", specs, again) -> bool:
             or panel._workflow_running
         ):
             panel._add_system_message(
-                f"Your {told(missing)} sign-in is connected. The review loop did not go on, "
+                f"Your {told(missing)} sign-in is connected. {what} did not go on, "
                 "because you moved on meanwhile. Send it again when ready."
             )
         else:
             again()
 
     panel._checking_sign_in = True
-    panel._add_system_message(f"Checking your {told(missing)} sign-in before the loop goes on…")
+    panel._add_system_message(f"Checking your {told(missing)} sign-in before going on…")
     safe_task(check(), name="recheck_sign_in")
     return True
 

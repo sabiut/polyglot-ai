@@ -100,8 +100,25 @@ CREATE TABLE IF NOT EXISTS review_loops (
 );
 """
 
+# Reviews of pull requests (``core.review.pr.models.PrReview`` as JSON).
+# Found again by repository and number; gone with their conversation.
+SCHEMA_V11_SQL = """
+CREATE TABLE IF NOT EXISTS pr_reviews (
+    id              TEXT PRIMARY KEY,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    repository      TEXT NOT NULL,
+    number          INTEGER NOT NULL,
+    head            TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_pr_reviews_pr ON pr_reviews(repository, number);
+CREATE INDEX IF NOT EXISTS idx_pr_reviews_conversation ON pr_reviews(conversation_id);
+"""
+
 # Latest schema version
-LATEST_VERSION = 10
+LATEST_VERSION = 11
 
 
 class Database:
@@ -136,6 +153,7 @@ class Database:
             8: self._migrate_v8,
             9: self._migrate_v9,
             10: self._migrate_v10,
+            11: self._migrate_v11,
         }
         assert max(migration_steps) == LATEST_VERSION, (
             f"LATEST_VERSION ({LATEST_VERSION}) != max migration ({max(migration_steps)})"
@@ -263,6 +281,10 @@ class Database:
             await self._conn.execute("ALTER TABLE messages ADD COLUMN tool_status TEXT")
         if not await self._column_exists("messages", "tool_exit"):
             await self._conn.execute("ALTER TABLE messages ADD COLUMN tool_exit INTEGER")
+
+    async def _migrate_v11(self) -> None:
+        """Add pr_reviews: reviews of pull requests."""
+        await self._conn.executescript(SCHEMA_V11_SQL)
 
     async def _migrate_v8(self) -> None:
         """Message provenance and stable task identity. Never infer origin from a prefix."""
@@ -519,6 +541,25 @@ class Database:
             "INSERT OR REPLACE INTO review_loops (conversation_id, state, updated_at)"
             " VALUES (?, ?, datetime('now'))",
             (conv_id, state),
+        )
+
+    async def get_pr_review(self, conv_id: int) -> str | None:
+        """The conversation's latest pull request review, as JSON."""
+        row = await self.fetchone(
+            "SELECT state FROM pr_reviews WHERE conversation_id = ?"
+            " ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (conv_id,),
+        )
+        return row["state"] if row else None
+
+    async def set_pr_review(
+        self, review_id: str, conv_id: int, repository: str, number: int, head: str, state: str
+    ) -> None:
+        await self.execute(
+            "INSERT INTO pr_reviews (id, conversation_id, repository, number, head, state)"
+            " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
+            " head = excluded.head, state = excluded.state, updated_at = datetime('now')",
+            (review_id, conv_id, repository, number, head, state),
         )
 
     async def get_task_notes(self, conv_id: int) -> dict | None:

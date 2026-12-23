@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import difflib
 import hashlib
 import hmac
@@ -13,6 +14,8 @@ import os
 import re
 import shutil
 import stat
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -85,6 +88,116 @@ class FileChange:
     status: str  # "added" | "modified" | "deleted" | "renamed"
     path: str
     old_path: str | None = None
+
+
+#: Comparisons one step of a diff may need, and seconds a file's and a whole
+#: diff may take. Repeated lines make ``difflib`` need time without end.
+_DIFF_STEP, _DIFF_FILE, _DIFF_ALL = 5_000_000, 2.0, 30.0
+
+
+class _TooSlow(Exception):
+    pass
+
+
+class _Matcher(difflib.SequenceMatcher):
+    """``difflib``'s, which can be stopped between its steps."""
+
+    check: Callable[[], None] = staticmethod(lambda: None)
+    until = float("inf")
+
+    def find_longest_match(self, *args, **kwargs):
+        self.check()
+        if time.monotonic() > self.until:
+            raise _TooSlow
+        return super().find_longest_match(*args, **kwargs)
+
+
+def _anchored(old: list[str], new: list[str]) -> list[tuple[int, int, int]]:
+    """Equal runs as ``(old, new, length)``, found from lines that occur once in both."""
+    counts = Counter(old), Counter(new)
+    place = {line: j for j, line in enumerate(new) if counts[1][line] == 1}
+    pairs = [
+        (i, place[line]) for i, line in enumerate(old) if counts[0][line] == 1 and line in place
+    ]
+    # The longest series of them that is in order on both sides.
+    ends: list[int] = []
+    last: list[int] = []
+    before = [-1] * len(pairs)
+    for number, (_, j) in enumerate(pairs):
+        at = bisect.bisect_left(ends, j)
+        before[number] = last[at - 1] if at else -1
+        ends[at : at + 1], last[at : at + 1] = [j], [number]
+    anchors, number = [], last[-1] if last else -1
+    while number >= 0:
+        anchors.append(pairs[number])
+        number = before[number]
+    runs: list[tuple[int, int, int]] = []
+    a = b = 0  # everything before these is settled
+    for i, j in [*reversed(anchors), (len(old), len(new))]:
+        if i < a:
+            continue  # inside the run before it
+        size = 0
+        while a + size < i and b + size < j and old[a + size] == new[b + size]:
+            size += 1
+        if size:
+            runs.append((a, b, size))
+            a, b = a + size, b + size
+        while i > a and j > b and old[i - 1] == new[j - 1]:
+            i, j = i - 1, j - 1
+        size = 0
+        while i + size < len(old) and j + size < len(new) and old[i + size] == new[j + size]:
+            size += 1
+        if size:
+            runs.append((i, j, size))
+        a, b = i + size, j + size
+    joined: list[tuple[int, int, int]] = []
+    for i, j, size in runs:
+        if joined and joined[-1][0] + joined[-1][2] == i and joined[-1][1] + joined[-1][2] == j:
+            i, j, size = joined[-1][0], joined[-1][1], joined.pop()[2] + size
+        joined.append((i, j, size))
+    return [*joined, (len(old), len(new), 0)]
+
+
+def _blocks(old: list[str], new: list[str], until: float, check) -> list:
+    """What changed, in groups with their context, as ``difflib`` gives them.
+
+    A file it would take too long over is compared more simply, by the lines
+    that occur once. That can be longer to read, but leaves nothing out.
+    """
+    matcher = _Matcher(None, old, new)
+    matcher.check, matcher.until = check, until
+    try:
+        if sum(len(matcher.b2j.get(line, ())) for line in old) > _DIFF_STEP:
+            raise _TooSlow
+        return list(matcher.get_grouped_opcodes(3))
+    except _TooSlow:
+        pass
+    matcher.matching_blocks = _anchored(old, new)
+    matcher.opcodes = None
+    return list(matcher.get_grouped_opcodes(3))
+
+
+def _span(start: int, stop: int) -> str:
+    length = stop - start
+    if length == 1:
+        return str(start + 1)
+    return f"{start + 1 if length else start},{length}"
+
+
+def _unified(old: list[str], new: list[str], a: str, b: str, until: float, check):
+    """``difflib.unified_diff``, in a time that has an end."""
+    for number, group in enumerate(_blocks(old, new, until, check)):
+        if not number:
+            yield f"--- {a}\n"
+            yield f"+++ {b}\n"
+        first, last = group[0], group[-1]
+        yield f"@@ -{_span(first[1], last[2])} +{_span(first[3], last[4])} @@\n"
+        for kind, i1, i2, j1, j2 in group:
+            if kind == "equal":
+                yield from (" " + line for line in old[i1:i2])
+                continue
+            yield from ("-" + line for line in old[i1:i2])
+            yield from ("+" + line for line in new[j1:j2])
 
 
 @dataclass
@@ -550,7 +663,9 @@ class ChangeTracker:
             raise TrackingError("Damaged review snapshot.")
         return data.decode()
 
-    def _changes(self, old, new):
+    def _changes(self, old, new, check: Callable[[], None] = lambda: None):
+        """``check`` is called as it goes, and may raise to stop it."""
+        deadline = time.monotonic() + _DIFF_ALL
         before, after = json.loads(self._read(old)), json.loads(self._read(new))
         result = Changes()
         removed = {tuple(before[k]): k for k in before.keys() - after.keys()}
@@ -568,6 +683,7 @@ class ChangeTracker:
             return [line for line in re.split(r"(?<=\n)", text) if line]
 
         for name in sorted((before.keys() | after.keys()) - set(renamed.values())):
+            check()
             left, right = before.get(name), after.get(name)
             if left == right:
                 continue
@@ -590,11 +706,13 @@ class ChangeTracker:
             else:
                 if left and right and left[0] != right[0]:
                     patch += f"Executable bits {left[0]:o} → {right[0]:o}\n"
-                diff = difflib.unified_diff(
+                diff = _unified(
                     lines(left),
                     lines(right),
                     "a/" + name if left else "/dev/null",
                     "b/" + name if right else "/dev/null",
+                    min(deadline, time.monotonic() + _DIFF_FILE),
+                    check,
                 )
                 patch += (
                     "".join(

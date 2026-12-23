@@ -1,0 +1,235 @@
+"""What a pull request review is made of, and the rules that need no model."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass, field, fields
+from enum import StrEnum
+
+from polyglot_ai.core.review.loop import SEVERITY_ORDER
+from polyglot_ai.core.review.models import Severity
+
+DEPTHS = ("quick", "standard", "deep")
+_PICTURES = re.compile(r"\.(?:png|jpe?g|gif|webp|ico|bmp|woff2?|ttf|otf)$")
+_NOT_TEXT = ("not a text file", "kept in Git LFS")
+
+
+class State(StrEnum):
+    FETCHING = "fetching"
+    REVIEWING = "reviewing"
+    CHALLENGING = "challenging"
+    READY = "ready"
+    STOPPED = "stopped"
+
+
+class Verdict(StrEnum):
+    """What the second model made of a finding."""
+
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"
+    UNCERTAIN = "uncertain"
+    UNCHECKED = ""
+
+
+class Quote(StrEnum):
+    """What the app made of a finding's quote."""
+
+    FOUND = "found"
+    MOVED = "moved"  # elsewhere in the file: the line was corrected
+    MISSING = "missing"
+    NONE = "none"
+    SCAN = "scan"  # the app's own secret scan, which shows no value
+
+
+@dataclass
+class PullRequest:
+    host: str
+    owner: str
+    repo: str
+    number: int
+    url: str
+    title: str = ""
+    body: str = ""
+    author: str = ""
+    #: open | closed | merged
+    state: str = "open"
+    draft: bool = False
+    fork: bool = False
+    base: str = ""  # branch names are only labels
+    branch: str = ""
+    head: str = ""
+    merge_base: str = ""
+    files: int = 0
+    additions: int = 0
+    deletions: int = 0
+    #: GitHub's results: {"name": ..., "result": passed | failed | running | skipped}
+    checks: list[dict] = field(default_factory=list)
+    #: What people already said: {"author": ..., "where": ..., "text": ...}
+    discussion: list[dict] = field(default_factory=list)
+    #: Earlier parts of it that were left out.
+    unread: int = 0
+
+    @property
+    def repository(self) -> str:
+        name = f"{self.owner}/{self.repo}"
+        return name if self.host == "github.com" else f"{self.host}/{name}"
+
+    def count(self, result: str) -> int:
+        return sum(check["result"] == result for check in self.checks)
+
+
+@dataclass
+class PrFinding:
+    id: str
+    severity: str
+    file: str
+    line: int | None
+    title: str
+    body: str = ""
+    reproduce: str = ""
+    impact: str = ""
+    evidence: str = ""
+    suggestion: str = ""
+    test: str = ""
+    category: str = "other"
+    end_line: int | None = None
+    #: after: the pull request's version. before: what it was, for removed code.
+    side: str = "after"
+    #: review | security | scan
+    source: str = "review"
+    quote: str = Quote.NONE.value
+    verdict: str = Verdict.UNCHECKED.value
+    reason: str = ""
+    counter_evidence: str = ""
+    #: Someone already said it in the pull request's discussion.
+    raised: bool = False
+    ticked: bool = False
+    #: Your own wording for the copied review; "" for the app's.
+    edited: str = ""
+
+    @property
+    def confirmed(self) -> bool:
+        # The app's scan knows a provider's key format; no model has to agree.
+        return self.verdict == Verdict.CONFIRMED or (
+            self.source == "scan" and self.severity == Severity.HIGH.value
+        )
+
+    @property
+    def grave(self) -> bool:
+        return self.severity in (Severity.CRITICAL.value, Severity.HIGH.value)
+
+    @property
+    def disputed(self) -> bool:
+        """The models disagree about something serious: yours to settle."""
+        return self.grave and self.verdict == Verdict.REJECTED
+
+    @property
+    def where(self) -> str:
+        return f"{self.file}:{self.line}" if self.line else self.file
+
+
+@dataclass
+class PrReview:
+    id: str
+    pr: PullRequest
+    reviewer: str
+    challenger: str = ""
+    depth: str = "standard"
+    state: str = State.FETCHING.value
+    detail: str = ""
+    findings: list[PrFinding] = field(default_factory=list)
+    summary: str = ""
+    checked: str = ""
+    #: Paths: ``sent`` in the request, ``opened`` by the reviewer, ``unseen``
+    #: neither, ``partly`` opened, ``skipped``: {"path": ..., "why": ...}, and
+    #: ``hidden``: "path:line" of text hidden as a secret that may be none.
+    coverage: dict = field(default_factory=dict)
+    #: areas, reviewed, wanted, error, scan_error, unscanned
+    security: dict = field(default_factory=dict)
+    #: Why the second model's check didn't finish.
+    challenge_error: str = ""
+    #: {"phase", "model", "in", "out"} per request.
+    usage: list[dict] = field(default_factory=list)
+    #: "" as far as known | current | stale | unknown
+    freshness: str = ""
+    freshness_note: str = ""
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self))
+
+    @classmethod
+    def from_json(cls, raw: str) -> PrReview:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("not a review")
+
+        def known(kind, values: dict) -> dict:
+            names = {f.name for f in fields(kind)}
+            return {name: value for name, value in values.items() if name in names}
+
+        data = known(cls, data)
+        data["pr"] = PullRequest(**known(PullRequest, data["pr"]))
+        data["findings"] = [PrFinding(**known(PrFinding, f)) for f in data.get("findings", [])]
+        return cls(**data)
+
+    def in_order(self) -> list[PrFinding]:
+        """The disputed serious ones first, then by severity."""
+        rank = {s.value: i for i, s in enumerate(SEVERITY_ORDER)}
+        return sorted(self.findings, key=lambda f: (not f.disputed, rank[f.severity]))
+
+    def tick_defaults(self) -> None:
+        for f in self.findings:
+            f.ticked = (
+                f.confirmed
+                and not f.raised
+                and f.quote not in (Quote.MISSING, Quote.NONE)
+                and f.severity not in (Severity.LOW.value, Severity.INFO.value)
+            )
+
+    def gaps(self) -> list[str]:
+        """What keeps this review from saying that no problems were found."""
+        found = []
+        if self.coverage.get("unseen"):
+            found.append(f"{_count(self.coverage['unseen'], 'changed file')} not looked at")
+        # A picture that can't be shown to a model is no reason for doubt.
+        skipped = [
+            s
+            for s in self.coverage.get("skipped", [])
+            if not (s["why"] in _NOT_TEXT and _PICTURES.search(s["path"].lower()))
+        ]
+        if partly := self.coverage.get("partly"):
+            found.append(f"{_count(partly, 'changed file')} only partly looked at")
+        if skipped:
+            found.append(f"{_count(skipped, 'changed file')} couldn't be shown")
+        if hidden := self.coverage.get("hidden"):
+            found.append(f"{_count(hidden, 'line')} hidden from the models")
+        if self.security.get("scan_error"):
+            found.append("secrets weren't scanned")
+        if self.security.get("error"):
+            found.append("the security review didn't finish")
+        if self.challenge_error:
+            found.append("the second model's check didn't finish")
+        return found
+
+    def suggestion(self) -> tuple[str, str]:
+        """``(suggestion, why)`` by fixed rules: text in the pull request can't sway them."""
+        if self.state != State.READY:
+            return "", "The review isn't finished."
+        grave = [f for f in self.findings if f.confirmed and f.grave]
+        if grave:
+            return "Request changes", f"{_count(grave, 'confirmed serious finding')}"
+        rest = [f for f in self.findings if f.verdict != Verdict.REJECTED or f.disputed]
+        if rest:
+            return "Comment", f"{_count(rest, 'finding')} to look at"
+        if gaps := self.gaps():
+            return "", "No findings, but " + ", ".join(gaps) + "."
+        if self.pr.count("failed"):
+            return "", "No findings, but GitHub's checks failed."
+        if self.pr.count("running"):
+            return "", "No findings, but GitHub's checks are still running."
+        return "No problems found", ""
+
+
+def _count(items: list, noun: str) -> str:
+    return f"{len(items)} {noun}{'s' if len(items) != 1 else ''}"
