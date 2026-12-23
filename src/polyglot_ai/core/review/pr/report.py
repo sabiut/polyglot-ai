@@ -56,6 +56,30 @@ def verdict_of(f: PrFinding) -> str:
     return "Found by the app" if f.source == "scan" else _VERDICTS[f.verdict]
 
 
+_FOLLOW = {
+    "open": "**Still open** from the last review.",
+    "unclear": "From the last review. **Can't tell** whether it is fixed.",
+    "kept": "From the last review; its file hasn't changed since.",
+}
+
+
+def _since(review: PrReview) -> str:
+    """What became of the last review's findings."""
+    count = [f.follow for f in review.findings].count
+    parts = [
+        f"{n} {word}"
+        for n, word in (
+            (len(review.fixed), "fixed"),
+            (count("open"), "still open"),
+            (count("unclear"), "can't tell"),
+            (count("kept"), "rejected before"),
+            (count(""), "new"),
+        )
+        if n
+    ]
+    return " · ".join(parts) or "it had no findings, and there are no new ones"
+
+
 def _tally(review: PrReview) -> str:
     counts = [
         f"{n} {severity}"
@@ -112,6 +136,8 @@ def _security(review: PrReview) -> str:
 def coverage(review: PrReview) -> str:
     c = review.coverage
     parts = [f"{len(c.get('sent', []))} changed files sent", f"{len(c.get('opened', []))} opened"]
+    if c.get("earlier"):
+        parts.append(f"{len(c['earlier'])} unchanged since the last review, not read again")
     for key, word in (
         ("partly", "partly opened"),
         ("unseen", "not looked at"),
@@ -149,6 +175,16 @@ def report(review: PrReview, reviewer: str, challenger: str) -> str:
         lines.append(f"**Suggested: {suggestion.lower()}**" + (f" · {why}" if why else ""))
     elif review.state == State.READY:
         lines.append(f"**No suggestion.** {why}")
+    if review.follows:
+        then, changed = review.follows["head"][:7], review.follows["changed"]
+        lines.append(
+            f"Follows the review of `{then}`. "
+            + (
+                f"{changed} changed file{'s differ' if changed != 1 else ' differs'} from it."
+                if changed
+                else "The changes are the same as then, so all of them were read again."
+            )
+        )
     if review.summary:
         lines.append(_prose(review.summary))
     lines.append(
@@ -157,6 +193,7 @@ def report(review: PrReview, reviewer: str, challenger: str) -> str:
             f"| {label} | {' '.join(text.replace('|', '/').split())} |"
             for label, text in (
                 ("Findings", _tally(review)),
+                *([("Since the last review", _since(review))] if review.follows else []),
                 ("Second model", _second(review, challenger)),
                 ("Security", _security(review)),
                 ("GitHub checks", checks_summary(review)),
@@ -197,6 +234,8 @@ def details(review: PrReview, reviewer: str, challenger: str) -> str:
             title,
             _location(f),
         ]
+        if f.follow in _FOLLOW:
+            part.append(f"{_FOLLOW[f.follow]} {_prose(f.follow_note)}".strip())
         if f.disputed:
             part.append("**The models disagree about this one.** Look at both sides.")
         if f.raised:
@@ -221,6 +260,15 @@ def details(review: PrReview, reviewer: str, challenger: str) -> str:
             if f.counter_evidence and f.verdict == Verdict.REJECTED:
                 part.append(fence(f.counter_evidence))
         blocks.append("\n\n".join(part))
+    if review.fixed:
+        blocks.append(
+            "**Fixed since the last review**\n\n"
+            + "\n".join(
+                f"- {plain(f.title)} ({_location(f)})"
+                + (f" — {plain(f.follow_note)}" if f.follow_note else "")
+                for f in review.fixed
+            )
+        )
     if review.checked:
         blocks.append(f"{reviewer} looked at: {_prose(review.checked)}")
     return "\n\n---\n\n".join(blocks)
@@ -239,7 +287,8 @@ def comment(f: PrFinding) -> str:
         return _prose(text, mentions=False)
 
     title = re.sub(r"@(?=\w)", "@\u200b", plain(f.title))
-    parts = [f"**{title}** ({f.severity})", _location(f)]
+    still = ", still open" if f.follow == "open" else ""
+    parts = [f"**{title}** ({f.severity}{still})", _location(f)]
     parts += [said(text) for text in (f.body, f.impact and f"Impact: {f.impact}") if text]
     if f.evidence and f.source != "scan" and f.quote in (Quote.FOUND, Quote.MOVED):
         parts.append(fence(f.evidence))

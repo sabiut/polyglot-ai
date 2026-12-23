@@ -48,6 +48,7 @@ from enum import StrEnum
 
 from polyglot_ai.core.review.models import Severity
 from polyglot_ai.core.security import redact_panel_text
+from polyglot_ai.core.review import env_template
 from polyglot_ai.core.review import loop_security as security
 from polyglot_ai.core.review import loop_verification as verification
 
@@ -451,12 +452,16 @@ class LoopState:
         A reply the reviewer hasn't seen can change what was asked for,
         so after one the code goes to review again.
         """
+        return self.reviewer_approved and not self.blocking()
+
+    @property
+    def reviewer_approved(self) -> bool:
+        """The reviewer's last word was yes, whatever the app's own checks say."""
         return bool(
             self.rounds
             and self.last_tree
             and (self.rounds[-1].verdict == "approve" or self.scoped_approval)
             and not (self.audit and self.round == 1)  # an audit approves no change
-            and not self.blocking()
             and self.answers_reviewed == len(self.answers)
         )
 
@@ -1390,6 +1395,13 @@ def parse_review(text: str) -> ReviewReply | None:
     )
 
 
+def _shortened(text: str, limit: int) -> str:
+    """``text``, visibly cut at a word if it is too long."""
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(None, 1)[0].rstrip(" ,;:") + " … (shortened)"
+
+
 def _tidy_requirements(items) -> list[dict]:
     """The reviewer's requirement list, with anything unreadable left out.
 
@@ -1413,7 +1425,7 @@ def _tidy_requirements(items) -> list[dict]:
             {
                 "text": text,
                 "status": status if status in REQUIREMENT_STATUSES else "unverified",
-                "note": str(item.get("note") or "").strip()[:500],
+                "note": _shortened(str(item.get("note") or "").strip(), 2000),
             }
         )
         reference = item.get("id")
@@ -1961,6 +1973,50 @@ def apply_security(state: LoopState, scan: list[dict], reply: ReviewReply | None
     return "fix"
 
 
+def drop_template_repeats(state: LoopState) -> None:
+    """The app's finding about a template replaces the reviewer's of the same thing.
+
+    The reviewer never sees the values, only that they need a look.
+    """
+    own = {f.file: f.id for f in state.blocking() if f.key.startswith("template:")}
+    for f in state.ledger.values():
+        if (
+            f.file in own
+            and not f.key
+            and f.severity in ("low", "info")  # a serious one says more than "take a look"
+            and f.status in ("open", "parked")
+            and re.search(
+                r"\binspect|template validation|unrecogni[sz]ed|unknown value", f.title, re.I
+            )
+        ):
+            f.status, f.closed = "withdrawn", state.round
+            f.reviewer_note = f"The app reports this itself, as {own[f.file]}."
+
+
+def only_templates_left(state: LoopState) -> bool:
+    """The reviewer approved, and what holds it up is a value only you can judge."""
+    blocking = state.blocking()
+    return bool(blocking) and all(f.key.startswith("template:") for f in blocking)
+
+
+def close_settled_templates(state: LoopState, templates: dict[str, tuple[str, str]]) -> None:
+    """An edited template settles what was said about its earlier contents.
+
+    No model can see the values, so nobody else could close it. What is
+    there now is judged afresh before approval. A later version of the app
+    may also recognise what an earlier one didn't.
+    """
+    now = {
+        f"template:{name}:{mark}"
+        for name, (mark, summary) in templates.items()
+        if not summary.startswith(env_template.PASSED)
+    }
+    for f in state.ledger.values():
+        if f.key.startswith("template:") and f.status in ("open", "disputed") and f.key not in now:
+            f.status, f.closed = "fixed", state.round
+            f.reviewer_note = "Checked again: this no longer applies."
+
+
 def accept_risks(state: LoopState, ids: list[str], reason: str) -> list[Finding]:
     """The user takes responsibility for these security findings. Returns those accepted."""
     chosen = [f for f in security.problems(state) if f.id in ids]
@@ -2431,7 +2487,11 @@ def report(
         )
         lines.append(verification.summary(state, show_count=show_count))
         if state.round and not state.verification_only:
-            pending = any("needs inspection" in check for check in state.template_checks)
+            settled = {f"{f.file} — {f.body}" for f in security.accepted(state)}
+            pending = any(
+                "needs inspection" in check and check not in settled
+                for check in state.template_checks
+            )
             if security.problems(state) or pending:
                 security_status = "Needs attention"
             elif state.config.security == "off":
@@ -2447,13 +2507,15 @@ def report(
                 state.security.get("scan_skipped")
                 or state.security.get("unscanned")
                 or security.accepted(state)
+                or any("settings to check" in check for check in state.template_checks)
             ):
                 security_status = "Limited"
             else:
                 security_status = "Completed"
             assessment = (
                 "Approved"
-                if state.only_checks_left
+                if state.reviewer_approved
+                and (not state.blocking() or security.only_problems(state))
                 and (not state.pause_tree or state.pause_tree == state.last_tree)
                 else "Pending"
             )

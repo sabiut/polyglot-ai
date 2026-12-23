@@ -15,6 +15,7 @@ import json
 import shutil
 
 import pytest
+from PyQt6.QtCore import QEvent
 from PyQt6.QtWidgets import QApplication, QCheckBox, QPlainTextEdit, QPushButton
 
 from polyglot_ai.core.ai.models import Message, StreamChunk
@@ -513,3 +514,115 @@ async def test_ci_changes_require_a_new_preview(qtbot, project, pull, asked, mon
     await chat_pr_review.copy(panel, review)
     assert len(previews) == 2 and "1 failed" in previews[1][0]
     assert QApplication.clipboard().text() == "untouched"
+
+
+# ── Reviewing it again ──────────────────────────────────────────────
+
+
+def _became(**verdicts):
+    return _say(
+        json.dumps(
+            {
+                "checks": [
+                    {"id": i, "verdict": v, "reason": "R.", "file": "app.py", "evidence": quote}
+                    for i, (v, quote) in verdicts.items()
+                ]
+            }
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_review_again_says_what_became_of_the_last_one(qtbot, project, pull, asked, db):  # noqa: F811
+    fixed = _became(F1=("fixed", "order.paid = settled"), F2=("open", "def pay(order):"))
+    panel, reviewer, second = _chat(
+        qtbot,
+        project,
+        [_reply(*FINDINGS), fixed, _reply()],
+        [
+            _opinion(F1="confirmed", F2="confirmed"),
+            _became(F1=("fixed", "order.paid = settled")),
+            _opinion(F1="confirmed"),
+        ],
+    )
+    panel._db = db
+    await _run(panel)
+    first = panel._current_conversation
+    pull.origin.write("app.py", "def pay(order):\n    order.paid = settled\n")
+    pull.origin.commit()
+    new = pull.origin.pull()
+    pull.head, pull.merge_base = new.head, new.merge_base
+
+    _button(panel, "Review again").click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    await asyncio.sleep(0)
+
+    assert panel._current_conversation is not first
+    shown = _shown(panel)
+    assert "1 fixed · 1 still open" in shown and "Fixed since the last review" in shown
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)  # the last one's boxes
+    assert _ticks(panel) == {"F1": True}
+    review = PrReview.from_json(await panel._db.get_pr_review(panel._current_conversation.id))
+    assert [f.title for f in review.fixed] == ["Never charged"]
+    assert [(f.title, f.follow) for f in review.findings] == [("Wrong name", "open")]
+
+    handle_slash_command(panel, "/pr reviews")
+    await asyncio.sleep(0.1)
+    assert "Your pull request reviews" in _shown(panel) and "| 2 | 1 |" in _shown(panel)
+    _button(panel, "Open shop #7")
+
+
+@pytest.mark.asyncio
+async def test_an_outdated_rejection_isnt_clean(qtbot, project, pull, asked, db):  # noqa: F811
+    """It was rejected because guard.py checks it; then that check is removed."""
+    origin = pull.origin
+    origin.write("guard.py", "def charge(order):\n    must_be_open(order)\n")
+    origin.commit()
+    new = origin.pull()
+    pull.head, pull.merge_base = new.head, new.merge_base
+    claim = {**FINDINGS[0], "severity": "medium", "title": "Closed orders are paid"}
+    panel, reviewer, _second = _chat(
+        qtbot,
+        project,
+        [_reply(claim), _became(F1=("open", claim["evidence"].strip())), _reply()],
+        [_opinion(F1="rejected"), _opinion(F1="confirmed")],
+    )
+    panel._db = db
+    await _run(panel)
+    first = PrReview.from_json(await db.get_pr_review(panel._current_conversation.id))
+    assert [f.verdict for f in first.findings] == ["rejected"]
+    origin.write("guard.py", "def charge(order):\n    return order\n")
+    origin.commit()
+    new = origin.pull()
+    pull.head, pull.merge_base = new.head, new.merge_base
+
+    _button(panel, "Review again").click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    review = PrReview.from_json(await db.get_pr_review(panel._current_conversation.id))
+    assert review.state == "ready", (review.state, review.detail)
+    assert [(f.follow, f.verdict) for f in review.findings] == [("open", "confirmed")]
+    assert "o problems" not in str(review.suggestion())
+
+
+@pytest.mark.asyncio
+async def test_a_full_review_mentions_the_last_one_and_again_needs_one(
+    qtbot,
+    project,  # noqa: F811
+    pull,
+    asked,
+    db,
+):
+    panel, *_ = _chat(qtbot, project, [_reply(), _reply()])
+    panel._db = db
+    handle_slash_command(panel, "/pr 7 again")
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert "no finished review of this one to build on" in _shown(panel)
+    await _run(panel)
+    assert "You reviewed this one before" in _shown(panel)
+
+
+@pytest.mark.parametrize("text", ["again", "list again", "7 again again", "reviews again"])
+def test_again_needs_a_pull_request(qtbot, project, text):  # noqa: F811
+    panel, *_ = _chat(qtbot, project)
+    handle_slash_command(panel, "/pr " + text)
+    assert "Review a pull request with" in _shown(panel) and not panel._workflow_running

@@ -6815,8 +6815,71 @@ async def test_template_values_never_reach_reviewer_or_report(qtbot, project, va
     assert "Local template validation" in sent
     assert value not in sent + state.to_json() + "\n".join(_texts(panel))
     if stop == Stop.SECURITY:
-        assert "Merge readiness · Blocked" in "\n".join(_texts(panel))
+        shown = "\n".join(_texts(panel))
+        assert "Merge readiness · Blocked" in shown and "Independent review · Approved" in shown
         assert state.can_accept_risk
+        (finding,) = state.blocking()
+        assert finding.severity == ("critical" if value.startswith("sk-") else "high")
+        assert "POSTGRES_PASSWORD" in finding.body or value.startswith("sk-")
+
+
+@pytest.mark.asyncio
+async def test_local_hosts_in_a_template_dont_hold_up_approval(qtbot, project):
+    (project / ".env.example").write_text("DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1\nTHEME=dark\n")
+    builder = _Model("claude_oauth", [_say("Ready for review.")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer, from_commit=True)
+    state = await _run(panel, "Verify merge readiness")
+    shown = "\n".join(_texts(panel))
+    assert state.stop == Stop.APPROVED and "Not recognised: THEME." in shown
+    assert "Merge readiness · Manual review needed" in shown and "dark" not in shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recognised", [True, False])
+async def test_resuming_rechecks_the_template_without_the_builder(
+    qtbot, project, monkeypatch, recognised
+):
+    """Also when a later version of the app knows a setting that this one didn't."""
+    from polyglot_ai.core.review import env_template
+
+    row = "ALLOWED_HOSTS=localhost,127.0.0.1" if recognised else "API_KEY=who-knows"
+    (project / ".env.example").write_text(row + "\n")
+    builder = _Model("claude_oauth", [_say("Ready for review.")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")] * (1 + recognised))
+    panel = _panel(qtbot, project, builder, reviewer, from_commit=True, max_rounds=1)
+    before = "Local template validation needs inspection (suspected credentials 0, unknown 1)."
+    with monkeypatch.context() as patch:
+        if recognised:
+            patch.setattr(env_template, "validate", lambda data: before)
+        state = await _run(panel, "Verify merge readiness")
+    assert state.stop == Stop.SECURITY
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    assert chat_review_loop.resume_loop(panel, state)
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.stop == (Stop.APPROVED if recognised else Stop.SECURITY)
+    # The reviewer only because the app's result reads differently now.
+    assert len(reviewer.requests) == 1 + recognised
+    # The builder only writes the commit message, once it is approved.
+    later = [str(q["messages"][-1]) for q in builder.requests[1:]]
+    assert len(later) == recognised and all("Draft the commit message" in m for m in later)
+    assert state.can_accept_risk != recognised
+
+
+@pytest.mark.asyncio
+async def test_a_corrected_template_lets_the_loop_finish(qtbot, project):
+    template = project / ".env.example"
+    template.write_text("API_KEY=who-knows\n")
+    builder = _Model("claude_oauth", [_say("Ready for review."), _say("Ready.")])
+    reviewer = _Model("openai_oauth", [_verdict("approve"), _verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer, from_commit=True, max_rounds=4)
+    state = await _run(panel, "Verify merge readiness")
+    assert state.stop == Stop.SECURITY
+    template.write_text("API_KEY=changeme\n")
+    assert chat_review_loop.resume_loop(panel, state)
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.stop == Stop.APPROVED, state.stop_detail
+    assert [f.status for f in state.ledger.values()] == ["fixed"]
 
 
 def test_failed_smoke_retry_keeps_history_without_reusing_failed_output():

@@ -290,7 +290,10 @@ def section(state) -> str:
     count = record.get("files", 0)
     files = f"{count} changed file{'s' if count != 1 else ''}"
     present = ("open", "disputed", "parked", "accepted")
-    still = [f for f in state.ledger.values() if f.key and f.status in present]
+    # A template's value that merely wasn't recognised isn't a secret that was found.
+    unsure = [f for f in state.ledger.values() if f.key.startswith("template:")]
+    unsure = [f for f in unsure if f.severity != "critical"]
+    still = [f for f in state.ledger.values() if f.key and f.status in present and f not in unsure]
     reported = [f for f in problems(state) if not f.key]
     if record.get("scan_error"):
         lines.append(

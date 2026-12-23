@@ -42,6 +42,7 @@ from PyQt6.QtWidgets import (
 from polyglot_ai.core.ai import model_resolver
 from polyglot_ai.core.review.loop_changes import TrackingError, fingerprint_key
 from polyglot_ai.core.review.pr import github, report, snapshot as snapshots
+from polyglot_ai.core.review.pr.followup import FollowUp, stamp
 from polyglot_ai.core.review.pr.models import DEPTHS, PrReview, State
 from polyglot_ai.core.review.pr.review import Model, Reviewer, ReviewStopped, merge, reading
 from polyglot_ai.ui import theme_colors as tc
@@ -68,7 +69,9 @@ CONFIRMED_KEY = "pr_review.confirmed_providers"
 MANY_FILES, MANY_LINES = 300, 20_000
 USAGE = (
     "Review a pull request with `/pr 142` or `/pr <link>`. `/pr list` shows the open ones. "
-    "Add `--depth quick`, `standard` or `deep` to choose how far it goes."
+    "Add `--depth quick`, `standard` or `deep` to choose how far it goes. `/pr 142 again` checks "
+    "what became of your last review's findings and reads what is new. `/pr reviews` lists your "
+    "past ones."
 )
 
 
@@ -98,13 +101,20 @@ def parse(arg: str) -> tuple[str, str] | None:
 
 def handle_pr_command(panel: "ChatPanel", arg: str) -> None:
     panel._welcome.hide()
-    parsed = parse(arg)
-    if parsed is None:
+    words = arg.split()
+    again = "again" in map(str.lower, words[1:])
+    if again:
+        words.pop(next(i for i, w in enumerate(words) if i and w.lower() == "again"))
+    if [w.lower() for w in words] == ["reviews"] and not again:
+        show_past(panel)
+        return
+    parsed = parse(" ".join(words))
+    if parsed is None or (again and parsed[0] == "list"):
         panel._add_system_message(USAGE)
     elif parsed[0] == "list":
         show_open(panel, parsed[1])
     else:
-        begin(panel, *parsed)
+        begin(panel, *parsed, again=again)
 
 
 def _busy(panel: "ChatPanel") -> bool:
@@ -155,6 +165,75 @@ def show_open(panel: "ChatPanel", depth: str) -> None:
     safe_task(show(), name="list_pull_requests")
 
 
+async def _finished_review(panel: "ChatPanel", pr) -> PrReview | None:
+    """The last review of ``pr`` that was finished."""
+    if not panel._db:
+        return None
+    try:
+        rows = await panel._db.pr_reviews_of(pr.repository, pr.number)
+    except Exception:
+        logger.exception("pull request review: could not look for earlier ones")
+        return None
+    for raw in rows:
+        try:
+            review = PrReview.from_json(raw)
+        except Exception:
+            logger.warning("pull request review: a saved one can't be read", exc_info=True)
+            continue
+        if review.state == State.READY:
+            return review
+    return None
+
+
+def show_past(panel: "ChatPanel") -> None:
+    """The latest review of each pull request, each with a button that opens it."""
+    from polyglot_ai.core.async_utils import safe_task
+
+    conversation = panel._current_conversation
+
+    async def show() -> None:
+        rows = []
+        for row in await panel._db.list_pr_reviews() if panel._db else []:
+            try:
+                rows.append((row, PrReview.from_json(row["state"])))
+            except Exception:
+                logger.warning("pull request review: a saved one can't be read", exc_info=True)
+        if conversation is not panel._current_conversation:
+            return
+        if not rows:
+            panel._add_system_message("You have no pull request reviews yet. " + USAGE)
+            return
+        table = "\n".join(
+            f"| {report.plain(review.pr.repository)} #{review.pr.number} | "
+            f"{report.plain(review.pr.title)} | {row['created_at'][:10]} | {row['times']} | "
+            f"{len(review.findings) if review.state == State.READY else 'not finished'} |"
+            for row, review in rows
+        )
+        panel._add_system_message(
+            "**Your pull request reviews**\n\n| | Title | Last reviewed | Times | Findings |\n"
+            "|---|---|---|---|---|\n" + table
+        )
+
+        def reopen(conv_id: int) -> bool:
+            if _busy(panel):
+                return False
+            safe_task(panel._load_conversation(conv_id), name="open_pr_review")
+            return True
+
+        _add_actions(
+            panel,
+            [
+                (
+                    f"Open {review.pr.repo} #{review.pr.number}",
+                    lambda conv_id=row["conversation_id"]: reopen(conv_id),
+                )
+                for row, review in rows
+            ],
+        )
+
+    safe_task(show(), name="list_pr_reviews")
+
+
 # ── Starting ────────────────────────────────────────────────────────
 
 
@@ -181,8 +260,11 @@ def _models(panel: "ChatPanel", depth: str) -> tuple[str, str, str]:
     return found[0], found[1], ""
 
 
-def begin(panel: "ChatPanel", what: str, depth: str = "standard") -> bool:
-    """Start reviewing the pull request ``what`` names. False when it can't start."""
+def begin(panel: "ChatPanel", what: str, depth: str = "standard", *, again: bool = False) -> bool:
+    """Start reviewing the pull request ``what`` names. False when it can't start.
+
+    ``again`` builds on the last finished review of it, if there is one.
+    """
     from polyglot_ai.core.async_utils import safe_task
 
     if _busy(panel):
@@ -193,14 +275,14 @@ def begin(panel: "ChatPanel", what: str, depth: str = "standard") -> bool:
     config = load_config(panel)
     specs = [config.reviewer] + ([config.builder] if depth != "quick" else [])
     if _recheck_sign_ins(
-        panel, specs, lambda: begin(panel, what, depth), what="The pull request review"
+        panel, specs, lambda: begin(panel, what, depth, again=again), what="The pull request review"
     ):
         return False
     reviewer, challenger, problem = _models(panel, depth)
     if problem:
         panel._add_system_message(problem)
         return False
-    run = PrRun(panel, what, depth, reviewer, challenger)
+    run = PrRun(panel, what, depth, reviewer, challenger, again)
     run.lock(True)
     task = safe_task(run.run(), name="pr_review")
     panel._workflow_task = task
@@ -242,8 +324,16 @@ class _Declined(Exception):
 
 
 class PrRun:
-    def __init__(self, panel: "ChatPanel", what: str, depth: str, reviewer: str, challenger: str):
-        self.panel, self.what, self.depth = panel, what, depth
+    def __init__(
+        self,
+        panel: "ChatPanel",
+        what: str,
+        depth: str,
+        reviewer: str,
+        challenger: str,
+        again: bool = False,
+    ):
+        self.panel, self.what, self.depth, self.again = panel, what, depth, again
         self.reviewer, self.challenger = reviewer, challenger
         root = panel._get_project_root()
         self.project = Path(root) if root else None
@@ -322,7 +412,11 @@ class PrRun:
         self.ensure_active()
         await self._confirm(pr)
         self.ensure_active()
-        self._own_conversation(pr)
+        earlier = await _finished_review(self.panel, pr)
+        self.ensure_active()
+        self._own_conversation(pr, earlier)
+        if not self.again:
+            earlier = None
         review = self.review = PrReview(
             uuid.uuid4().hex, pr, self.reviewer, self.challenger, self.depth
         )
@@ -345,15 +439,16 @@ class PrRun:
                 on_status=self._status,
             )
             reader = self._model(self.reviewer)
+            second = self._model(self.challenger) if self.challenger else None
+            review.versions = copy.versions
             review.state = State.REVIEWING.value
             await save(self.panel, review, self.conversation)
-            found = await work.read(reader)
-            review.findings = merge([found])  # kept if the next step is stopped
-            review.findings = merge([*await work.secure(reader), found])
+            await self._read(work, earlier, reader, second)
             review.state = State.CHALLENGING.value
             await save(self.panel, review, self.conversation)
-            if self.challenger:
-                await work.challenge(self._model(self.challenger))
+            if second:
+                await work.challenge(second)
+            stamp(review, earlier)
             review.tick_defaults()
         finally:
             await asyncio.to_thread(copy.close)
@@ -362,6 +457,39 @@ class PrRun:
             github.freshness, review.pr
         )
         review.state = State.READY.value
+
+    async def _read(self, work: Reviewer, earlier: PrReview | None, reader, second) -> None:
+        review = work.review
+        if earlier is None:
+            found = await work.read(reader)
+            review.findings = merge([found])  # kept if the next step is stopped
+            review.findings = merge([*await work.secure(reader), found])
+            return
+        last = await asyncio.to_thread(FollowUp, earlier, work.snapshot, review)
+        review.follows = {
+            "head": earlier.pr.head,
+            "changed": len(last.changed),
+            "unchanged": len(last.unchanged),
+        }
+        await last.settle(work, reader, second)
+        work.unchanged = last.unchanged
+        # A rejected one isn't known to be true: if it is found again, it is looked at again.
+        work.known = [f for f in last.findings if f.follow != "kept"]
+        checked = earlier.security
+        work.secure_all = bool(
+            checked.get("error") or (checked.get("wanted") and not checked.get("reviewed"))
+        )
+        found = last.absorb(await work.read(reader))
+        # Kept if the next step is stopped.
+        review.findings, review.fixed = merge([last.findings, found]), last.fixed
+        groups = await work.secure(reader)
+        last.scan(
+            [f for group in groups for f in group if f.source == "scan"],
+            bool(review.security.get("scan_error")),
+            review.security.get("unscanned") or [],
+        )
+        groups = [last.absorb(group) for group in groups]
+        review.findings, review.fixed = merge([last.findings, *groups, found]), last.fixed
 
     async def _fetch(self, review: PrReview, folder: Path, key: bytes):
         for attempt in range(3):
@@ -398,7 +526,7 @@ class PrRun:
         roomy = found[1].lower().startswith(("claude", "gpt-5", "gemini"))
         return Model(found[0], found[1], full_id, name, DIFF_CHARS if roomy else 36_000)
 
-    def _own_conversation(self, pr) -> None:
+    def _own_conversation(self, pr, earlier: PrReview | None) -> None:
         """Each review gets its own, so that review and work don't mix."""
         from polyglot_ai.core.ai.models import Conversation, Message
 
@@ -418,6 +546,8 @@ class PrRun:
         self.conversation = panel._current_conversation
         panel._welcome.hide()
         text = f"Review pull request #{pr.number} of {pr.repository}"
+        if self.again and earlier:
+            text += " again"
         self.conversation.messages.append(Message(role="user", content=text))
         panel._add_message_widget("user", text)
         second = (
@@ -429,6 +559,15 @@ class PrRun:
             f"**PR review** · {model_name(panel, self.reviewer)} reviews, {second}. "
             "Your project isn't touched and nothing is posted."
         )
+        if earlier and not self.again:
+            panel._add_system_message(
+                f"You reviewed this one before, at `{earlier.pr.head[:7]}`. This is a full review "
+                f"that starts afresh. To build on the last one, use `/pr {pr.url} again`."
+            )
+        elif self.again and not earlier:
+            panel._add_system_message(
+                "There is no finished review of this one to build on, so this is a full review."
+            )
 
     async def _confirm(self, pr) -> None:
         """First time for a repository, and for a very large pull request: ask."""
@@ -522,13 +661,13 @@ async def _refresh(panel, review, conversation):
 def show(panel: "ChatPanel", review: PrReview) -> None:
     names = [model_name(panel, i) if i else "" for i in (review.reviewer, review.challenger)]
     panel._add_system_message(report.report(review, *names))
-    if review.findings:
+    if review.findings or review.fixed:
         add_review_card(panel, report.details(review, *names), names[0])
-        if review.state == State.READY:  # unfinished, there is nothing to copy
+        if review.findings and review.state == State.READY:  # unfinished, there is nothing to copy
             _add_choice(panel, review)
 
     def again() -> bool:
-        return begin(panel, review.pr.url, review.depth)
+        return begin(panel, review.pr.url, review.depth, again=True)
 
     actions = []
     if review.state == State.READY:

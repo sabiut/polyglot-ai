@@ -10,6 +10,7 @@ them itself.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -63,6 +64,8 @@ class Snapshot:
     #: New text hidden from the reviewers as a secret, which the scan doesn't
     #: report as one: "path:line". It could be code.
     hidden: list[str] = field(default_factory=list)
+    #: What the pull request does to each changed file, as a keyed fingerprint.
+    versions: dict[str, str] = field(default_factory=dict)
 
     def before_text(self, path: str) -> str | None:
         """A changed file as it was at the merge base, without its secrets."""
@@ -415,7 +418,7 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
             entry = tracker._entry_from_bytes(name, data, after[name][0])
             entries[1][name] = entry
             if entry[1] == "template":
-                if not entry[3].startswith(env_template.PASSED):
+                if not env_template.clean(entry[3]):
                     reasons[name] = entry[3]
                 continue  # Never materialise templates for the model's file tools.
             if entry[1] == "text":
@@ -467,5 +470,13 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
         for name, why in sorted(reasons.items())
         if _shown(name) in shown
     ]
+    old_names, new_names = ({_shown(n): n for n in tree} for tree in (before, after))
+    for file in snapshot.changes.files:
+        sides = (
+            before.get(old_names.get(file.old_path or file.path)),
+            after.get(new_names.get(file.path)),
+        )
+        text = json.dumps([file.old_path, *(side and side[:3] for side in sides)])
+        snapshot.versions[file.path] = hmac.new(key, text.encode(), "sha256").hexdigest()[:32]
     snapshot.left_out = [_shown(name) for name in sorted(reasons) if name not in changed]
     return snapshot

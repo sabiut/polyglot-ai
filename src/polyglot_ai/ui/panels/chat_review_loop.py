@@ -70,6 +70,9 @@ from polyglot_ai.core.review.loop import (
     STOP_TEXT,
     Stop,
     accept_risks,
+    close_settled_templates,
+    drop_template_repeats,
+    only_templates_left,
     apply_builder,
     apply_review,
     apply_security,
@@ -855,7 +858,10 @@ def resume_loop(
         # the app compares the files again and finishes the approval; a
         # reviewer that hadn't approved yet gets to see your decision.
         left = bool(state.blocking())
-        state.phase = Phase.FIX.value if left else Phase.REVIEW.value
+        # The builder can't see a template's values: the app looks at it again.
+        state.phase = (
+            Phase.FIX.value if left and not only_templates_left(state) else Phase.REVIEW.value
+        )
         state.fix_reason, state.phase_started = "findings", False
         if left:
             state.pending_tree = ""
@@ -1434,6 +1440,7 @@ class ReviewLoop:
                 state.template_checks = [
                     f"{name} — {summary}" for name, (_, summary) in cumulative.templates.items()
                 ]
+                close_settled_templates(state, cumulative.templates)
                 first_pass = state.round == 0 or (state.audit and state.round == 1)
                 # The Git baseline can include work from before the audit.
                 # Only changes relative to the audited tree count as fixes.
@@ -1493,6 +1500,14 @@ class ReviewLoop:
                     state.pending_tree = ""
                     await self._save()
                     continue
+                if (
+                    tree == state.last_tree
+                    and state.reviewer_approved
+                    and only_templates_left(state)
+                ):
+                    state.pending_tree = ""
+                    await self._settle(cumulative)  # pauses for your decision again
+                    return
                 if tree == state.last_tree and state.only_checks_left:
                     # Nothing has changed since the reviewer approved it, so
                     # another review would only repeat that verdict. The
@@ -1565,7 +1580,9 @@ class ReviewLoop:
                         "Verification found problems. Start a build loop to fix them.",
                     )
                     return
-                if outcome == ("done", Stop.APPROVED):
+                if outcome == ("done", Stop.APPROVED) or (
+                    state.reviewer_approved and only_templates_left(state)
+                ):
                     if await self._settle(cumulative):
                         return
                     continue
@@ -1599,14 +1616,21 @@ class ReviewLoop:
         """
         state = self.state
         from polyglot_ai.core.review import env_template
+        from polyglot_ai.core.review.loop import at_or_above
+        from polyglot_ai.core.review.models import Severity
 
         # This local gate also runs when optional model security review is disabled.
+        # A value that isn't recognised is no proof of a secret. It holds up
+        # approval all the same, whatever the floor.
+        high = state.config.security != "off" or at_or_above(Severity.HIGH, state.floor)
         uncertain = [
             {
                 "file": name,
                 "title": "Environment template needs local inspection",
                 "body": summary,
-                "severity": "critical",
+                "severity": "critical"
+                if env_template.has_credential(summary) or not high
+                else "high",
                 "evidence": summary,
                 "suggestion": "Check the values locally. Replace credentials with placeholders. Do not paste values into chat.",
                 "key": f"template:{name}:{mark}",
@@ -1615,8 +1639,13 @@ class ReviewLoop:
             if not summary.startswith(env_template.PASSED)
         ]
         if uncertain and apply_security(state, uncertain, None):
+            drop_template_repeats(state)
             state.finish(
-                Stop.SECURITY, "Inspect the flagged environment templates locally before approving."
+                Stop.SECURITY,
+                "Check "
+                + ", ".join(row["file"] for row in uncertain)
+                + " yourself: a value there could be private. The finding says which. If it is "
+                "harmless, accept the risk; otherwise replace it with a placeholder.",
             )
             return True
         stop = await self._security(cumulative)
@@ -2217,7 +2246,7 @@ class ReviewLoop:
             request += (
                 "\nUse the local template validation in the patches as evidence for placeholder "
                 "checks. A passing template is private by design. Do not request raw values. "
-                "Flag ambiguous results for local inspection."
+                "The app reports values it is unsure about itself, so don't list those as a finding."
             )
         if state.deferred_blockers:
             ids = ", ".join(

@@ -108,12 +108,32 @@ class PrFinding:
     ticked: bool = False
     #: Your own wording for the copied review; "" for the app's.
     edited: str = ""
+    #: From the last review: open | unclear (can't tell) | kept (rejected, and
+    #: its file hasn't changed) | fixed. "" when it is new.
+    follow: str = ""
+    follow_note: str = ""
+    #: The revision it was last seen in ("head:merge base"), and its quote there.
+    since: str = ""
+    proof: str = ""
+    #: You left it out although the app had ticked it.
+    declined: bool = False
+
+    @property
+    def ticks_itself(self) -> bool:
+        return (
+            self.confirmed
+            and not self.raised
+            and self.verified
+            and self.severity not in (Severity.LOW.value, Severity.INFO.value)
+        )
 
     @property
     def confirmed(self) -> bool:
         # The app's scan knows a provider's key format; no model has to agree.
         return self.verdict == Verdict.CONFIRMED or (
-            self.source == "scan" and self.severity == Severity.HIGH.value
+            self.source == "scan"
+            and self.severity == Severity.HIGH.value
+            and self.follow != "unclear"
         )
 
     @property
@@ -158,6 +178,15 @@ class PrReview:
     challenge_error: str = ""
     #: {"phase", "model", "in", "out"} per request.
     usage: list[dict] = field(default_factory=list)
+    #: What the pull request does to each file, as a keyed fingerprint, for the
+    #: next review to tell which ones changed.
+    versions: dict[str, str] = field(default_factory=dict)
+    #: The same for older revisions that a finding still refers to.
+    history: dict[str, dict] = field(default_factory=dict)
+    #: The review this one follows: {"head", "changed", "unchanged"}; {} for none.
+    follows: dict = field(default_factory=dict)
+    #: That review's findings that are fixed.
+    fixed: list[PrFinding] = field(default_factory=list)
     #: "" as far as known | current | stale | unknown
     freshness: str = ""
     freshness_note: str = ""
@@ -179,7 +208,8 @@ class PrReview:
         legacy = data.get("exact_quotes") is not True or version not in (2, 3)
         data = known(cls, data)
         data["pr"] = PullRequest(**known(PullRequest, data["pr"]))
-        data["findings"] = [PrFinding(**known(PrFinding, f)) for f in data.get("findings", [])]
+        for name in ("findings", "fixed"):
+            data[name] = [PrFinding(**known(PrFinding, f)) for f in data.get(name, [])]
         if legacy or version != 3:
             coverage = data.get("coverage", {})
             uncertain = set(coverage.get("opened", [])) - set(coverage.get("sent", []))
@@ -204,12 +234,10 @@ class PrReview:
 
     def tick_defaults(self) -> None:
         for f in self.findings:
-            f.ticked = (
-                f.confirmed
-                and not f.raised
-                and f.verified
-                and f.severity not in (Severity.LOW.value, Severity.INFO.value)
-            )
+            # One from the last review stays as you left it, unless the second
+            # model has now shown it to be wrong or its code can't be found.
+            kept = f.follow and f.ticked and f.verified and f.follow != "unclear"
+            f.ticked = bool(kept) or (f.ticks_itself and not f.declined)
 
     def gaps(self) -> list[str]:
         """What keeps this review from saying that no problems were found."""

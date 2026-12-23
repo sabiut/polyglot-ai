@@ -1735,3 +1735,47 @@ def test_deferred_requirement_needs_explicit_resolution_after_resume(recheck):
     _apply(state, verdict="approve", requirements=[dict(REQUIREMENTS[1], status="met")])
     assert state.ledger["F2"].status == "fixed"
     assert decide_after_review(state) == ("done", Stop.APPROVED)
+
+
+def test_a_long_requirement_note_is_kept_or_visibly_cut():
+    def note(text):
+        rows = [dict(REQUIREMENTS[1], status="met", note=text)]
+        reply = {"verdict": "approve", "summary": "", "findings": [], "requirements": rows}
+        return parse_review(json.dumps(reply)).requirements[0]["note"]
+
+    assert note("word " * 300) == ("word " * 300).strip()
+    assert note("word " * 900).endswith("word … (shortened)")
+
+
+@pytest.mark.parametrize(
+    "title, repeat", [("Inspect .env.example locally", True), ("No DB_PORT", False)]
+)
+def test_the_apps_template_finding_replaces_only_the_same_one(title, repeat):
+    from polyglot_ai.core.review.loop import (
+        apply_security,
+        close_settled_templates,
+        drop_template_repeats,
+    )
+
+    state = _state()
+    _apply(state, findings=[dict(_finding(), file=".env.example", title=title, severity="info")])
+    row = dict(_finding(), file=".env.example", severity="high", key="template:.env.example:one")
+    assert apply_security(state, [row], None)
+    drop_template_repeats(state)
+    assert (state.ledger["F1"].status == "withdrawn") == repeat
+    close_settled_templates(state, {".env.example": ("one", "")})
+    assert state.ledger["F2"].status == "open"
+    close_settled_templates(state, {".env.example": ("two", "")})
+    assert state.ledger["F2"].status == "fixed"
+
+
+@pytest.mark.parametrize("severity, found", [("high", "none found"), ("critical", "1 found")])
+def test_an_unrecognised_template_value_isnt_counted_as_a_secret(severity, found):
+    from polyglot_ai.core.review import loop_security
+    from polyglot_ai.core.review.loop import apply_security
+
+    state = _state()
+    row = dict(_finding(), file=".env.example", severity=severity, key="template:.env.example:one")
+    apply_security(state, [row], None)
+    state.security = {"files": 1}
+    assert f"Secrets: {found} in 1 changed file" in loop_security.section(state)

@@ -1,6 +1,6 @@
 # Design: PR Review (two models review someone else's pull request)
 
-**Status:** phase 1 is built. Phases 2 to 4 are proposed. The
+**Status:** phases 1 and 2 are built. Phases 3 and 4 are proposed. The
 [chat guide](../../wiki/Chat.md#reviewing-a-pull-request) describes the controls.
 
 The app has two ways to work on code. This adds a third, with its own
@@ -427,6 +427,38 @@ into it. The new module imports the few widgets it shares, as
 
 Phase 1 is built in this order, each usable by the next: snapshot and `gh`
 calls, reviewer and quote check, security check, challenger, then the report.
+
+### How phase 2 works
+
+`followup.py` holds the rules.
+
+- **Compared by file, without the old commit.** Each review keeps a keyed
+  fingerprint of what the pull request does to each file (both blobs and modes).
+  A force push can remove the old commit, and a moved target changes only the
+  files it touches.
+- **Not read again** means: the same fingerprint, sent or opened in full last
+  time, and no greater depth now. With nothing new, everything is read again.
+- **"Fixed" needs proof.** Either an exact quote from a file that changed since,
+  or the finding's own code being gone and not moved to another file. The app
+  can't tell whether a quoted line is new in that file, so a quote also needs the
+  second model's agreement, and so does anything from medium up (all at deep).
+  At quick depth only code that is gone counts. Otherwise it is
+  "can't tell", its old verdict is dropped and the second model checks it as new.
+- **Measured from when it was last seen.** Each finding notes the revision it was
+  last true in, and its quote there. One that can't be told keeps that mark, so
+  a later review can still see the fix.
+- **A quote of the problem itself is no proof** while that code is still there.
+- **A rejection only lasts while nothing changed.** What refuted it can be in any
+  file.
+- **Open findings** are looked up again and follow their line. A confirmation
+  is kept only while the file is the same.
+- **Secrets** are settled by the scan, which always covers everything. It is "can't
+  tell" if the file couldn't be scanned, or the merge base moved: the scan reports
+  only what the target doesn't have.
+- **A new finding is taken as an old one** only with a like title in the same
+  place, and once. The same line alone isn't enough, nor is the same title about
+  other code.
+- A security review that didn't finish last time covers everything this time.
 
 ## 14. Tests
 

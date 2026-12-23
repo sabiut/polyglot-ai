@@ -552,6 +552,26 @@ class Database:
         )
         return row["state"] if row else None
 
+    async def pr_reviews_of(self, repository: str, number: int) -> list[str]:
+        """The latest reviews of one pull request as JSON, the newest first."""
+        rows = await self.fetchall(
+            "SELECT state FROM pr_reviews WHERE repository = ? COLLATE NOCASE AND number = ?"
+            " ORDER BY created_at DESC, rowid DESC LIMIT 20",
+            (repository, number),
+        )
+        return [row["state"] for row in rows]
+
+    async def list_pr_reviews(self, limit: int = 10) -> list[dict]:
+        """The latest review of each pull request, the newest first."""
+        return await self.fetchall(
+            "SELECT conversation_id, repository, number, state, created_at, times FROM ("
+            " SELECT *, rowid AS at, COUNT(*) OVER same AS times, ROW_NUMBER() OVER"
+            " (PARTITION BY lower(repository), number ORDER BY created_at DESC, rowid DESC) AS place"
+            " FROM pr_reviews WINDOW same AS (PARTITION BY lower(repository), number)"
+            ") WHERE place = 1 ORDER BY created_at DESC, at DESC LIMIT ?",
+            (limit,),
+        )
+
     async def set_pr_review(
         self, review_id: str, conv_id: int, repository: str, number: int, head: str, state: str
     ) -> None:

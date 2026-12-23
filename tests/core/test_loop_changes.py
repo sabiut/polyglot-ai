@@ -814,6 +814,44 @@ def test_ambiguous_template_needs_inspection(bad):
     assert env_template.validate(bad).startswith(env_template.CHECK)
 
 
+@pytest.mark.parametrize(
+    "row, status",
+    [
+        ("DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1", "PASSED"),
+        ("ALLOWED_HOSTS=localhost, .localhost,[::1],backend:8000", "PASSED"),
+        ("CORS_ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:5173", "PASSED"),
+        ("ALLOWED_HOSTS=localhost,shop.example.com", "NOTED"),
+        ("APP_NAME=Task board", "NOTED"),
+        ("LOG_LEVEL=info", "NOTED"),
+        # Any of these could be a secret, whatever the setting is called.
+        ("API_KEY=abc", "CHECK"),
+        ("DATABASE_URL=postgres://me:hunter2@db/shop", "CHECK"),
+        ("CORS_ALLOWED_ORIGINS=http://me:hunter2@localhost", "CHECK"),
+        ("DSN=host=db password=hunter2", "CHECK"),
+        ("SENTRY=9f86d081884c7d65", "CHECK"),
+        ("THING=correcthorsebatterystaple", "CHECK"),
+        ("DB_PW=hunter2", "CHECK"),
+        ("ADMIN=hunter2", "CHECK"),
+        ("SMTP_LOGIN=me:hunter2", "CHECK"),
+        ("PIN=4821", "CHECK"),
+        ("MNEMONIC=legal winner thank year", "CHECK"),
+        ("SIGNING=xK9#mP2$vL5!qR", "CHECK"),
+        ("DATABASE_URL=mysql://db/shop?user=me&p=hunter2", "CHECK"),
+        ("HOOK=https://h.io/T01/xK9mPq2", "CHECK"),
+        ("APP=x # old one hunter2", "CHECK"),
+    ],
+)
+def test_an_unknown_setting_is_named_and_only_holds_up_if_it_could_be_secret(row, status):
+    from polyglot_ai.core.review import env_template
+
+    summary = env_template.validate(row.encode())
+    key, value = row.split("=", 1)
+    assert summary.startswith(getattr(env_template, status))
+    assert env_template.clean(summary) == (status == "PASSED")
+    assert (key in summary) == (status != "PASSED") and value not in summary
+    assert not env_template.has_credential(summary) or status == "CHECK"
+
+
 @pytest.mark.asyncio
 async def test_unsafe_hidden_template_path_requires_inspection_without_following(repo, tmp_path):
     tracker = await _tracker(repo, tmp_path)
@@ -845,3 +883,11 @@ async def test_template_link_retarget_changes_private_risk_identity(repo, tmp_pa
     assert old.templates[link.name][0] != new.templates[link.name][0]
     assert "private-b" not in new.render(2000)
     assert "needs inspection" in new.render(2000)
+
+
+@pytest.mark.parametrize("line", ["c2VjcmV0c2F1Y2U=", "c2VjcmV0c2F1Yw==", "MIIabcDEF12xyzQ=="])
+def test_a_line_of_a_wrapped_key_isnt_shown_as_a_setting(line):
+    from polyglot_ai.core.review import env_template
+
+    summary = env_template.validate(f"PORT=8000\n{line}\n".encode())
+    assert summary.startswith(env_template.CHECK) and line.rstrip("=") not in summary

@@ -1246,7 +1246,7 @@ The builder gets a plan based on your request. The loop updates it from changed 
 
 The report lists security verification, independent review and merge readiness separately. A retry keeps the previous 32 outcomes for that command in order. Earlier reviewer assessments can refer to a failed attempt. A passing retry alone cannot establish that a flaky test is reliable.
 
-For changes to `.env.example`, `.env.sample` and `.env.template`, including inside hidden folders such as `.devcontainer/`, Polyglot checks common placeholders and a limited set of ordinary settings locally. The review receives counts and a result. Unknown values, suspected credentials, duplicate entries and malformed files require inspection. Inspect them locally and keep credentials out of chat. Ordinary `.env` files remain private and the loop still excludes withheld files from automatic commits.
+For changes to `.env.example`, `.env.sample` and `.env.template`, including inside hidden folders such as `.devcontainer/`, Polyglot checks common placeholders and a limited set of ordinary settings locally. The review receives counts and a result. The result also names the settings it doesn't recognise, without their values. If a value could be a secret (its name says so, or it is anything but a plain word, number or address), or the file has suspected credentials, duplicate entries or lines it can't read, the loop pauses for you. Local addresses such as `ALLOWED_HOSTS=localhost,127.0.0.1` are fine. Any other unrecognised setting is only named in the report, and security verification is then marked *Limited*. Inspect them locally and keep credentials out of chat. Ordinary `.env` files remain private and the loop still excludes withheld files from automatic commits.
 
 The report separates the reviewer's verdict from observed checks. Each level describes the evidence available for the reviewed files.
 
@@ -1325,6 +1325,8 @@ Reopen the original conversation and project to continue after a restart. A loop
 /pr 142
 /pr https://github.com/company/backend/pull/142
 /pr 142 --depth deep
+/pr 142 again
+/pr reviews
 ```
 
 The app fetches the pull request into a private copy, away from your project. You can go on editing your own files meanwhile. When the review ends, the copy is deleted.
@@ -1359,6 +1361,16 @@ New secrets are looked for at every depth.
 - **Coverage** says how many changed files were sent and how many were opened. A shortened file read counts as partial unless the reviewer received the full file or its complete diff elsewhere. Earlier saved reviews with uncertain coverage need rechecking. Coverage cannot tell you what a model paid attention to.
 - **Look at these lines yourself** names new lines where the app hid text that looks like a secret but may be code. The models didn't see that text, so check it on GitHub.
 - **Out of date** appears when the pull request has new commits, or was updated from its target branch. Use **Review again**.
+
+### Reviewing it again
+
+When the author has pushed changes, click **Review again** or type `/pr 142 again`. The new review builds on your last finished one:
+
+- **What became of each finding.** *Still open*, *fixed* or *can't tell*. The author saying so isn't enough for *fixed*: the app must find the quoted code in a file that changed since, or see that the problem code is gone. The second model must agree too, except for a low finding whose code is gone (at Deep it always must). Quick has no second model, so there only a finding whose code is gone counts as fixed. Anything else is *can't tell* and stays in the report.
+- **Only what changed is read again.** Files that are the same as last time are skipped, if they were read then. Everything is read again when you choose a greater depth, or when nothing has changed.
+- **Your choices are kept.** What you ticked, left out or reworded stays that way while the finding is open. Copied text says *still open*.
+
+`/pr 142` without `again` starts afresh. `/pr reviews` lists the ten pull requests you reviewed last, with a button that opens the latest review of each. Earlier ones are in the conversation list. Deleting a conversation deletes its review.
 
 ### What it doesn't do
 
