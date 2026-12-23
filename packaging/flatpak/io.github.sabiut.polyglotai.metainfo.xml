@@ -29,6 +29,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.53" date="2026-12-23">
+      <description>
+        <p>Edits by the AI keep a file's encoding and line endings, and are
+        refused if they would damage the text or break a working Python
+        file. Python files in more encodings are read correctly.</p>
+        <p>When the two models disagree, the report shows the original
+        problem and both arguments, and the builder gets the reviewer's
+        latest explanation. Chat messages keep repeated spaces and tabs.</p>
+        <p>Data from Codex Desktop, the app's old name, now moves over on
+        the first start. If it can't be moved, the app says so and leaves
+        it where it is.</p>
+      </description>
+    </release>
     <release version="0.18.52" date="2026-12-23">
       <description>
         <p>Gemini and Claude sign-ins no longer disappear when the check at
