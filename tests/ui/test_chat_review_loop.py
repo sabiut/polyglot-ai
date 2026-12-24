@@ -9859,7 +9859,8 @@ async def test_a_background_fetch_doesnt_pause_a_local_commit(qtbot, project, mo
     panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
     other = project.parent / "teammate"
     _git(project.parent, "clone", "-q", str(project.parent / "remote.git"), str(other))
-    _git(other, "commit", "--allow-empty", "-qm", "theirs")
+    identity = ("-c", "user.name=Teammate", "-c", "user.email=teammate@example.com")
+    _git(other, *identity, "commit", "--allow-empty", "-qm", "theirs")
     _git(other, "push", "-q")
     _git(project, "fetch", "-q")
     _buttons(panel)["Commit"].click()
