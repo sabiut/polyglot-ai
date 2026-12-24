@@ -121,6 +121,12 @@ def _second(review: PrReview, name: str) -> str:
 
 def _security(review: PrReview) -> str:
     record = review.security
+    if (
+        review.state == State.READY
+        and not review.has_security_record()
+        and not (record.get("scan_error") or record.get("error"))
+    ):
+        return "Incomplete security evidence. Review again."
     if record.get("scan_error"):
         scan = f"secrets **not scanned**: {record['scan_error']}"
     else:
@@ -179,6 +185,8 @@ def report(review: PrReview, reviewer: str, challenger: str) -> str:
         lines.append(f"**Suggested: {suggestion.lower()}**" + (f" · {why}" if why else ""))
     elif review.state == State.READY:
         lines.append(f"**No suggestion.** {why}")
+    if suggestion and review.state == State.READY and (problems := review.evidence_problems()):
+        lines.append(" ".join(problems))
     if review.follows:
         then, changed = review.follows["head"][:7], review.follows["changed"]
         lines.append(

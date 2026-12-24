@@ -15,11 +15,16 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
-from dataclasses import asdict, dataclass
+import uuid
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+
+from . import ssh_trust
 
 _TIMEOUT = 60
 _NETWORK_TIMEOUT = 180
@@ -34,7 +39,7 @@ ROUTES = (COMMIT, COMMIT_PUSH, COMMIT_PR, PUSH_PR, BRANCH_PR)
 #: Routes that open (or add to) a pull request.
 PR_ROUTES = frozenset({COMMIT_PR, PUSH_PR, BRANCH_PR})
 #: How a project takes changes on its default branch.
-SOLO, TEAM = "solo", "team"
+SOLO, TEAM, FORK = "solo", "team", "fork"
 
 
 class ShipError(Exception):
@@ -52,14 +57,14 @@ def _env() -> dict:
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"}
 
 
-def _run(args, root, *, timeout=_TIMEOUT, stdin: bytes | None = None):
+def _run(args, root, *, timeout=_TIMEOUT, stdin: bytes | None = None, env=None):
     return subprocess.run(
         args,
         cwd=root,
         input=stdin,
         capture_output=True,
         timeout=timeout,
-        env=_env(),
+        env=env if env is not None else _env(),
     )
 
 
@@ -91,6 +96,26 @@ class GitFacts:
     git_dir: str = ""
     # Detect changes to fetch and push destinations without retaining credentials.
     remote_id: str = ""
+    #: The same without SSH settings, as 0.18.56 saved it for "Fix these" loops.
+    legacy_remote_id: str = ""
+    # Bind offline commits to the exact Git URLs, including fork upstream.
+    # Derived metadata. remote_id and target_id already cover these inputs.
+    raw_destination_id: str = field(default="", compare=False)
+    ssh_endpoints: tuple[str, ...] = field(default=(), compare=False)
+    default_known: bool = False
+    fork: bool = False
+    target_url: str = ""
+    target_id: str = ""
+    push_problem: str = ""
+    ssh_request: ssh_trust.Request | None = field(default=None, repr=False)
+    # Private hashes for the three independently selected Git transports.
+    fetch_binding: str = ""
+    push_binding: str = ""
+    upstream_binding: str = ""
+
+    @property
+    def bindings(self) -> tuple[str, str, str]:
+        return self.fetch_binding, self.push_binding, self.upstream_binding
 
     @property
     def on_default(self) -> bool:
@@ -99,14 +124,479 @@ class GitFacts:
 
 def _safe_url(url: str) -> str:
     """``url`` without a user name, password or token."""
+    if re.search(r"[?#\x00-\x1f\x7f]", url):
+        return ""
     url = url.strip()
-    match = re.match(r"^([a-z+]+://)(?:[^@/]*@)?(.*)$", url)
+    match = re.match(r"^([a-zA-Z+.-]+://)(?:[^/]*@)?(.*)$", url)
     if match:
         return match.group(1) + match.group(2)
     return re.sub(r"^[^@/:]+@", "", url)  # git@host:owner/repo
 
 
-def read_facts(root) -> GitFacts:
+#: Hosts that take SSH under another name than their website.
+_SSH_HOSTS = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
+_SITES = frozenset({"github.com", "gitlab.com", "bitbucket.org", "codeberg.org"})
+
+
+SSH_UNREAD = "Couldn't read the SSH settings for this remote. Try again."
+
+
+SSH_CUSTOM = (
+    "Cannot verify Git’s custom SSH command. Use OpenSSH with common options "
+    "such as -i, -p or -F with a full path."
+)
+SSH_TRUST = "Review and trust the custom SSH configuration in Repository policy before continuing."
+SSH_CONFIG = "Cannot verify the SSH configuration. Use regular files and one literal absolute path per Include."
+SSH_PROGRAM = (
+    "Couldn't find OpenSSH in a standard system folder, so publishing over SSH is paused. "
+    "Local commits and HTTPS remotes still work."
+)
+SSH_PROBLEMS = (SSH_UNREAD, SSH_CUSTOM, SSH_TRUST, SSH_CONFIG, SSH_PROGRAM)
+
+
+def ssh_problem(facts) -> str:
+    """Why the destination can't be compared: unread SSH settings aren't a changed remote."""
+    return facts.push_problem if facts and facts.push_problem in SSH_PROBLEMS else ""
+
+
+def _ssh_host(
+    host: str, user: str, port: str, program: str = "", config: str = ""
+) -> tuple[str, str, str] | None:
+    """The effective destination, without opening an SSH connection. None if ssh can't say."""
+    # The caller already resolved the configured name. Recheck that exact
+    # installation, without treating a Cellar/store path as user input.
+    ssh = _resolved_ssh(program) if program else _trusted_ssh()
+    if program and ssh != program:
+        return None
+    if not ssh or not re.fullmatch(r"[A-Za-z0-9][\w.-]*", host):
+        return None
+    args = [ssh, "-G"]
+    if config:
+        args.extend(["-F", config])
+    if user:
+        args.extend(["-l", user])
+    if port:
+        args.extend(["-p", port])
+    try:
+        result = subprocess.run(
+            [*args, host], capture_output=True, stdin=subprocess.DEVNULL, timeout=5, env=_env()
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    fields = dict(re.findall(r"(?m)^(hostname|user|port) (\S+)", _text(result.stdout)))
+    if result.returncode or "hostname" not in fields:
+        return None
+    return fields["hostname"].lower(), fields.get("user", user), fields.get("port", port)
+
+
+# Where OpenSSH is installed. Another program called ssh could be a wrapper.
+_SSH_FOLDERS = frozenset(
+    {
+        "/bin",
+        "/usr/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+        "/run/current-system/sw/bin",
+        "c:/windows/system32/openssh",
+        "c:/windows/sysnative/openssh",
+        "c:/program files/git/usr/bin",
+    }
+)
+# Where a link in one of those folders, or on PATH, leads for Homebrew and Nix.
+_SSH_INSTALL = re.compile(
+    r"(?:(?:/opt/homebrew|/usr/local|/home/linuxbrew/\.linuxbrew)/Cellar/openssh/[^/]+"
+    r"|/nix/store/[0-9a-z]{32}-openssh-[^/]+)/bin/ssh"
+)
+# Options that can't change which server, login or port a connection reaches.
+_SSH_FLAGS = frozenset("46AaCknqTvx")
+_SSH_OPTIONS = frozenset(
+    """addkeystoagent addressfamily batchmode ciphers compression connectionattempts
+    connecttimeout forwardagent hostkeyalgorithms identitiesonly identityagent identityfile
+    ipqos kexalgorithms loglevel macs passwordauthentication preferredauthentications
+    pubkeyacceptedalgorithms pubkeyacceptedkeytypes pubkeyauthentication serveralivecountmax
+    serveraliveinterval stricthostkeychecking tcpkeepalive userknownhostsfile""".split()
+)
+
+
+@dataclass(frozen=True)
+class _SshCommand:
+    program: str = ""  # empty for the ssh on PATH
+    config: str = ""
+    port: str = ""
+    options: tuple[str, ...] = field(default=(), repr=False)
+
+
+def _ssh_program(word: str) -> str | None:
+    """Only accept native OpenSSH names and absolute installation paths."""
+    if os.name == "nt":
+        path = word.replace("\\", "/")
+        if path.lower() == "ssh":
+            return ""
+        if path.lower() == "ssh.exe":
+            found = shutil.which(word)
+            default = shutil.which("ssh")
+            try:
+                if found and default and os.path.samefile(found, default):
+                    return ""
+            except OSError:
+                pass
+            return None
+        path = re.sub(r"^/([A-Za-z])/", r"\1:/", path)
+        folder, _, name = path.rpartition("/")
+        if not re.match(r"^[a-zA-Z]:/", path) or name.lower() != "ssh.exe":
+            return None
+        folder = folder.lower()
+    else:
+        if word == "ssh":
+            return ""
+        path = word
+        folder, _, name = path.rpartition("/")
+        if not path.startswith("/") or name != "ssh":
+            return None
+    if folder in _SSH_FOLDERS:
+        return path
+    return None
+
+
+def _trusted_ssh(program: str = "") -> str | None:
+    """The real OpenSSH executable to run: only ever one in a standard installation.
+
+    The ssh on PATH can be a link from anywhere, because the program it leads to
+    is what gets checked, and what runs.
+    """
+    candidate = program or shutil.which("ssh")
+    if not candidate or not os.path.isabs(candidate):
+        return None
+    if program and not _ssh_program(candidate):
+        return None
+    return _resolved_ssh(candidate)
+
+
+def _resolved_ssh(candidate: str) -> str | None:
+    """Validate the final executable, including package-manager installations."""
+    try:
+        path = Path(candidate).resolve(strict=True)
+        if (
+            path.is_file()
+            and os.access(path, os.X_OK)
+            and (_ssh_program(str(path)) or (os.name != "nt" and _SSH_INSTALL.fullmatch(str(path))))
+        ):
+            return path.as_posix()
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _ssh_command(command: str) -> _SshCommand | None:
+    """What an OpenSSH command line changes about the destination, None if it can't be told.
+
+    Git hands it to a shell, so anything a shell would work out is left alone.
+    """
+    if re.search(r"[$`;|&<>()*?\[\]{}#!\r\n]", command):
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    program = _ssh_program(words[0]) if words else None
+    if program is None:
+        return None
+    config = port = ""
+    options = []
+    rest = iter(words[1:])
+    for word in rest:
+        if not re.match(r"-[A-Za-z0-9]", word):
+            return None
+        kind, value = word[1], word[2:]
+        if kind not in "iFpo":
+            if set(word[1:]) <= _SSH_FLAGS:
+                options.append(word)
+                continue
+            return None
+        value = value or next(rest, "")
+        if not value:
+            return None
+        if kind == "o":
+            match = re.fullmatch(r"\s*(\w+)\s*[=\s]\s*(\S.*)", value)
+            if not match:
+                return None
+            original = value
+            name, value = match[1].lower(), match[2].strip()
+            if name == "port":
+                kind = "p"
+            elif name in _SSH_OPTIONS or (name, value.lower()) in (
+                ("controlmaster", "no"),
+                ("controlpath", "none"),
+            ):
+                options.extend(["-o", original])
+                continue
+            else:
+                return None
+        if kind == "p":
+            if port or not re.fullmatch(r"[0-9]{1,5}", value) or not 0 < int(value) <= 65535:
+                return None
+            port = value
+        elif kind == "F":
+            # A relative file could come with the repository.
+            if config or not (value == "none" or ssh_trust.absolute(value)):
+                return None
+            config = value
+        elif kind == "i":
+            options.extend(["-i", value])
+    return _SshCommand(program, config, port, tuple(options))
+
+
+def _git_ssh(git, root) -> _SshCommand | None:
+    """The OpenSSH command Git connects with, None for unsupported.
+
+    Never execute a configured wrapper to discover its settings.
+    """
+
+    def setting(name, variable, fallback):
+        if variable in os.environ:
+            return os.environ[variable]
+        result = _run([git, "config", "--null", "--get", name], root)
+        if result.returncode == 1:
+            return fallback
+        if result.returncode or not result.stdout.endswith(b"\0"):
+            return None
+        return os.fsdecode(result.stdout[:-1])
+
+    variant = setting("ssh.variant", "GIT_SSH_VARIANT", "auto")
+    if not variant or variant.lower() not in ("auto", "ssh"):
+        return None
+    command = setting("core.sshCommand", "GIT_SSH_COMMAND", "")
+    if command is None:
+        return None
+    if command:
+        return _ssh_command(command)
+    if "GIT_SSH_COMMAND" in os.environ:
+        return None
+    # GIT_SSH specifies an executable, never a command with arguments.
+    program = _ssh_program(os.environ.get("GIT_SSH", "ssh"))
+    return None if program is None else _SshCommand(program)
+
+
+@contextmanager
+def _verified_ssh(git_dir, command):
+    """Keep one validated executable and private config tree alive through Git exit."""
+    if command is None:
+        raise ShipError(SSH_CUSTOM)
+    program = _trusted_ssh(command.program)
+    if not program:
+        raise ShipError(SSH_PROGRAM)
+    config = command.config
+    snapshot = None
+    if config and config not in ("none", os.devnull):
+        try:
+            snapshot = ssh_trust.snapshot(git_dir, config)
+        except OSError as exc:
+            raise ShipError(SSH_UNREAD) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise ShipError(SSH_CONFIG) from exc
+    request = snapshot.request if snapshot else None
+    if request and not ssh_trust.trusted(request):
+        yield None, request, ""
+        return
+    stat = Path(program).stat()
+    identity = (
+        program,
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        command.options,
+        command.port,
+        config,
+        request.digest if request else "",
+    )
+    digest = hashlib.sha256(os.fsencode(json.dumps(identity))).hexdigest()
+    with snapshot.materialize() if snapshot else nullcontext(config) as pinned:
+        yield replace(command, program=program, config=pinned), request, digest
+
+
+def _binding(key, identity):
+    return hashlib.sha256(os.fsencode(json.dumps([key, identity]))).hexdigest()
+
+
+def _resolve_endpoint(command, host, user, port):
+    if command.port and port and port != command.port:
+        raise ShipError(SSH_CUSTOM)
+    options = {"program": command.program}
+    if command.config:
+        options["config"] = command.config
+    return _ssh_host(host, user, command.port or port, **options)
+
+
+def _resets_urls(root) -> bool:
+    """Since Git 2.46 an empty value clears the URLs a remote already has."""
+    found = re.match(r"git version (\d+)\.(\d+)", _git(root, "version"))
+    return bool(found) and (int(found[1]), int(found[2])) >= (2, 46)
+
+
+def _pin_remote(env, remote, url, *, push_token=None):
+    """Give only this Git process a remote bound to the already expanded URL.
+
+    A unique rewrite token prevents Git applying insteadOf a second time to
+    the verified URL. Explicit pushurl also prevents pushInsteadOf redirects.
+    Keep the URL out of argv and the repository's configuration.
+
+    For named pushes the caller sets pushurl with Git's final -c overrides.
+    """
+    alias = remote if push_token else "polyglot-" + uuid.uuid4().hex
+    token = push_token or alias + ":"
+    values = []
+    if not push_token:
+        values = [
+            (f"remote.{alias}.url", token),
+            (f"remote.{alias}.pushurl", token),
+            (f"remote.{alias}.fetch", f"+refs/heads/*:refs/remotes/{remote}/*"),
+        ]
+    values.append((f"url.{url}.insteadOf", token))
+    count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    for key, value in values:
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = value
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    return alias
+
+
+@contextmanager
+def network_env(root, remote, *, push, expected, push_token=None):
+    """Recheck the selected transport and override live Git SSH settings for this call.
+
+    Only named pushes supply a rewrite token for the command-line override.
+    """
+    url = _git(root, "remote", "get-url", *(["--push", "--all"] if push else []), remote)
+    if not url or len(url.splitlines()) != 1:
+        raise ShipError("Cannot verify a single Git destination.")
+    if not expected:
+        expected = read_facts(root, fork=remote == "upstream")
+    if expected.push_problem:
+        raise ShipError(expected.push_problem)
+    if remote == "upstream" and expected.fork and not push:
+        binding = expected.upstream_binding
+    elif remote == expected.remote:
+        binding = expected.push_binding if push else expected.fetch_binding
+    else:
+        raise ShipError("Remote changed. Refresh the destination.")
+    git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+    if str(Path(git_dir).resolve()) != expected.git_dir:
+        raise ShipError("Git checkout changed. Refresh the destination.")
+    env = _env()
+    # Never let a non-SSH operation fall back to a live SSH command.
+    env["GIT_SSH_COMMAND"] = "false"
+    env["GIT_SSH_VARIANT"] = "ssh"
+    env.pop("GIT_SSH", None)
+    keys = {}
+    _transport(url, keys, lambda *_: None)
+    if not keys:
+        if binding != _binding(url, ""):
+            raise ShipError("Remote changed. Refresh the destination.")
+        yield env, _pin_remote(env, remote, url, push_token=push_token)
+        return
+    command = _git_ssh(shutil.which("git"), root)
+    with _verified_ssh(git_dir, command) as (pinned, request, identity):
+        if not pinned or request != expected.ssh_request:
+            raise ShipError(SSH_TRUST)
+        resolved = {}
+        _, key = _transport(url, resolved, lambda *args: _resolve_endpoint(pinned, *args))
+        endpoint = next(iter(resolved.values()))
+        if not endpoint or binding != _binding(key, identity):
+            raise ShipError("SSH destination changed. Refresh and confirm again.")
+        host, user, port = endpoint
+        args = [pinned.program, *pinned.options]
+        if pinned.config:
+            args.extend(["-F", pinned.config])
+        args.extend(["-o", "HostName=" + host])
+        if user:
+            args.extend(["-l", user])
+        if port:
+            args.extend(["-p", port])
+        env["GIT_SSH_COMMAND"] = shlex.join(args)
+        yield env, _pin_remote(env, remote, url, push_token=push_token)
+
+
+def _transport(raw: str, resolved: dict, resolve=None) -> tuple[str, str]:
+    """Return a sanitized site URL and a private transport identity for hashing.
+
+    Share lookups only within one Git snapshot. Included SSH configuration files
+    can change without touching ~/.ssh/config.
+    """
+    url = _safe_url(raw)
+    # Git accepts both legacy spellings for SSH transport.
+    url = re.sub(r"^(?:git\+ssh|ssh\+git)://", "ssh://", url)
+    match = re.match(r"^(ssh://)([^/:]+)(:\d+)?(/.*)$", url)
+    if not match and ("://" in url or re.match(r"^[A-Za-z]:[/\\]", url)):
+        return url, raw
+    match = match or re.match(r"^()([^/:]+)()(:.*)$", url)
+    if not match:
+        return url, raw
+    host = match[2]
+    login = re.match(r"^(?:(?:ssh|git\+ssh|ssh\+git)://)?([\w.-]+)@", raw)
+    key = host, login[1] if login else "", (match[3] or "").lstrip(":")
+    if key not in resolved:
+        resolved[key] = (resolve or _ssh_host)(*key)
+    endpoint = resolved[key] or key
+    real = _SSH_HOSTS.get(endpoint[0], endpoint[0])
+    # Preserve a self-hosted web name even if the SSH address is internal.
+    if real != host and (
+        real in _SITES or ("." not in host and re.fullmatch(r"[\w-]+(?:\.[\w-]+)*\.[a-z]+", real))
+    ):
+        url = match[1] + real + match[4]
+    return url, json.dumps([raw, *endpoint])
+
+
+def _site_url(url: str) -> str:
+    return _transport(url, {})[0]
+
+
+def repository(url: str) -> str:
+    """Web identity for a Git transport URL. Keep the original URL for Git and fingerprints."""
+    from urllib.parse import urlsplit
+
+    value = _safe_url(url or "")
+    if "://" in value:
+        try:
+            parts = urlsplit(value)
+            if (
+                parts.scheme not in ("ssh", "http", "https")
+                or not parts.hostname
+                or parts.query
+                or parts.fragment
+                or parts.port == 0
+            ):
+                return ""
+            # A transport port is not a namespace. Never guess a different web endpoint.
+            if parts.scheme != "ssh" and parts.port not in (
+                None,
+                443 if parts.scheme == "https" else 80,
+            ):
+                return ""
+            value = parts.hostname + parts.path
+        except ValueError:
+            return ""
+    else:
+        # Only scp syntax identifies a host here. Bare paths are local Git remotes.
+        if not re.match(r"^[^/:]+:", value) or re.match(r"^[A-Za-z]:[/\\]", value):
+            return ""
+        value = value.replace(":", "/", 1)
+    return repository_identity(value.rstrip("/").removesuffix(".git"))
+
+
+def repository_identity(value: str) -> str:
+    """Validate a stored web identity separately from Git transport parsing."""
+    if not re.fullmatch(r"[a-zA-Z0-9][\w.-]*/(?:[\w.-]+/)+[\w.-]+", value) or any(
+        x in (".", "..") for x in value.split("/")
+    ):
+        return ""
+    host, path = value.split("/", 1)
+    return host.lower() + "/" + path
+
+
+def read_facts(root, *, fork=False) -> GitFacts:
     """The repository's branch, remote and state, as seen from ``root``."""
     git = shutil.which("git")
     root = Path(root)
@@ -131,27 +621,82 @@ def read_facts(root) -> GitFacts:
     busy = next((what for name, what in marks if (Path(git_dir) / name).exists()), "")
     branch = out("symbolic-ref", "--quiet", "--short", "HEAD")
     remotes = (out("remote") or "").split()
-    remote = None
-    if branch:
-        remote = out("config", "--get", f"branch.{branch}.remote")
-        if remote == ".":
-            remote = None
+    preferred = (out("config", "--get", f"branch.{branch}.pushRemote") if branch else None) or out(
+        "config", "--get", "remote.pushDefault"
+    )
+    tracked = out("config", "--get", f"branch.{branch}.remote") if branch else None
+    remote = preferred or ("origin" if fork else tracked)
+    problem = ""
     if remote not in remotes:
-        remote = "origin" if "origin" in remotes else (remotes[0] if remotes else None)
-    remote_url = remote_id = ""
+        if preferred or fork or (tracked and tracked != "."):
+            problem = "The configured push remote is unavailable. Check Git remote settings."
+            remote = None
+        else:
+            remote = (
+                "origin" if "origin" in remotes else (remotes[0] if len(remotes) == 1 else None)
+            )
+            if remotes and not remote:
+                problem = "Choose a Git push remote before publishing."
+    target = (out("remote", "get-url", "upstream") or "") if fork else ""
+    if fork and (not target or remote == "upstream"):
+        problem = "Fork mode requires a separate push remote and an upstream remote."
+    resolved = {}
+    config_problem = ""
+    request = None
+    identity = ""
+    command = None
+
+    def resolve(host, user, port):
+        nonlocal command, config_problem, request, identity
+        if config_problem:
+            return None
+        try:
+            if command is None:
+                command = _git_ssh(git, root)
+            with _verified_ssh(git_dir, command) as (pinned, current, digest):
+                if not pinned:
+                    request = current
+                    config_problem = SSH_TRUST
+                    return None
+                if identity and identity != digest:
+                    config_problem = SSH_UNREAD
+                    return None
+                identity, request = digest, current
+                return _resolve_endpoint(pinned, host, user, port)
+        except ShipError as exc:
+            config_problem = str(exc)
+        except (OSError, RuntimeError, ValueError):
+            config_problem = SSH_UNREAD
+        return None
+
+    def transport(url):
+        safe, key = _transport(url, resolved, resolve)
+        return safe, key, _binding(key, identity if key != url else "")
+
+    fetch_binding = push_binding = upstream_binding = ""
+    remote_url = remote_id = legacy_id = ""
     if remote:
         fetch = out("remote", "get-url", remote)
         push_urls = out("remote", "get-url", "--push", "--all", remote)
         if not fetch or not push_urls or len(push_urls.splitlines()) != 1:
-            busy = busy or "an ambiguous remote configuration"
+            problem = "Cannot publish with missing or multiple push URLs. Choose one destination."
+            remote_id = hashlib.sha256(
+                os.fsencode((fetch or "") + "\0" + (push_urls or ""))
+            ).hexdigest()
         else:
-            remote_id = hashlib.sha256(os.fsencode(fetch + "\0" + push_urls)).hexdigest()
-            remote_url = _safe_url(push_urls)
+            legacy_id = hashlib.sha256(os.fsencode(fetch + "\0" + push_urls)).hexdigest()
+            _, fetch_id, fetch_binding = transport(fetch)
+            remote_url, push_id, push_binding = transport(push_urls)
+            remote_id = hashlib.sha256(os.fsencode(fetch_id + "\0" + push_id)).hexdigest()
+    target_url, target_key, upstream_binding = transport(target) if target else (remote_url, "", "")
+    if None in resolved.values():
+        problem = problem or config_problem or SSH_UNREAD
     default = None
     if remote:
         head = out("symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
         if head and head.startswith(remote + "/"):
             default = head[len(remote) + 1 :]
+    known = bool(default)
     if not default:
         for name in ("main", "master", "trunk", "develop"):
             if out("show-ref", "--verify", "--quiet", f"refs/heads/{name}") is not None:
@@ -175,6 +720,27 @@ def read_facts(root) -> GitFacts:
         remote=remote,
         remote_url=remote_url,
         remote_id=remote_id,
+        legacy_remote_id=legacy_id,
+        raw_destination_id=hashlib.sha256(os.fsencode(legacy_id + "\0" + target)).hexdigest()
+        if legacy_id
+        else "",
+        ssh_endpoints=tuple(
+            dict.fromkeys(
+                f"{host}:{port}" if port else host
+                for endpoint in resolved.values()
+                if endpoint
+                for host, _, port in [endpoint]
+            )
+        ),
+        default_known=known,
+        fork=fork,
+        target_url=target_url if target or not fork else "",
+        target_id=hashlib.sha256(os.fsencode(target_key)).hexdigest() if target else remote_id,
+        push_problem=problem,
+        ssh_request=request,
+        fetch_binding=fetch_binding,
+        push_binding=push_binding,
+        upstream_binding=upstream_binding,
         ahead=ahead,
         behind=behind,
         busy=busy,
@@ -182,9 +748,15 @@ def read_facts(root) -> GitFacts:
     )
 
 
-def verify_checkout(root, expected: GitFacts, branch: str, head: str) -> GitFacts:
+def verify_checkout(
+    root, expected: GitFacts, branch: str, head: str, *, local_only=False
+) -> GitFacts:
     """Recheck the local checkout and the destination the user confirmed."""
-    current = read_facts(root)
+    current = read_facts(root, fork=True) if expected.fork else read_facts(root)
+    # Only tolerate an already disclosed outage for a local commit. All
+    # checkout fields and raw transport fingerprints must still match.
+    if (unread := ssh_problem(current)) and not (local_only and ssh_problem(expected)):
+        raise ShipError(unread)
     if (
         not current.repo
         or current.busy
@@ -193,7 +765,15 @@ def verify_checkout(root, expected: GitFacts, branch: str, head: str) -> GitFact
         or current.head != head
         or current.default != expected.default
         or current.remote != expected.remote
+        or current.remote_url != expected.remote_url
+        or current.target_url != expected.target_url
         or current.remote_id != expected.remote_id
+        or current.target_id != expected.target_id
+        or current.ssh_request != expected.ssh_request
+        or current.fetch_binding != expected.fetch_binding
+        or current.push_binding != expected.push_binding
+        or current.upstream_binding != expected.upstream_binding
+        or current.push_problem != expected.push_problem
     ):
         raise ShipError(
             "The repository, branch, HEAD or remote changed. Review the current checkout before continuing."
@@ -245,16 +825,17 @@ def routes(facts: GitFacts, mode: str | None, pr: tuple[int, str] | None = None)
         )
     if not facts.branch:
         return [], "Git isn't on a branch (detached HEAD). Switch to a branch first."
-    if not facts.remote:
+    if not facts.remote or facts.push_problem:
+        return [COMMIT], ""
+    if mode in (TEAM, FORK) and (not facts.default_known or not facts.default):
         return [COMMIT], ""
     if not facts.on_default:
         if pr:
             return [PUSH_PR, COMMIT], ""
         if not facts.default:
-            # No branch to open a pull request against.
             return [COMMIT_PUSH, COMMIT], ""
-        return [COMMIT_PR, COMMIT], ""
-    if mode == TEAM:
+        return [COMMIT_PR, COMMIT_PUSH, COMMIT], ""
+    if mode in (TEAM, FORK):
         return [BRANCH_PR, COMMIT], ""
     if mode == SOLO:
         return [COMMIT_PUSH, COMMIT, BRANCH_PR], ""
@@ -385,18 +966,83 @@ def manifest_fingerprint(entry) -> list | None:
         return None
     if entry[1] in ("text", "binary or large"):
         return [entry[0], entry[2]]
+    if entry[1] == "template":
+        from . import env_template
+
+        if env_template.clean(entry[3]):
+            return [entry[0], entry[2], "template", "withheld"]
     if entry[1] in ("withheld", "template"):
         return [entry[0], "withheld"]
     return ["unreadable"]
 
 
+def _template_digest(data):
+    import hmac
+    from polyglot_ai.constants import DATA_DIR
+    from .loop_changes import fingerprint_key, TrackingError
+
+    try:
+        return hmac.new(fingerprint_key(DATA_DIR), data, "sha256").hexdigest()
+    except (TrackingError, OSError) as exc:
+        raise ShipError("Unable to verify the local template fingerprint.") from exc
+
+
+def inspect_template(root, name, expected):
+    """Read only a validated, reviewed template for local display. Never log the contents."""
+    import hmac
+    import stat
+
+    from polyglot_ai.core.file_safety import check_blocked_file
+    from . import env_template
+
+    error = ShipError("Template unavailable, changed or no longer safe. Review the files again.")
+    relative = Path(name)
+    if (
+        not expected
+        or len(expected) != 4
+        or not isinstance(expected[1], str)
+        or not expected[1].isascii()
+        or expected[2:] != ["template", "withheld"]
+        or not env_template.is_template(name)
+        or relative.anchor
+        or ".." in relative.parts
+        or any(check_blocked_file(p) or p.startswith(".") for p in relative.parts[:-1])
+    ):
+        raise error
+    path = Path(root)
+    for part in relative.parts:
+        path /= part
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            raise error
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o111 != expected[0]:
+        raise error
+    with path.open("rb") as stream:
+        data = stream.read(env_template.MAX_BYTES + 1)
+    if not env_template.clean(env_template.validate(data)) or not hmac.compare_digest(
+        _template_digest(data), expected[1]
+    ):
+        raise error
+    return data.decode("utf-8-sig")
+
+
+def _selected_template(entry):
+    return entry and len(entry) == 3 and entry[2] == "template"
+
+
+def _matches(root, name, expected):
+    if _selected_template(expected):
+        try:
+            inspect_template(root, name, [*expected, "withheld"])
+        except (OSError, ShipError):
+            return False
+        return True
+    return (fingerprint(root, name) or None) == (expected or None)
+
+
 def stale(root, approved: dict) -> list[str]:
     """Approved paths whose files changed since the review."""
-    return sorted(
-        name
-        for name, expected in approved.items()
-        if (fingerprint(root, name) or None) != (expected or None)
-    )
+    return sorted(name for name, expected in approved.items() if not _matches(root, name, expected))
 
 
 def withheld(approved: dict) -> list[str]:
@@ -411,17 +1057,27 @@ def withheld(approved: dict) -> list[str]:
 # ── Doing it ────────────────────────────────────────────────────────
 
 
-def _git(root, *args: str, stdin: bytes | None = None, timeout=_TIMEOUT) -> str:
+def _git(
+    root,
+    *args: str,
+    stdin: bytes | None = None,
+    timeout=_TIMEOUT,
+    env=None,
+    config: tuple[str, ...] = (),
+) -> str:
     git = shutil.which("git")
     if not git:
         raise ShipError("Git isn't installed.")
     command = next((a for a in args if not a.startswith("-")), "")
     try:
-        result = _run([git, *args], root, stdin=stdin, timeout=timeout)
+        overrides = [arg for setting in config for arg in ("-c", setting)]
+        result = _run([git, *overrides, *args], root, stdin=stdin, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as error:
         raise ShipError(f"git {command} took too long and was stopped.") from error
     if result.returncode:
         output = (_text(result.stderr) + "\n" + _text(result.stdout)).strip()
+        # Remote diagnostics can echo the full transport including signed parameters.
+        output = re.sub(r"(?i)[a-z][a-z0-9+.-]*://\S+", "[remote]", output)
         raise ShipError(f"git {command} failed.", output[-4000:])
     return _text(result.stdout)
 
@@ -430,17 +1086,39 @@ def _pathspec(paths) -> bytes:
     return b"\0".join(os.fsencode(p) for p in paths)
 
 
-def switch_branch(root, name: str, *, at: str = "") -> None:
+def switch_branch(root, name: str, *, at: str = "", destination: str = "") -> None:
     """A new branch at HEAD, taking the uncommitted changes with it."""
     if not valid_branch(root, name):
         raise ShipError(f"{name} isn't a valid branch name.")
     if name in local_branches(root):
         raise ShipError(f"A branch called {name} already exists.")
-    _git(root, "switch", "-c", name, *([at] if at else []))
+    # The old branch may be the only place where the destination is configured.
+    # Pin the new branch before switching. Never overwrite an existing preference.
+    key = f"branch.{name}.pushRemote"
+    added = False
+    if destination:
+        result = _run([shutil.which("git"), "config", "--get-all", key], root)
+        if result.returncode == 1:
+            _git(root, "config", "--local", key, destination)
+            added = True
+        elif result.returncode or _text(result.stdout).splitlines() != [destination]:
+            raise ShipError("The new branch has a different push destination. Choose another name.")
+    try:
+        _git(root, "switch", "-c", name, *([at] if at else []))
+    except ShipError:
+        if added and name not in local_branches(root):
+            _git(root, "config", "--local", "--fixed-value", "--unset", key, destination)
+        raise
 
 
 def commit(
-    root, paths, message: str, *, approved: dict | None = None, checkout: GitFacts | None = None
+    root,
+    paths,
+    message: str,
+    *,
+    approved: dict | None = None,
+    checkout: GitFacts | None = None,
+    local_only=False,
 ) -> str:
     """Commit exactly ``paths`` as they are in the working tree; the new commit's SHA.
 
@@ -471,7 +1149,7 @@ def commit(
                 "Not committed. Files changed since the review: " + ", ".join(changed[:10])
             )
     if checkout is not None:
-        verify_checkout(root, checkout, checkout.branch, checkout.head)
+        verify_checkout(root, checkout, checkout.branch, checkout.head, local_only=local_only)
     if untracked:
         _git(
             root,
@@ -564,7 +1242,18 @@ def verify_commit(root, sha: str, parent: str, approved: dict) -> None:
             raise ShipError(problem)
         blob = _run([git, "cat-file", "blob", oid.decode("ascii")], root)
         bits = int(mode, 8) & 0o111
-        if blob.returncode or [bits, hashlib.sha256(blob.stdout).hexdigest()] != entry:
+        if _selected_template(entry):
+            from . import env_template
+
+            digest = _template_digest(blob.stdout)
+            if (
+                blob.returncode
+                or not env_template.is_template(name.removeprefix(prefix))
+                or not env_template.clean(env_template.validate(blob.stdout))
+                or [bits, digest, "template"] != entry
+            ):
+                raise ShipError(problem)
+        elif blob.returncode or [bits, hashlib.sha256(blob.stdout).hexdigest()] != entry:
             raise ShipError(problem)
 
 
@@ -576,13 +1265,84 @@ _PROTECTED = re.compile(
 _BEHIND = re.compile(r"non-fast-forward|fetch first|\[rejected\]", re.IGNORECASE)
 
 
-def push(root, remote: str, branch: str, *, set_upstream: bool, sha: str = "") -> None:
+def contains(root, commit: str, ref: str) -> bool:
+    """Whether ``commit`` is in the history of ``ref``, as far as is known here."""
+    try:
+        _git(root, "merge-base", "--is-ancestor", commit, ref)
+    except (ShipError, OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def earlier_commits(root, parent, target):
+    """Count commits in the request before the verified single-parent loop commit."""
+    if not all(
+        isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)
+        for oid in (parent, target)
+    ):
+        return None
+    if parent == target:
+        return 0
+    try:
+        if _git(root, "rev-parse", "--is-shallow-repository") != "false":
+            return None
+        return int(_git(root, "rev-list", "--count", parent, "^" + target, "--"))
+    except (ShipError, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def push(
+    root,
+    remote: str,
+    branch: str,
+    *,
+    set_upstream: bool,
+    sha: str = "",
+    expected_tip: str | None = None,
+    expected: GitFacts | None = None,
+) -> None:
     # The branch can move after verification. Send only the verified object.
     source = sha or _git(root, "rev-parse", "--verify", f"refs/heads/{branch}")
-    args = ["push", "--", remote, f"{source}:refs/heads/{branch}"]
+    # A lease enforces create-only or an exact previewed tip. Never permit a rewrite.
+    guard = []
+    if expected_tip is not None:
+        if expected_tip:
+            try:
+                _git(root, "merge-base", "--is-ancestor", expected_tip, source)
+            except ShipError as exc:
+                raise ShipError(
+                    "The destination is ahead or diverged. Fetch and review before pushing."
+                ) from exc
+        guard = [f"--force-with-lease=refs/heads/{branch}:{expected_tip}"]
+    sent = False
     try:
-        _git(root, *args, timeout=_NETWORK_TIMEOUT)
+        token = None
+        config = ()
+        if "=" not in remote and _resets_urls(root):
+            # Git reads inherited GIT_CONFIG_PARAMETERS after GIT_CONFIG_COUNT.
+            # Reset and set pushurl last, so even a parent git -c cannot append
+            # a second destination. Hooks still see the familiar remote name.
+            token = "polyglot-" + uuid.uuid4().hex + ":"
+            key = f"remote.{remote}.pushurl"
+            config = (f"{key}=", f"{key}={token}")
+        with network_env(root, remote, push=True, expected=expected, push_token=token) as (
+            env,
+            alias,
+        ):
+            sent = True
+            args = [
+                "push",
+                "--no-follow-tags",
+                *guard,
+                "--",
+                alias,
+                f"{source}:refs/heads/{branch}",
+            ]
+            _git(root, *args, timeout=_NETWORK_TIMEOUT, env=env, config=config)
     except ShipError as error:
+        if not sent:
+            # The destination didn't pass its last check: say why, Git never ran.
+            raise ShipError(f"{error} Nothing was pushed.", error.output) from error
         if _PROTECTED.search(error.output):
             raise ShipError(
                 f"{remote} refused the push: {branch} is protected. "
@@ -606,17 +1366,25 @@ def push(root, remote: str, branch: str, *, set_upstream: bool, sha: str = "") -
             pass
 
 
-def create_pr(root, base: str, branch: str, title: str, body: str) -> str:
+def create_pr(
+    root, base: str, branch: str, title: str, body: str, *, repository="", draft=False, token=""
+) -> str:
     """Open a pull request with ``gh``; its URL."""
     gh = shutil.which("gh")
     if not gh:
         raise ShipError("The GitHub CLI (gh) isn't installed.")
+    env = _env()
+    if token:
+        env.pop("GH_DEBUG", None)
+        env.update(GH_TOKEN=token, GH_ENTERPRISE_TOKEN=token)
     try:
         result = _run(
             [
                 gh,
                 "pr",
                 "create",
+                *(["--draft"] if draft else []),
+                *(["--repo", repository] if repository else []),
                 "--base",
                 base,
                 "--head",
@@ -628,6 +1396,7 @@ def create_pr(root, base: str, branch: str, title: str, body: str) -> str:
             ],
             root,
             stdin=body.encode("utf-8"),
+            env=env,
             timeout=_NETWORK_TIMEOUT,
         )
     except subprocess.TimeoutExpired as error:
@@ -639,17 +1408,19 @@ def create_pr(root, base: str, branch: str, title: str, body: str) -> str:
     return urls[-1] if urls else ""
 
 
-def compare_url(remote_url: str, base: str, branch: str) -> str:
+def compare_url(remote_url: str, base: str, branch: str, *, lab=None) -> str:
     """Where to open a pull request by hand, for GitHub and GitLab remotes."""
-    match = re.match(
-        r"^(?:[a-z+]+://)?(?:[^@/]*@)?([^/:]+)[:/](.+?)(?:\.git)?/?$", remote_url or ""
-    )
-    if not match:
+    repo = repository(remote_url)
+    if not repo:
         return ""
-    host, path = match.group(1).lower(), match.group(2)
-    if host == "github.com":
-        return f"https://github.com/{path}/compare/{base}...{branch}?expand=1"
-    if "gitlab" in host:
+    host, path = repo.split("/", 1)
+    from .pr.publication import is_gitlab
+    from urllib.parse import quote
+
+    base, branch = quote(base, safe="/"), quote(branch, safe="/")
+    if lab is False or (lab is None and host == "github.com"):
+        return f"https://{host}/{path}/compare/{base}...{branch}?expand=1"
+    if lab is True or (lab is None and is_gitlab(host)):
         return (
             f"https://{host}/{path}/-/merge_requests/new"
             f"?merge_request%5Bsource_branch%5D={branch}&merge_request%5Btarget_branch%5D={base}"
@@ -668,19 +1439,24 @@ def release_doc(root) -> str | None:
     """The file that says how this project releases, relative to ``root``."""
     root = Path(root)
 
+    def valid(path):
+        return not path.is_symlink() and not path.parent.is_symlink() and path.is_file()
+
     def read(name: str) -> str:
         try:
+            if not valid(root / name):
+                return ""
             return (root / name).read_text(encoding="utf-8", errors="replace")[:200_000]
         except OSError:
             return ""
 
     for name in ("RELEASING.md", "RELEASE.md", "docs/RELEASING.md", "docs/release.md"):
-        if (root / name).is_file():
+        if valid(root / name):
             return name
     docs = root / "docs"
-    if docs.is_dir():
+    if not docs.is_symlink() and docs.is_dir():
         for path in sorted(docs.glob("releas*.md")):
-            if path.is_file():
+            if valid(path):
                 return path.relative_to(root).as_posix()
     if _RELEASE_HEADING.search(read("CONTRIBUTING.md")):
         return "CONTRIBUTING.md"
@@ -690,6 +1466,13 @@ def release_doc(root) -> str | None:
     for name in ("Makefile", "justfile", "Justfile"):
         if _RELEASE_TARGET.search(read(name)):
             return name
+    return None
+
+
+def release_snapshot(root):
+    if name := release_doc(root):
+        with (Path(root) / name).open("rb") as source:
+            return name, hashlib.file_digest(source, "sha256").hexdigest()
     return None
 
 
@@ -812,7 +1595,13 @@ def review_section(state, names: dict[str, str], checks: str, *, summary_only: b
         )
     else:
         outcome = f"Built by {builder} and approved by {reviewer} after {rounds}."
-    lines = ["## Review", "", outcome]
+    lines = [
+        "## Review",
+        "",
+        outcome,
+        "",
+        "This assessment covers the loop’s changes only. Review any earlier commits separately.",
+    ]
     if getattr(state, "verification_plan", None):
         from polyglot_ai.core.review import loop_verification as verification
 

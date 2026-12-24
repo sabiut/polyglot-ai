@@ -83,6 +83,7 @@ class ShipDialog(QDialog):
         files: list[str],
         notes: list[str],
         *,
+        unknown_request: bool = False,
         message: str | None = None,
         branch: str | None = None,
         pr_title: str | None = None,
@@ -106,6 +107,12 @@ class ShipDialog(QDialog):
         body.addWidget(self._steps_card())
         if notes:
             body.addWidget(self._notes_card(notes))
+        self.acknowledge = None
+        if unknown_request:
+            self.acknowledge = QCheckBox(
+                "I checked the destination and want to push to this branch"
+            )
+            body.addWidget(self.acknowledge)
         self.branch_edit = self.message_edit = self.title_edit = self.body_edit = None
         if branch is not None:
             self.branch_edit = QLineEdit(branch)
@@ -115,12 +122,14 @@ class ShipDialog(QDialog):
         if message is not None:
             self.message_edit = self._editor(message, 7)
             self._field(body, "Commit message", self.message_edit)
+        self.draft = QCheckBox("Open as draft") if pr_title is not None else None
         if pr_title is not None:
             self.title_edit = QLineEdit(pr_title)
             self.title_edit.setCursorPosition(0)
             self.body_edit = self._editor(pr_body, 9)
             self._field(body, "Pull request title", self.title_edit)
             self._field(body, "Pull request description", self.body_edit)
+            body.addWidget(self.draft)
         if files:
             self._field(body, f"Files to commit ({len(files)})", self._files_card(files))
         body.addStretch()
@@ -140,6 +149,8 @@ class ShipDialog(QDialog):
         for edit in (self.branch_edit, self.message_edit, self.title_edit):
             if edit is not None:
                 edit.textChanged.connect(self._refresh)
+        if self.acknowledge:
+            self.acknowledge.toggled.connect(self._refresh)
         self._refresh()
         # The button says what Enter does; nothing is selected to type over.
         self.go.setFocus()
@@ -184,7 +195,14 @@ class ShipDialog(QDialog):
         )
         layout.addWidget(_label("⚠  Before you continue", "text_heading", bold=True))
         for note in notes:
-            layout.addWidget(_label(note))
+            if note.startswith("Existing commits in the outgoing range\n"):
+                viewer = QPlainTextEdit()
+                viewer.setReadOnly(True)
+                viewer.setPlainText(note)
+                viewer.setMinimumHeight(130)
+                layout.addWidget(viewer)
+            else:
+                layout.addWidget(_label(note))
         return card
 
     @staticmethod
@@ -257,13 +275,13 @@ class ShipDialog(QDialog):
 
     def _refresh(self) -> None:
         """Keep the steps true to the branch, and the button to what is filled in."""
-        ready = True
+        ready = self.acknowledge is None or self.acknowledge.isChecked()
         if self.branch_edit is not None:
             name = self.branch_edit.text().strip()
             wrong = "Enter a branch name." if not name else validate_branch_name(name)
             self.branch_error.setText(wrong or "")
             self.branch_error.setVisible(bool(wrong))
-            ready = not wrong
+            ready = ready and not wrong
             if self._branch and not wrong:
                 for label, step in zip(self._step_labels, self._steps):
                     label.setText(step.replace(self._branch, name))
@@ -333,3 +351,87 @@ class RiskDialog(QDialog):
     def _refresh(self, *_) -> None:
         chosen, reason = self.answer()
         self.go.setEnabled(bool(chosen and reason))
+
+
+def inspect_templates(panel, root, approved, names, included):
+    """Local-only, opt-in inspection. No template text enters the conversation."""
+    from polyglot_ai.core.review import loop_ship
+    from polyglot_ai.core.review.loop_changes import TrackingError
+
+    dialog = QDialog(panel)
+    dialog.setWindowTitle("Inspect environment templates locally")
+    dialog.resize(660, 500)
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(
+        _label(
+            "Check each file for real values before including it. The next step still requires commit confirmation."
+        )
+    )
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    container = QWidget()
+    rows = QVBoxLayout(container)
+    choices = {}
+    for name in names:
+        rows.addWidget(_label(name, bold=True))
+        try:
+            text = loop_ship.inspect_template(root, name, approved[name])
+        except (OSError, ValueError, TrackingError, loop_ship.ShipError):
+            rows.addWidget(
+                _label("Unavailable or changed. Review again before including this file.")
+            )
+            continue
+        viewer = QPlainTextEdit()
+        viewer.setReadOnly(True)
+        viewer.setMinimumHeight(170)
+        viewer.setPlainText(text)
+        rows.addWidget(viewer)
+        check = QCheckBox("I inspected this template and want to include it")
+        check.setChecked(name in included)
+        rows.addWidget(check)
+        choices[name] = check
+    area.setWidget(container)
+    layout.addWidget(area)
+    cancel = _quiet_button("Cancel")
+    cancel.clicked.connect(dialog.reject)
+    save = _quiet_button("Update selection")
+    save.clicked.connect(dialog.accept)
+    layout.addWidget(save)
+    layout.addWidget(cancel)
+    try:
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            return tuple(name for name, box in choices.items() if box.isChecked())
+    finally:
+        dialog.deleteLater()
+
+
+def outgoing_dialog(panel, preview, paths, excluded, existing):
+    """The subject list stays local even when the chat is exported."""
+    dialog = QDialog(panel)
+    dialog.setWindowTitle("Preview outgoing changes")
+    dialog.resize(700, 480)
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(_label(f"Destination · {preview.source}", bold=True))
+    text = QPlainTextEdit()
+    text.setReadOnly(True)
+    lines = [f"Existing commits ({len(preview.commits)})", *preview.commits]
+    if preview.request_commits:
+        lines.extend(
+            [
+                "",
+                f"Earlier commits in request to {preview.target} ({len(preview.request_commits)})",
+                *preview.request_commits,
+            ]
+        )
+    lines.extend(["", "Reviewed files in the commit" if existing else "Files to commit", *paths])
+    if excluded:
+        lines.extend(["", "Excluded", *excluded])
+    text.setPlainText("\n".join(lines))
+    layout.addWidget(text)
+    close = _quiet_button("Close")
+    close.clicked.connect(dialog.reject)
+    layout.addWidget(close)
+    try:
+        dialog.exec()
+    finally:
+        dialog.deleteLater()

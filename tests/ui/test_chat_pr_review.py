@@ -26,7 +26,7 @@ from polyglot_ai.ui.panels.chat_commands import handle_slash_command
 from polyglot_ai.ui.panels.chat_message import ChatMessage
 from polyglot_ai.ui.panels.chat_pr_review import begin, parse
 from tests.core.test_pr_review import Origin
-from tests.ui.test_chat_review_loop import _Model, _panel, _say, project  # noqa: F401
+from tests.ui.test_chat_review_loop import _Model, _panel, _say, project, _git  # noqa: F401
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -394,7 +394,12 @@ async def test_the_list_offers_a_review_of_each(qtbot, project, pull, asked, mon
     row = {"number": 7, "title": "Pay | once", "author": "james", "base": "main"}
     row |= {"draft": True, "files": 1, "checks": "passed"}
     row["url"] = "https://github.com/acme/shop/pull/7"
-    monkeypatch.setattr(github, "list_open", lambda root: [row])
+    _git(project, "remote", "add", "origin", "https://github.com/acme/shop.git")
+    monkeypatch.setattr(
+        github,
+        "list_open",
+        lambda root, repository: [row] if repository == "github.com/acme/shop" else [],
+    )
     panel, *_ = _chat(qtbot, project, [_reply()])
     assert handle_slash_command(panel, "/pr")
     for _ in range(50):
@@ -443,7 +448,7 @@ def test_a_command_that_isnt_understood_explains_itself(qtbot, project):  # noqa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["unknown", "stale", "push_during_preview", "cancel", "unselected"]
+    "case", ["unknown", "stale", "push_during_preview", "cancel", "unselected", "missing_evidence"]
 )
 async def test_copy_does_not_publish_misleading_review(
     qtbot,
@@ -458,6 +463,13 @@ async def test_copy_does_not_publish_misleading_review(
     )
     await _run(panel)
     review = PrReview("id", pull, "m", state=State.READY.value, freshness="current")
+    if case != "missing_evidence":
+        review.manifest = ["app.py"]
+        review.versions = {"app.py": "v"}
+        review.coverage = dict(
+            sent=["app.py"], opened=[], earlier=[], partly=[], unseen=[], hidden=[], skipped=[]
+        )
+        review.security = dict(unscanned=[], wanted=False)
     if case == "unselected":
         from polyglot_ai.core.review.pr.models import PrFinding
 
@@ -614,6 +626,7 @@ async def test_a_full_review_mentions_the_last_one_and_again_needs_one(
 ):
     panel, *_ = _chat(qtbot, project, [_reply(), _reply()])
     panel._db = db
+    _git(project, "remote", "add", "origin", "https://github.com/acme/shop.git")
     handle_slash_command(panel, "/pr 7 again")
     await asyncio.wait_for(panel._workflow_task, timeout=20)
     assert "no finished review of this one to build on" in _shown(panel)
@@ -779,3 +792,24 @@ async def test_recovered_receipt_disables_post_button(qtbot, project, pull, aske
         await asyncio.sleep(0.01)
     assert not button.isEnabled() and button.text() == "Posted · 82"
     assert "Found existing GitHub review 82" in _shown(panel)
+
+
+@pytest.mark.asyncio
+async def test_review_again_repairs_missing_saved_coverage(qtbot, project, pull, asked, db):  # noqa: F811
+    panel, *_ = _chat(qtbot, project, [_reply(), _reply()])
+    panel._db = db
+    await _run(panel)
+    conversation = panel._current_conversation
+    first = PrReview.from_json(await db.get_pr_review(conversation.id))
+    assert first.has_coverage_record() and first.has_security_record()
+    first.coverage.clear()
+    first.security.clear()
+    await chat_pr_review.save(panel, first, conversation)
+    _button(panel, "Review again").click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    await asyncio.sleep(0)
+    current = PrReview.from_json(await db.get_pr_review(panel._current_conversation.id))
+    assert current.state == State.READY and current.id != first.id
+    # Read in full again, and still a follow-up of what was found before.
+    assert current.follows["unchanged"] == 0 and current.coverage["sent"] == ["app.py"]
+    assert current.has_coverage_record() and current.has_security_record()

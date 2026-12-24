@@ -103,7 +103,9 @@ class FollowUp:
         seen = {p for key in ("sent", "opened", "earlier") for p in earlier.coverage.get(key, [])}
         deep_enough = DEPTHS.index(depth) <= DEPTHS.index(earlier.depth)
         #: What needs no second reading.
-        self.unchanged = (seen & now.keys()) - self.changed if deep_enough and then else set()
+        # An older review doesn't prove what it read: its findings are followed, all is read.
+        proven = deep_enough and then and earlier.has_coverage_record()
+        self.unchanged = (seen & now.keys()) - self.changed if proven else set()
         skipped = {s["path"] for s in snapshot.skipped}
         if not self.changed or self.unchanged >= snapshot.changes.paths - skipped:
             self.unchanged = set()  # nothing is new: this is a second look at all of it

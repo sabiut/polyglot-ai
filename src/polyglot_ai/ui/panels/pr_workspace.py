@@ -51,7 +51,7 @@ def _output(text=""):
     return field
 
 
-async def confirm(panel, heading, info, text, events=()):
+async def confirm(panel, heading, info, text, events=(), *, accept_label="Start fix loop"):
     dialog = QDialog(panel)
     dialog.setWindowTitle(heading)
     dialog.resize(750, 560)
@@ -66,7 +66,7 @@ async def confirm(panel, heading, info, text, events=()):
     else:
         choice.hide()
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-    send = buttons.addButton("Start fix loop", QDialogButtonBox.ButtonRole.AcceptRole)
+    send = buttons.addButton(accept_label, QDialogButtonBox.ButtonRole.AcceptRole)
     send.setAutoDefault(False)
     if events:
 
@@ -199,12 +199,16 @@ def _action(panel, review, *, publish):
                     return
                 # Keep the original target, including the owner of a fork's upstream PR.
                 route = "pull" if pr.provider == "github" else "-/merge_requests"
+                canonical = f"https://{pr.host}/{pr.owner}/{pr.repo}/{route}/{pr.number}"
                 start_loop(
                     panel,
                     task,
                     overrides={"audit": False, "from_commit": False},
                     pr_target=target,
-                    pr_url=f"https://{pr.host}/{pr.owner}/{pr.repo}/{route}/{pr.number}",
+                    pr_url=canonical,
+                    pr_scope=dict(
+                        url=canonical, author=pr.author, target=pr.base, merge_base=pr.merge_base
+                    ),
                     pr_items=items,
                     again=lambda: fix(panel, review),
                 )

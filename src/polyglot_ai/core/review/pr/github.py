@@ -283,12 +283,13 @@ def freshness(pr: PullRequest) -> tuple[str, str]:
         return "unknown", why
 
 
-def list_open(project: Path, limit: int = 30) -> list[dict]:
+def list_open(project: Path, limit: int = 30, *, repository="") -> list[dict]:
     """The project's open pull requests: number, url, title, author, base, draft, files, checks."""
     rows = _json(
         [
             "pr",
             "list",
+            *(["--repo", repository] if repository else []),
             "--state",
             "open",
             "--limit",

@@ -906,10 +906,13 @@ def compact_history(messages, system=""):
     for index in range(min(len(messages), cutoff + 4) - 1, -1, -1):
         message = messages[index]
         text = message.get("content")
-        if message.get("role") != "tool" or not isinstance(text, str) or len(text) < 1200:
+        if message.get("role") != "tool" or not isinstance(text, str):
+            continue
+        name = functions.get(message.get("tool_call_id"), {}).get("name")
+        # Repeated source excerpts are often shorter than full tool logs.
+        if len(text) < (480 if name == "file_read" else 1200):
             continue
         if index < cutoff:
-            name = functions.get(message.get("tool_call_id"), {}).get("name")
             if name == "file_read" and system and text in system:
                 result[index] = dict(
                     message, content="[Identical content included in project context.]"

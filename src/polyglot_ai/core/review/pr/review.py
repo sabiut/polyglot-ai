@@ -744,6 +744,10 @@ class Reviewer:
     async def read(self, model: Model) -> list[PrFinding]:
         """The reviewer's findings, with their quotes looked up."""
         review, changes = self.review, self._fresh()
+        # The local diff accounts for renames, deletions and withheld blobs, even
+        # when the provider's count is approximate or uses different rename rules.
+        review.manifest = sorted(file.path for file in self.snapshot.changes.files)
+        review.versions = dict(self.snapshot.versions)
         diff = changes.render(model.budget)
         self.on_status(f"{model.name} is reading the changes...")
         room = min(_MAX_DISCUSSION, model.budget // 4)

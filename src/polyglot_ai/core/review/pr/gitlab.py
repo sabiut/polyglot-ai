@@ -43,7 +43,27 @@ def environment(env):
     } | {"GLAB_PROMPT_DISABLED": "1"}
 
 
-def _api(host, path, cwd=None):
+def merge_token(host):
+    """Use only a host-specific credential, never a project setting."""
+    try:
+        result = subprocess.run(
+            ["glab", "config", "get", "token", "--host", host],
+            cwd=Path.home(),
+            env=environment(_env()),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+        )
+        token = result.stdout.decode().strip()
+        if result.returncode == 0 and token and not any(c.isspace() for c in token):
+            return token
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    raise GitHubError("Cannot confirm GitLab login. Merge on GitLab instead.")
+
+
+def _api(host, path, cwd=None, *, token="", put=None, post=None):
+    body = post if post is not None else put
     cli = shutil.which("glab")
     if not cli:
         raise GitHubError(
@@ -51,11 +71,34 @@ def _api(host, path, cwd=None):
         )
     try:
         result = subprocess.run(
-            [cli, "api", "--hostname", host, path],
+            [
+                cli,
+                "api",
+                "--hostname",
+                host,
+                *(
+                    [
+                        "--method",
+                        "POST" if post is not None else "PUT",
+                        # Not every glab version labels a raw body itself.
+                        "--header",
+                        "Content-Type: application/json",
+                        "--input",
+                        "-",
+                    ]
+                    if body is not None
+                    else []
+                ),
+                path,
+            ],
             cwd=cwd or Path.home(),
-            env=environment(_env()),
+            env=environment(_env()) | ({"GITLAB_TOKEN": token} if token else {}),
             capture_output=True,
-            stdin=subprocess.DEVNULL,
+            **(
+                {"input": json.dumps(body).encode()}
+                if body is not None
+                else {"stdin": subprocess.DEVNULL}
+            ),
             timeout=60,
         )
         if result.returncode:
@@ -77,10 +120,9 @@ def _location(what, project):
 
 
 def _api_for_project(project):
-    from ..loop_ship import read_facts
+    from ..loop_ship import read_facts, repository
 
-    url = read_facts(project).remote_url.removesuffix(".git")
-    url = re.sub(r"^(?:https?://|ssh://|git@)", "", url).replace(":", "/", 1)
+    url = repository(read_facts(project).remote_url)
     link = parse_link(f"https://{url}/-/merge_requests/1")
     if not link:
         raise GitHubError("Open a GitLab project with a remote or paste the merge request URL.")
@@ -186,8 +228,14 @@ def freshness(pr):
         return "unknown", "Couldn't verify the GitLab revision."
 
 
-def list_open(project: Path):
-    host, owner, repo = _api_for_project(project)
+def list_open(project: Path, *, repository=""):
+    if repository:
+        link = parse_link(f"https://{repository}/-/merge_requests/1")
+        if not link:
+            raise GitHubError("Cannot identify the destination repository.")
+        host, owner, repo = link[:3]
+    else:
+        host, owner, repo = _api_for_project(project)
     rows = _api(host, _path(owner, repo) + "?state=opened&per_page=30")
     return [
         dict(
@@ -204,3 +252,30 @@ def list_open(project: Path):
         if (link := parse_link(row.get("web_url", "")))
         and _same(link, (host, owner, repo, row.get("iid")))
     ]
+
+
+def branch_request(remote_url, branch, provider="automatic"):
+    """Only an exact same-project source can identify an MR from a local branch."""
+    from .publication import is_gitlab, repository
+
+    link = parse_link(f"https://{repository(remote_url)}/-/merge_requests/1")
+
+    if not link or not is_gitlab(link[0], provider):
+        return None
+    host, owner, repo, _ = link
+    try:
+        rows = _api(
+            host, _path(owner, repo) + "?state=opened&source_branch=" + quote(branch, safe="")
+        )
+        matches = [
+            (r["iid"], r["web_url"])
+            for r in rows
+            if r["source_branch"] == branch
+            and r["state"] == "opened"
+            and r["source_project_id"]
+            and r["source_project_id"] == r["target_project_id"]
+            and _same(parse_link(r["web_url"]) or (), (host, owner, repo, r["iid"]))
+        ]
+    except (GitHubError, KeyError, TypeError):
+        return None
+    return matches[0] if len(matches) == 1 else None

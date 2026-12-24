@@ -413,7 +413,32 @@ def _review(*findings: PrFinding, **options) -> PrReview:
     pr = PullRequest("github.com", "acme", "shop", 7, "u", head="a" * 40)
     options.setdefault("state", State.READY.value)
     options.setdefault("freshness", "current")
-    return PrReview("r", pr, "m", "n", findings=list(findings), **options)
+    coverage = dict(
+        sent=[] if "coverage" in options else ["a.py"],
+        opened=[],
+        earlier=[],
+        unseen=[],
+        partly=[],
+        skipped=[],
+        hidden=[],
+    )
+    coverage.update(options.pop("coverage", {}))
+    paths = sorted(
+        {p for k in ("sent", "opened", "earlier", "partly", "unseen") for p in coverage[k]}
+        | {x["path"] for x in coverage["skipped"]}
+    )
+    options.setdefault("security", dict(unscanned=[], wanted=False))
+    return PrReview(
+        "r",
+        pr,
+        "m",
+        "n",
+        findings=list(findings),
+        coverage=coverage,
+        manifest=paths,
+        versions=dict.fromkeys(paths, "v"),
+        **options,
+    )
 
 
 def _f(severity="high", verdict="confirmed", **options) -> PrFinding:
@@ -1198,6 +1223,7 @@ async def test_truncated_file_read_only_counts_when_diff_fully_sent(origin, fetc
     model.budget = 5000
     work = _work(fetch(origin), origin.pull())
     await work.read(model)
+    await work.secure(model)
     work.review.state = State.READY.value
     sent = next(
         m["content"] for m in model.provider.requests[-1]["messages"] if m["role"] == "tool"
@@ -1291,6 +1317,7 @@ async def test_unsent_deletions_need_original_file_too(origin, fetch, both):
     model = _model(calls, _reply())
     model.budget = 5000
     await work.read(model)
+    await work.secure(model)
     work.review.state = State.READY.value
     assert not work.review.coverage["sent"]
     assert ("guard()" in str(model.provider.requests)) == both
@@ -1356,3 +1383,23 @@ def test_saved_head_only_coverage_does_not_prove_deleted_code_was_seen():
     review = PrReview.from_json(json.dumps(data))
     assert review.coverage["partly"] == ["a.py"]
     assert review.findings[0].quote == Quote.FOUND and review.findings[0].ticked
+
+
+@pytest.mark.asyncio
+async def test_manifest_tracks_renames_deletions_and_binary_with_partial_stats(origin, fetch):
+    origin.branch()
+    (origin.root / "util.py").rename(origin.root / "money.py")
+    (origin.root / "app.py").unlink()
+    origin.write("image.png", b"\x89PNG\0data")
+    origin.commit()
+    pr = origin.pull()
+    pr.files = 99
+    pr.partial_stats = True
+    work = _work(fetch(origin), pr)
+    await work.read(_model(_reply()))
+    saved = PrReview.from_json(work.review.to_json())
+    assert saved.manifest == ["app.py", "image.png", "money.py"]
+    assert saved.has_coverage_record()
+    del saved.versions["image.png"]
+    saved.coverage["skipped"] = []
+    assert not saved.has_coverage_record()

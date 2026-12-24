@@ -116,15 +116,31 @@ class SettingsManager:
         return DEFAULTS.get(key)
 
     async def set(self, key: str, value: Any) -> None:
+        await self.set_many({key: value})
+
+    async def set_many(self, changes: dict[str, Any]) -> None:
+        """Publish related settings to SQLite and the cache as one change."""
+        if not changes:
+            return
+        values = dict(changes)
+        placeholders = ", ".join(["(?, ?)"] * len(values))
+        params = tuple(item for k, v in values.items() for item in (k, json.dumps(v)))
         await self._db.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-            (key, json.dumps(value)),
+            "INSERT OR REPLACE INTO settings (key, value) VALUES " + placeholders, params
         )
-        self._cache[key] = value
+        self._cache.update(values)
 
     async def delete(self, key: str) -> None:
-        self._cache.pop(key, None)
-        await self._db.execute("DELETE FROM settings WHERE key = ?", (key,))
+        await self.delete_many([key])
+
+    async def delete_many(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        keys = tuple(keys)
+        placeholders = ", ".join(["?"] * len(keys))
+        await self._db.execute("DELETE FROM settings WHERE key IN (" + placeholders + ")", keys)
+        for key in keys:
+            self._cache.pop(key, None)
 
     def get_all(self) -> dict[str, Any]:
         result = dict(DEFAULTS)

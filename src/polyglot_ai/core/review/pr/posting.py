@@ -147,6 +147,10 @@ def prepare(review: PrReview) -> Preview:
         raise GitHubError("The pull request changed or is closed. Review again.")
     own = raw["user"]["login"].casefold() == login.casefold()
     events = ("COMMENT",) if own or raw.get("draft") else tuple(EVENTS)
+    if problems := review.evidence_problems():
+        if not chosen:
+            raise GitHubError(" ".join(problems))
+        events = tuple(event for event in events if event != "APPROVE")
     if not chosen and review.suggestion()[0] != "No problems found":
         raise GitHubError("Select findings to post or resolve the review gaps first.")
     if not chosen:

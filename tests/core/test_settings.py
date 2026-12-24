@@ -49,3 +49,25 @@ async def test_get_all(db):
     all_settings = settings.get_all()
     assert "theme" in all_settings
     assert "editor.font_size" in all_settings
+
+
+@pytest.mark.asyncio
+async def test_related_settings_are_atomic_in_cache_and_storage(db):
+    import sqlite3
+
+    settings = SettingsManager(db)
+    await settings.set_many({"rules": "old", "history": [], "checkout": "mine"})
+    await db.execute("""CREATE TEMP TRIGGER reject_history BEFORE INSERT ON settings
+        WHEN NEW.key='history' BEGIN SELECT RAISE(ABORT,'cannot save history'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        await settings.set_many({"rules": "new", "history": ["old"]})
+    reopened = SettingsManager(db)
+    await reopened.load()
+    for obj in (settings, reopened):
+        assert obj.get("rules") == "old" and obj.get("history") == []
+    await settings.delete_many(["rules", "history"])
+    restored = SettingsManager(db)
+    await restored.load()
+    for obj in (settings, restored):
+        assert obj.get("rules") is None and obj.get("history") is None
+        assert obj.get("checkout") == "mine"

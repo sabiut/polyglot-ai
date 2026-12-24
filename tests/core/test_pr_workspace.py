@@ -29,7 +29,20 @@ def ready():
         merge_base="b" * 40,
     )
     finding = PrFinding("F1", "high", "a.py", 5, "Off by one", quote=Quote.FOUND, ticked=True)
-    return PrReview("id", pr, "model", state=State.READY, findings=[finding], freshness="current")
+    return PrReview(
+        "id",
+        pr,
+        "model",
+        state=State.READY,
+        findings=[finding],
+        freshness="current",
+        manifest=["a.py"],
+        versions={"a.py": "v"},
+        coverage=dict(
+            sent=["a.py"], opened=[], earlier=[], unseen=[], partly=[], skipped=[], hidden=[]
+        ),
+        security=dict(unscanned=[], wanted=False),
+    )
 
 
 def _data():
@@ -483,6 +496,53 @@ def test_fix_checkout_after_restart(tmp_path, change):
     assert workspace.checkout_problem(root, saved.pr_checkout)
 
 
+def _ssh_fix(tmp_path, monkeypatch):
+    origin = Origin(tmp_path / "repo")
+    origin.branch()
+    url = "git@github.com:team/tool.git"
+    git(origin.root, "remote", "add", "origin", url)
+    endpoint = [("github.com", "git", "22")]
+    monkeypatch.setattr(loop_ship, "_ssh_host", lambda *_, **kwargs: endpoint[0])
+    return origin.root, git(origin.root, "rev-parse", "HEAD"), url, endpoint
+
+
+def test_an_ssh_loop_saved_by_0_18_56_resumes(tmp_path, monkeypatch):
+    import hashlib
+
+    root, head, url, endpoint = _ssh_fix(tmp_path, monkeypatch)
+    old = dict(
+        branch="feature",
+        head=head,
+        remote="github.com/team/tool",
+        remote_id=hashlib.sha256(f"{url}\0{url}".encode()).hexdigest(),
+    )
+    legacy = old.copy()
+    endpoint[0] = None
+    assert loop_ship.SSH_UNREAD in workspace.checkout_problem(root, old)
+    assert old == legacy
+    endpoint[0] = ("github.com", "git", "22")
+    assert not workspace.checkout_problem(root, old)
+    new = workspace.check_checkout(root, "feature", head, "github.com/team/tool")
+    assert old == new and old != legacy
+    restored = json.loads(json.dumps(old))
+    endpoint[0] = ("github.com", "git", "2222")
+    assert "Restore the original" in workspace.checkout_problem(root, new)
+    assert "Restore the original" in workspace.checkout_problem(root, restored)
+    git(root, "remote", "set-url", "origin", "git@github.com:team/other.git")
+    assert "Restore the original" in workspace.checkout_problem(root, legacy)
+    assert "Restore the original" in workspace.checkout_problem(root, old)
+
+
+def test_unread_ssh_settings_arent_a_changed_remote(tmp_path, monkeypatch):
+    root, head, _url, endpoint = _ssh_fix(tmp_path, monkeypatch)
+    saved = workspace.check_checkout(root, "feature", head, "github.com/team/tool")
+    endpoint[0] = None
+    problem = workspace.checkout_problem(root, saved)
+    assert loop_ship.SSH_UNREAD in problem and "Restore" not in problem
+    endpoint[0] = ("github.com", "git", "22")
+    assert not workspace.checkout_problem(root, saved)
+
+
 def test_only_repo_root_accepted_for_fixes(tmp_path):
     origin = Origin(tmp_path / "repo")
     origin.branch()
@@ -730,3 +790,32 @@ def test_push_requires_verified_original_source(api, monkeypatch, change):
 
         monkeypatch.setattr(github, "_api", offline)
     assert "Push unavailable" in workspace.push_problem(binding, pr.url)
+
+
+@pytest.mark.parametrize(
+    "damage", ["manifest", "security", "both_lists", "unscanned", "unfinished"]
+)
+def test_incomplete_evidence_never_offers_approval_or_clean_copy(api, damage):
+    from polyglot_ai.core.review.pr import report
+
+    r = api.review
+    if damage == "manifest":
+        r.manifest = []
+    elif damage == "both_lists":
+        r.pr.files = 2
+        r.manifest.append("missing.py")
+    elif damage == "unscanned":
+        r.security["unscanned"] = ["a.py"]
+    elif damage == "unfinished":
+        r.security["wanted"] = True
+    else:
+        r.security = {}
+    r = PrReview.from_json(r.to_json())
+    preview = posting.prepare(r)
+    assert "COMMENT" in preview.events and "APPROVE" not in preview.events
+    assert "Review again" in preview.body and "Review again" in report.report(r, "one", "two")
+    r.findings = []
+    assert not r.suggestion()[0] and "No findings to raise" not in report.copy_text(r)
+    with pytest.raises(github.GitHubError, match="Review again"):
+        posting.prepare(r)
+    assert not api.posts

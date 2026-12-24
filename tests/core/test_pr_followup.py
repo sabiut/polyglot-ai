@@ -52,6 +52,8 @@ def pulls(origin, fetch):  # noqa: F811
         origin.write("b.py", B)
         origin.commit()
         old = fetch(origin)
+        coverage = dict.fromkeys(("opened", "earlier", "partly", "unseen", "hidden", "skipped"), [])
+        coverage |= earlier.pop("coverage", {"sent": ["a.py", "b.py"]})
         then = PrReview(
             "r1",
             origin.pull(),
@@ -61,7 +63,8 @@ def pulls(origin, fetch):  # noqa: F811
             State.READY.value,
             findings=list(findings) or [_finding()],
             versions=old.versions,
-            **{"coverage": {"sent": ["a.py", "b.py"]}, **earlier},
+            coverage=coverage,
+            **{"manifest": ["a.py", "b.py"], **earlier},
         )
         for name, text in after.items():
             if text is None:
@@ -234,11 +237,12 @@ async def test_only_what_changed_is_sent_again(pulls):
         {"coverage": {"sent": ["b.py"], "unseen": ["a.py"]}},
         {"depth": "quick"},
         {"now": "deep"},
+        {"manifest": []},  # reviewed by 0.18.56 or earlier
     ],
 )
 def test_what_the_last_review_didnt_cover_is_read_now(pulls, options):
     last, _work = pulls({"b.py": B + "extra = 1\n"}, **options)
-    assert not last.unchanged
+    assert not last.unchanged and [f.id for f in last.findings] == ["F1"]
 
 
 def test_the_same_pull_request_again_is_read_in_full(pulls):

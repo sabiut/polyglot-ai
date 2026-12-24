@@ -18,13 +18,14 @@ def _texts(dialog) -> str:
     return "\n".join(label.text() for label in dialog.findChildren(QLabel))
 
 
-def _pr_dialog(qtbot, files=("src/<b>.py",), notes=()):
+def _pr_dialog(qtbot, files=("src/<b>.py",), notes=(), unknown_request=False):
     dialog = ShipDialog(
         None,
         "New branch and PR",
         STEPS,
         list(files),
         list(notes),
+        unknown_request=unknown_request,
         message="Add due dates",
         branch=BRANCH,
         pr_title="Due dates",
@@ -89,6 +90,7 @@ def test_it_fits_the_screen_and_scrolls_only_when_it_must(qtbot, monkeypatch, he
     assert dialog.go.mapTo(dialog, dialog.go.rect().bottomLeft()).y() < dialog.height()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "existing", "plan"),
     [
@@ -97,16 +99,128 @@ def test_it_fits_the_screen_and_scrolls_only_when_it_must(qtbot, monkeypatch, he
         (ship.BRANCH_PR, True, chat_loop_ship.Plan("", BRANCH, "Subject", "Body")),
     ],
 )
-def test_the_answer_has_only_what_the_action_needs(qtbot, monkeypatch, route, existing, plan):
+async def test_the_answer_has_only_what_the_action_needs(qtbot, monkeypatch, route, existing, plan):
     def answer(dialog):
         qtbot.addWidget(dialog)
         if dialog.message_edit:
             dialog.message_edit.setPlainText(" Edited ")
-        return QDialog.DialogCode.Accepted
+        dialog.accept()
 
-    monkeypatch.setattr(ShipDialog, "exec", answer)
+    monkeypatch.setattr(ShipDialog, "open", answer)
     ask = dict(branch=BRANCH, pr_body="Body", existing=existing)
     args = (None, route, STEPS, ["a.py"], [], ship.Draft("Subject"))
-    assert chat_loop_ship.confirm(*args, **ask) == plan
-    monkeypatch.setattr(ShipDialog, "exec", lambda dialog: QDialog.DialogCode.Rejected)
-    assert chat_loop_ship.confirm(*args, **ask) is None
+    assert await chat_loop_ship.confirm(*args, **ask) == plan
+    monkeypatch.setattr(ShipDialog, "open", lambda dialog: dialog.reject())
+    assert await chat_loop_ship.confirm(*args, **ask) is None
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_template_viewer_is_plain_local_and_opt_in(qtbot, monkeypatch, tmp_path, cancel):
+    from PyQt6.QtWidgets import QCheckBox, QPlainTextEdit
+    from polyglot_ai.ui.panels.chat_ship_dialog import inspect_templates
+
+    monkeypatch.setattr(ship, "inspect_template", lambda *_: "<b>local placeholder</b>")
+
+    def answer(dialog):
+        viewer = dialog.findChild(QPlainTextEdit)
+        assert viewer.isReadOnly() and viewer.toPlainText() == "<b>local placeholder</b>"
+        check = dialog.findChild(QCheckBox)
+        assert not check.isChecked()
+        check.click()
+        return QDialog.DialogCode.Rejected if cancel else QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", answer)
+    name = ".env.example"
+    assert inspect_templates(None, tmp_path, {name: []}, [name], ()) == (
+        None if cancel else (name,)
+    )
+
+
+def test_unknown_request_requires_explicit_acknowledgement(qtbot):
+    dialog = _pr_dialog(qtbot, notes=["Check destination."], unknown_request=True)
+    assert not dialog.go.isEnabled()
+    dialog.acknowledge.setChecked(True)
+    assert dialog.go.isEnabled()
+    dialog.acknowledge.setChecked(False)
+    assert not dialog.go.isEnabled()
+
+
+@pytest.mark.asyncio
+async def test_draft_choice_is_explicit_and_preserved_in_plan(qtbot, monkeypatch):
+    def accept(dialog):
+        assert not dialog.draft.isChecked()
+        dialog.draft.setChecked(True)
+        dialog.accept()
+
+    monkeypatch.setattr(ShipDialog, "open", accept)
+    draft = ship.Draft("subject", "body", "title", "text")
+    plan = await chat_loop_ship.confirm(None, ship.COMMIT_PR, STEPS, [], [], draft)
+    assert plan.draft
+
+
+def test_other_tasks_keep_running_while_the_window_is_open(qapp):
+    """exec() inside a coroutine nests Qt's loop: a task waking up meanwhile never ran again."""
+    qasync = pytest.importorskip("qasync")
+    import asyncio
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QApplication, QWidget
+
+    app_window = QWidget()  # Qt stops its loop when the last window closes
+    app_window.show()
+    loop = qasync.QEventLoop(qapp)
+    broken = []
+    loop.set_exception_handler(lambda _loop, context: broken.append(context))
+    beats = [0]
+
+    async def heartbeat():
+        while True:
+            await asyncio.sleep(0.01)
+            beats[0] += 1
+
+    async def main():
+        other = asyncio.ensure_future(heartbeat())
+        asked = asyncio.ensure_future(
+            chat_loop_ship.confirm(
+                app_window, ship.COMMIT, STEPS, ["a.py"], [], ship.Draft("Subject")
+            )
+        )
+        await asyncio.sleep(0.3)
+        assert beats[0] > 3 and not asked.done()
+        window = next(w for w in QApplication.topLevelWidgets() if isinstance(w, ShipDialog))
+        window.accept()
+        plan = await asyncio.wait_for(asked, 5)
+        before = beats[0]
+        await asyncio.sleep(0.1)
+        other.cancel()
+        await asyncio.gather(other, return_exceptions=True)
+        return plan, beats[0] - before
+
+    def give_up():  # fail instead of hanging if tasks do get lost
+        for window in QApplication.topLevelWidgets():
+            if isinstance(window, ShipDialog):
+                window.reject()
+        QTimer.singleShot(200, loop.stop)
+
+    limit = QTimer(app_window)
+    limit.setSingleShot(True)
+    limit.timeout.connect(give_up)
+    limit.start(8000)
+    try:
+        plan, later = loop.run_until_complete(asyncio.wait_for(main(), 10))
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)
+        app_window.close()
+    assert plan.message == "Subject" and later and not broken
+
+
+def test_no_coroutine_in_the_publishing_flow_runs_a_nested_event_loop():
+    import ast
+    from pathlib import Path
+
+    for name in ("chat_loop_ship", "chat_merge", "pr_workspace", "chat_pr_review"):
+        tree = ast.parse((Path(chat_loop_ship.__file__).parent / f"{name}.py").read_text("utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncFunctionDef):
+                calls = [c.func for c in ast.walk(node) if isinstance(c, ast.Call)]
+                assert not [c for c in calls if isinstance(c, ast.Attribute) and c.attr == "exec"]

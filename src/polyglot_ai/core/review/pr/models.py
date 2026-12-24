@@ -166,6 +166,28 @@ class PrFinding:
         return f"{self.file}:{self.line}" if self.line else self.file
 
 
+_PATH_LISTS = ("sent", "opened", "earlier", "partly", "unseen")
+
+
+def _valid_coverage(record, *, complete):
+    """Old records can be displayed, but only explicit lists can establish coverage."""
+    if not isinstance(record, dict):
+        return False
+    for key in (*_PATH_LISTS, "hidden", "omitted"):
+        if key not in record and (not complete or key == "omitted"):
+            continue
+        if not isinstance(record.get(key), list) or not all(
+            isinstance(x, str) and x for x in record[key]
+        ):
+            return False
+    skipped = record.get("skipped", None if complete else [])
+    return isinstance(skipped, list) and all(
+        isinstance(item, dict)
+        and all(isinstance(item.get(k), str) and item[k] for k in ("path", "why"))
+        for item in skipped
+    )
+
+
 @dataclass
 class PrReview:
     id: str
@@ -201,6 +223,8 @@ class PrReview:
     freshness: str = ""
     freshness_note: str = ""
     posted_id: int | None = None
+    # Independent of both delivered coverage and the incremental review fingerprints.
+    manifest: list[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps({**asdict(self), "exact_quotes": True, "review_evidence_version": 3})
@@ -221,6 +245,11 @@ class PrReview:
         data["pr"] = PullRequest(**known(PullRequest, data["pr"]))
         for name in ("findings", "fixed"):
             data[name] = [PrFinding(**known(PrFinding, f)) for f in data.get(name, [])]
+        for key in ("coverage", "security", "versions"):
+            if not isinstance(data.get(key), dict):
+                data[key] = {}
+        if not _valid_coverage(data["coverage"], complete=False):
+            data["coverage"] = {}
         if legacy or version != 3:
             coverage = data.get("coverage", {})
             uncertain = set(coverage.get("opened", [])) - set(coverage.get("sent", []))
@@ -250,9 +279,59 @@ class PrReview:
             kept = f.follow and f.ticked and f.verified and f.follow != "unclear"
             f.ticked = bool(kept) or (f.ticks_itself and not f.declined)
 
+    def has_coverage_record(self) -> bool:
+        c = self.coverage
+        if (
+            not isinstance(self.manifest, list)
+            or not all(isinstance(path, str) and path for path in self.manifest)
+            or len(set(self.manifest)) != len(self.manifest)
+            or not _valid_coverage(c, complete=True)
+            or not isinstance(self.versions, dict)
+            or not self.versions
+        ):
+            return False
+        paths = {path for key in _PATH_LISTS for path in c[key]}
+        paths.update(entry["path"] for entry in c["skipped"])
+        return paths == self.versions.keys() == set(self.manifest) and all(
+            isinstance(v, str) and v for v in self.versions.values()
+        )
+
+    def has_security_record(self) -> bool:
+        s = self.security
+        return (
+            isinstance(s, dict)
+            and s.get("unscanned") == []
+            and not s.get("scan_error")
+            and not s.get("error")
+            and (
+                (s.get("wanted") is False and self.depth != "deep")
+                or (s.get("wanted") is True and s.get("reviewed") is True)
+            )
+        )
+
+    def evidence_checks(self):
+        return [
+            (
+                "File coverage evidence",
+                ""
+                if self.state == State.READY and self.has_coverage_record()
+                else "Review incomplete · missing or inconsistent file coverage evidence. Review again.",
+            ),
+            (
+                "Security verification",
+                ""
+                if self.has_security_record()
+                else "Missing security evidence or incomplete scanning. Review again.",
+            ),
+        ]
+
+    def evidence_problems(self) -> list[str]:
+        """Non-waivable evidence shared by the report, copy, posting and merge."""
+        return [error for _, error in self.evidence_checks() if error]
+
     def gaps(self) -> list[str]:
         """What keeps this review from saying that no problems were found."""
-        found = []
+        found = self.evidence_problems()
         if self.coverage.get("unseen"):
             found.append(f"{_count(self.coverage['unseen'], 'changed file')} not looked at")
         # A picture that can't be shown to a model is no reason for doubt.
@@ -291,6 +370,8 @@ class PrReview:
             return "Comment", "Check the unverified evidence before requesting changes."
         if rest:
             return "Comment", f"{_count(rest, 'finding')} to look at"
+        if problems := self.evidence_problems():
+            return "", " ".join(problems)
         if gaps := self.gaps():
             return "", "No findings, but " + ", ".join(gaps) + "."
         if self.pr.count("failed"):

@@ -4414,10 +4414,34 @@ def _approved_builder(*draft):
     )
 
 
+def _wrapped(function, returns_awaitable):
+    """``function``, awaited to the end when what it stands for is a coroutine."""
+    if not returns_awaitable:
+        return function
+
+    async def confirm(*args, **kwargs):
+        return await function(*args, **kwargs)
+
+    return confirm
+
+
 def _confirming(monkeypatch, seen: list):
     from polyglot_ai.ui.panels import chat_loop_ship
 
-    def confirm(panel, route, steps, files, notes, draft, *, branch="", pr_body="", existing=False):
+    async def confirm(
+        panel,
+        route,
+        steps,
+        files,
+        notes,
+        draft,
+        *,
+        branch="",
+        pr_body="",
+        existing=False,
+        unknown_request=False,
+        retry_draft=None,
+    ):
         seen.append({"route": route, "steps": steps, "files": files, "notes": notes})
         return chat_loop_ship.Plan(
             message=draft.message, branch=branch, pr_title=draft.pr_title, pr_body=pr_body
@@ -4526,21 +4550,21 @@ async def test_with_a_remote_the_default_branch_asks_how_the_project_works(
     panel = _panel(
         qtbot, project, _approved_builder(DRAFT), _Model("openai_oauth", [_verdict("approve")])
     )
-    saved = {}
+    saved = panel._settings_for_test
     panel._save_setting = saved.__setitem__
     state = await _run(panel)
     team = "Through pull requests: a team"
     await _until(lambda: team in _buttons(panel), timeout=5.0)
 
     _buttons(panel)[team].click()
-    await _until(lambda: "New branch and PR" in _buttons(panel), timeout=5.0)
+    await _until(lambda: "New branch and push" in _buttons(panel), timeout=5.0)
     from polyglot_ai.ui.panels import chat_loop_ship
 
     assert saved[chat_loop_ship.mode_key(panel)] == "team"
     from PyQt6.QtWidgets import QWidget
 
     card = panel.findChildren(QWidget, "reviewLoopActions")[-1]
-    assert [b.text() for b in card.findChildren(QPushButton)] == ["New branch and PR", "Commit"]
+    assert [b.text() for b in card.findChildren(QPushButton)] == ["New branch and push", "Commit"]
 
     # Without gh the branch is pushed and the compare link is given instead.
     import dataclasses
@@ -4550,9 +4574,13 @@ async def test_with_a_remote_the_default_branch_asks_how_the_project_works(
         chat_loop_ship.ship, "read_facts", lambda root: dataclasses.replace(read(root), gh=False)
     )
     await chat_loop_ship.show_card(panel, state, "team")
-    _buttons(panel)["New branch and PR"].click()
+    _buttons(panel)["New branch and push"].click()
+    await _until(lambda: bool(seen))
+    assert str(bare) not in str(seen)
+    assert chat_loop_ship.GIT_ONLY in seen[0]["steps"]
     await _until(lambda: state.shipped.get("pushed"), timeout=10.0)
     await _until(lambda: any("Pull request not opened" in t for t in _texts(panel)), timeout=5.0)
+    assert "request_repo" not in state.shipped and not state.shipped.get("pending_request")
     assert (
         seen[0]["route"] == "branch_pr"
         and state.shipped["branch"] == "loop/limit-upload-retries-to-five"
@@ -4597,7 +4625,9 @@ async def _ready_to_ship(qtbot, project, monkeypatch, *, remote=False):
         _git(project, "push", "-qu", "origin", branch)
         _git(project, "remote", "set-head", "origin", branch)
     read = ui.ship.read_facts
-    monkeypatch.setattr(ui.ship, "read_facts", lambda root: replace(read(root), gh=False))
+    monkeypatch.setattr(
+        ui.ship, "read_facts", lambda root, **kw: replace(read(root, **kw), gh=False)
+    )
     panel = _panel(
         qtbot, project, _approved_builder(DRAFT), _Model("openai_oauth", [_verdict("approve")])
     )
@@ -4634,8 +4664,8 @@ async def test_changed_checkout_blocks_the_confirmed_action(qtbot, project, monk
     panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
     confirm = ui.confirm
 
-    def switch(*args, **kwargs):
-        plan = confirm(*args, **kwargs)
+    async def switch(*args, **kwargs):
+        plan = await confirm(*args, **kwargs)
         if change == "branch":
             _git(project, "switch", "-qc", "elsewhere")
         elif change == "head":
@@ -4663,7 +4693,7 @@ async def test_git_reservation_prevents_concurrent_chat_or_commit(qtbot, project
     facts = ui.ship.read_facts(project)
     _buttons(panel)["Commit"].click()
     assert panel._shipping and panel._workflow_running
-    assert not ui.start(panel, state, ui.ship.COMMIT, facts, None)
+    assert not await ui.start(panel, state, ui.ship.COMMIT, facts, None)
     panel._input.setPlainText("do the next task")
     panel._on_send()
     assert panel._input.toPlainText() == "do the next task"
@@ -4717,11 +4747,21 @@ async def test_protected_recovery_only_pushes_the_original_object(
 
     monkeypatch.setattr(ui.ship, "push", protect)
     _buttons(panel)["Commit and push"].click()
-    await _until(lambda: "Open a PR" in _buttons(panel) and not panel._shipping)
+    await _until(lambda: "Push commit on new branch" in _buttons(panel) and not panel._shipping)
     original = state.shipped["commit"]
+    status = panel._publication_status
+    assert status.recovery and status.current(panel)
+    assert not status.reason(panel, ui.ship.read_facts(project))
+    assert "Protected branch recovery" in status.describe("feature")
+    from datetime import timedelta
+
+    created = status.created
+    status.created -= timedelta(minutes=6)
+    assert "expired" in status.reason(panel, status.facts)
+    status.created = created
     if changed:
         _git(project, "commit", "--allow-empty", "-qm", "unrelated")
-    _buttons(panel)["Open a PR"].click()
+    _buttons(panel)["Push commit on new branch"].click()
     await _until(lambda: not panel._shipping)
     if changed:
         assert not sent and not state.shipped.get("pushed")
@@ -4735,7 +4775,7 @@ async def test_protected_recovery_only_pushes_the_original_object(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["feature", "head", "branch", "project"])
+@pytest.mark.parametrize("change", ["feature", "head", "branch", "project", "instructions"])
 async def test_release_bound_to_original_default_branch_and_commit(
     qtbot, project, monkeypatch, change
 ):
@@ -4753,6 +4793,8 @@ async def test_release_bound_to_original_default_branch_and_commit(
     monkeypatch.setattr(panel, "_start_stream_task", lambda: sent.append(True))
     if change == "head":
         _git(project, "commit", "--allow-empty", "-qm", "unrelated")
+    elif change == "instructions":
+        (project / "RELEASING.md").write_text("Updated steps")
     elif change == "branch":
         _git(project, "switch", "-qc", "another")
     else:
@@ -4760,6 +4802,11 @@ async def test_release_bound_to_original_default_branch_and_commit(
     _buttons(panel)["Release…"].click()
     await _until(lambda: not panel._shipping)
     assert not sent and not state.shipped.get("release")
+    if change == "instructions":
+        assert any("instructions changed" in t for t in _texts(panel))
+        _buttons(panel)["Release…"].click()
+        await _until(lambda: bool(sent))
+        assert state.shipped["release"] == "RELEASING.md"
 
 
 def test_fallback_pull_request_excludes_private_context_and_old_drafts(qtbot, project):
@@ -4829,7 +4876,14 @@ async def test_project_switch_during_push_prevents_pr_in_another_repository(
 
     monkeypatch.setattr(ui.ship, "push", switched)
     monkeypatch.setattr(ui.ship, "create_pr", lambda *args: prs.append(args))
-    assert ui.start(panel, state, ui.ship.BRANCH_PR, facts, None)
+    assert await ui.start(
+        panel,
+        state,
+        ui.ship.BRANCH_PR,
+        facts,
+        None,
+        preview=ui.publication.preview(project, facts, "solo"),
+    )
     await _until(lambda: not panel._shipping)
     assert state.shipped["pushed"] and pushed == [project.resolve()] and not prs
     assert not state.shipped.get("pr")
@@ -7722,13 +7776,25 @@ async def test_pr_stops_without_sending_another_branch_read(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["github", "gitlab"])
 @pytest.mark.parametrize(
-    "stage", ["current", "closed", "merged", "new_head", "confirmation", "after_commit"]
+    "stage",
+    [
+        "retarget",
+        "merge_base",
+        "author",
+        "current",
+        "closed",
+        "merged",
+        "new_head",
+        "confirmation",
+        "after_commit",
+    ],
 )
 async def test_pr_fix_restores_original_request_and_only_pushes_branch(
     qtbot, project, pr_target, provider, monkeypatch, stage
 ):
     from polyglot_ai.ui.panels import chat_loop_ship as ui
 
+    monkeypatch.setattr(ui.publication, "request_tip", lambda *_: "f" * 40)
     gitlab = provider == "gitlab"
     repo = "gitlab.com/team/sub/tool" if gitlab else "github.com/team/tool"
     url = (
@@ -7742,14 +7808,25 @@ async def test_pr_fix_restores_original_request_and_only_pushes_branch(
     from polyglot_ai.core.review.pr import gitlab as gl, github as gh
     from types import SimpleNamespace
 
-    live = SimpleNamespace(author="sam", fork=False, state="open", branch="feature", head=target[2])
+    live = SimpleNamespace(
+        author="sam",
+        fork=False,
+        state="open",
+        branch="feature",
+        head=target[2],
+        base="main",
+        merge_base="a" * 40,
+    )
     monkeypatch.setattr(gh, "_json", lambda *args: {"login": "sam"})
+    monkeypatch.setattr(gh, "_merge_base", lambda *_: live.merge_base)
+    monkeypatch.setattr(ui.publication, "verify_fork", lambda *_: ui.publication.Fork("sam", 1, 2))
     monkeypatch.setattr(
         gh,
         "_api",
         lambda *args: dict(
             state=live.state,
             merged=live.state == "merged",
+            base=dict(ref=live.base),
             user=dict(login=live.author),
             head=dict(
                 ref=live.branch,
@@ -7783,21 +7860,32 @@ async def test_pr_fix_restores_original_request_and_only_pushes_branch(
     )
     panel = _panel(qtbot, project, _approved_builder(DRAFT), _Model("openai_oauth", [verdict]))
     assert start_loop(
-        panel, "Repair selected findings", pr_target=target, pr_items=["Limit retries"], pr_url=url
+        panel,
+        "Repair selected findings",
+        pr_target=target,
+        pr_items=["Limit retries"],
+        pr_url=url,
+        pr_scope=dict(url=url, target="main", author="sam", merge_base="a" * 40),
     )
     await asyncio.wait_for(panel._workflow_task, timeout=15)
     state = panel._saved_loop = LoopState.from_json(panel._saved_loop.to_json())
     assert state.stop == Stop.APPROVED and state.pr_url == url
     if stage in ("closed", "merged"):
         live.state = stage
+    elif stage == "retarget":
+        live.base = "other"
+    elif stage == "merge_base":
+        live.merge_base = "c" * 40
+    elif stage == "author":
+        live.author = "other"
     elif stage == "new_head":
         live.head = "b" * 40
     elif stage == "confirmation":
         confirm = ui.confirm
 
-        def close_during_confirmation(*args, **kwargs):
+        async def close_during_confirmation(*args, **kwargs):
             live.state = "closed"
-            return confirm(*args, **kwargs)
+            return await confirm(*args, **kwargs)
 
         monkeypatch.setattr(ui, "confirm", close_during_confirmation)
     elif stage == "after_commit":
@@ -7812,7 +7900,7 @@ async def test_pr_fix_restores_original_request_and_only_pushes_branch(
     await ui.show_card(panel, state)
     label = "Commit and push to MR !42" if gitlab else "Commit and push to PR #42"
     assert "Commit and open PR" not in _buttons(panel)
-    if stage in ("closed", "merged", "new_head"):
+    if stage in ("retarget", "merge_base", "author", "closed", "merged", "new_head"):
         assert label not in _buttons(panel) and "Commit" in _buttons(panel)
         assert not calls
         return
@@ -7926,3 +8014,2362 @@ async def test_branch_changed_during_auto_context_never_reaches_builder(qtbot, p
     assert panel._saved_loop.stop == Stop.STOPPED
     assert "PR fixes paused" in panel._saved_loop.stop_detail
     assert "UNRELATED_BRANCH_CONTENT" not in str(panel._current_conversation.messages)
+
+
+def test_passed_repetitions_retain_snapshot_counts():
+    from polyglot_ai.core.review.loop import checks_summary
+    from types import SimpleNamespace
+
+    checks = chat_review_loop.combine_checks(
+        [dict(command="pytest", passed=True, tree=t, identity="one") for t in ("old", "new", "new")]
+    )
+    text = checks_summary(
+        SimpleNamespace(checks=checks, last_tree="new", pause_tree="", pending_tree="")
+    )
+    assert "2 on final files, 1 before changes" in text
+
+
+@pytest.mark.asyncio
+async def test_remote_merge_cancel_confirm_and_reopen(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+    from polyglot_ai.ui.panels import chat_loop_ship, chat_merge
+    from polyglot_ai.core.review.pr import merge_gate as gate
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    url = "https://github.com/acme/demo/pull/1"
+    state.config.security = "auto"
+    state.security = dict(tree=state.last_tree, needed=False)
+    state.checks = [
+        dict(command="pytest", passed=True, tree=state.last_tree, kind="test", output="1 passed")
+    ]
+    state.shipped = dict(
+        commit="a" * 40,
+        branch="topic",
+        pushed=True,
+        pr=url,
+        excluded=0,
+        review_base="b" * 40,
+        review_head="a" * 40,
+        earlier_commits=0,
+    )
+    snapshot = gate.Status(
+        url,
+        "alice",
+        "pr",
+        "open",
+        "topic",
+        "a" * 40,
+        "main",
+        "b" * 40,
+        "success",
+        "approved",
+        ("squash",),
+        (),
+        False,
+        False,
+    )
+    from dataclasses import replace
+
+    snapshot = replace(snapshot, approvals=1, current_approvals=1)
+    calls = []
+    monkeypatch.setattr(gate, "read", lambda *args: snapshot)
+    monkeypatch.setattr(gate, "submit", lambda *args, **kw: calls.append(args) or "merged")
+    chat_loop_ship.offer(panel, state)
+    card = panel.findChild(chat_merge.Card)
+    assert card and not card.merge.isEnabled()
+    card.reload()
+    await _until(lambda: card.merge.isEnabled())
+    from PyQt6.QtWidgets import QLabel, QPlainTextEdit
+
+    dialog = chat_loop_ship.edit_policy(panel, target="github.com/acme/demo", card=card)
+    summary = dialog.findChild(QLabel, "policySummary")
+    assert "Ready to merge" in summary.text() and "@alice" in summary.text()
+    from PyQt6.QtWidgets import QComboBox
+
+    assert "Host requirements" in summary.text() and "Local policy" in summary.text()
+    assert "Policy destination · github.com/acme/demo" in summary.text()
+    assert "CI and approvals checked · unknown" not in summary.text()
+    from PyQt6.QtWidgets import QCheckBox
+
+    ci = next(
+        b
+        for b in dialog.findChildren(QCheckBox)
+        if b.text().startswith("Require successful remote CI")
+    )
+    card.snapshot = replace(snapshot, ci="pending", can_queue=True, blockers=("Waiting for CI",))
+    ci.setChecked(False)
+    assert "Merge immediately · Blocked → Blocked" in summary.text()
+    assert "Enable auto-merge · Blocked → Allowed" in summary.text()
+    card.controls()
+    assert not card.queue.isEnabled()
+    card.snapshot = snapshot
+    ci.setChecked(True)
+    method = dialog.findChild(QComboBox, "preferredMergeMethod")
+    method.setCurrentText("rebase")
+    assert "Preferred method rebase unavailable" in summary.text()
+    assert "Proposed · Ready to merge · squash" in summary.text()
+    assert card.method.currentText() == "squash"
+    actors = []
+    monkeypatch.setattr(chat_loop_ship.shutil, "which", lambda cmd: cmd)
+    monkeypatch.setattr(
+        chat_loop_ship.publication,
+        "current_actor",
+        lambda host, lab: actors.append((host, lab)) or "sam",
+    )
+    dialog.findChild(QComboBox, "repositoryProvider").setCurrentText("GitLab")
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Check connection").click()
+    await _until(lambda: "@sam" in dialog.findChild(QLabel, "providerStatus").text())
+    assert actors == [("github.com", False)]
+    assert "Refresh required" in summary.text() and "Ready to merge" not in summary.text()
+    assert not card.merge.isEnabled()
+    snapshot = replace(snapshot, account="sam")
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Refresh all").click()
+    await _until(lambda: card.merge.isEnabled() and len(actors) == 2)
+    qtbot.waitUntil(lambda: "Ready to merge" in summary.text())
+    assert "@sam" in summary.text()
+    actor = chat_loop_ship.publication.current_actor
+
+    def signed_out(*_):
+        raise chat_loop_ship.publication.Error("signed out")
+
+    monkeypatch.setattr(chat_loop_ship.publication, "current_actor", signed_out)
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Check connection").click()
+    await _until(
+        lambda: (
+            "Connection or access unverified" in dialog.findChild(QLabel, "providerStatus").text()
+        )
+    )
+    assert "Refresh required" in summary.text() and "Ready to merge" not in summary.text()
+    assert not card.merge.isEnabled() and not card.queue.isEnabled() and card.snapshot is None
+    monkeypatch.setattr(chat_loop_ship.publication, "current_actor", actor)
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Refresh all").click()
+    await _until(lambda: card.merge.isEnabled() and len(actors) == 3)
+    qtbot.waitUntil(lambda: "Ready to merge" in summary.text())
+    dialog.findChild(QPlainTextEdit).setPlainText("QA: bob")
+    assert "Merge blocked" in summary.text() and "QA: bob" in summary.text()
+    assert "Current · Ready to merge" in summary.text() and "New blocker" in summary.text()
+    assert "Proposed · Merge blocked" in summary.text()
+    card.snapshot = replace(
+        snapshot, ci="failed", current_approvals=0, blockers=("Unresolved discussions",)
+    )
+    dialog.findChild(QPlainTextEdit).setPlainText("QA: bob\nBackend: jane")
+    for blocker in (
+        "Remote CI",
+        "Latest revision approval",
+        "QA: bob",
+        "Backend: jane",
+        "Unresolved discussions",
+    ):
+        assert any("✗" in row and blocker in row for row in summary.text().splitlines())
+    assert "✓ Security verification" in summary.text()
+    card.snapshot = snapshot
+    dialog.reject()
+    panel._policy_saving = True
+    card.controls()
+    assert not card.merge.isEnabled()
+    card.confirm(False)
+    assert not card.busy and not calls
+    panel._policy_saving = False
+    card.controls()
+    card.merge.click()
+    box = card.findChild(QMessageBox)
+    assert box.defaultButton() == box.button(QMessageBox.StandardButton.Cancel)
+    box.reject()
+    assert not calls
+    card.merge.click()
+    box = next(b for b in card.findChildren(QMessageBox) if b.isVisible())
+    next(b for b in box.buttons() if b.text() == "Merge now").click()
+    await _until(lambda: not panel._shipping)
+    assert calls == [(snapshot, "squash")] and state.shipped["merged"]
+    assert not card.merge.isEnabled()
+    snapshot = replace(snapshot, state="merged", merge_commit="c" * 40)
+    state.shipped.update(checkout="bound", fork=True)
+    card.reload()
+    await _until(lambda: bool(card.followups))
+    assert snapshot.merge_commit in card.label.text()
+    assert [b.text() for b in card.followups] == [
+        "View merged changes",
+        "Sync fork with upstream…",
+        "Delete local feature branch…",
+        "Done",
+    ]
+    card.followups[-1].click()
+    assert all(b.isHidden() for b in card.followups)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("note", ["src/upload.py:1", "Reviewed the changed implementation"])
+async def test_ordinary_approval_after_checks_has_no_false_pending_warning(
+    qtbot, project, monkeypatch, note
+):
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_say("Done."), _run_command(2, "pytest"), _say("They pass.")],
+        [_met(note)],
+        lambda command: "3 passed",
+    )
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and len(reviewer.requests) == 1 and state.requirements
+    assert not state.requirements[0].get("prior")
+    assert "pending revalidation" not in chat_review_loop.report(state, {})
+
+
+@pytest.mark.asyncio
+async def test_shipping_card_explains_and_excludes_withheld_paths(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    state.approved.update(
+        {".env": [0, "withheld"], ".env.example": [0, "key", "template", "withheld"]}
+    )
+    await ui.show_card(panel, state)
+    assert "3 reviewed paths · 1 eligible · 2 excluded" in "\n".join(_texts(panel))
+    assert "Excluded from this commit · .env, .env.example" in "\n".join(_texts(panel))
+    assert "Inspect templates…" in _buttons(panel)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert seen[-1]["files"] == ["src/upload.py"] and state.shipped["excluded"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unchanged", "head", "branch", "remote"])
+async def test_publish_local_commit_after_reopening(qtbot, project, monkeypatch, change):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: "Push" in _buttons(panel))
+    assert not state.shipped.get("pushed")
+    old = _buttons(panel)["Push"]
+    saved = panel._saved_loop = LoopState.from_json(state.to_json())
+    if change == "head":
+        _git(project, "commit", "--allow-empty", "-qm", "another")
+    elif change == "branch":
+        _git(project, "switch", "-qc", "other")
+    elif change == "remote":
+        _git(project, "remote", "set-url", "origin", str(project.parent / "different.git"))
+    await ui.show_card(panel, saved)
+    old.click()
+    assert not panel._shipping
+    if change != "unchanged":
+        said = "has newer commits than" if change == "head" else "Publication paused"
+        assert said in " ".join(_texts(panel))
+        return
+    assert _buttons(panel)["Push"] is not old
+    _buttons(panel)["Push"].click()
+    await _until(lambda: not panel._shipping)
+    assert saved.shipped["pushed"] and len(seen) == 2 and not seen[1]["files"]
+    assert (
+        _git(project.parent / "remote.git", "rev-parse", saved.shipped["branch"]).strip()
+        == state.shipped["commit"]
+    )
+    assert _git(project, "rev-list", "--count", "HEAD").strip() == "2"
+
+
+@pytest.mark.asyncio
+async def test_fork_publishes_only_to_origin_and_requests_upstream(qtbot, project, monkeypatch):
+    from dataclasses import replace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    upstream = project.parent / "upstream.git"
+    origin = project.parent / "remote.git"
+    _git(project, "clone", "--bare", "-q", str(origin), str(upstream))
+    _git(project, "remote", "add", "upstream", str(upstream))
+    initial = _git(project, "rev-parse", "HEAD").strip()
+    original = ui.ship.read_facts
+
+    def read(root, *, fork=False):
+        facts = original(root, fork=fork)
+        return replace(
+            facts,
+            fork=fork,
+            gh=True,
+            remote_url="github.com:me/app.git",
+            target_url="github.com:team/app.git",
+            target_id="upstream",
+        )
+
+    monkeypatch.setattr(ui.ship, "read_facts", read)
+    created = []
+
+    def create(*args, **kwargs):
+        created.append((args, kwargs))
+        return "https://github.com/team/app/pull/7"
+
+    monkeypatch.setattr(ui.publication.github, "posting_token", lambda *_: "pinned")
+    monkeypatch.setattr(ui.ship, "create_pr", create)
+    monkeypatch.setattr(
+        ui.publication,
+        "bind",
+        lambda url, head, source, branch: ui.publication.Request(
+            url, head, source, branch, "me", original(project).default
+        ),
+    )
+    monkeypatch.setattr(ui.publication, "verify_fork", lambda *_: ui.publication.Fork("me", 1, 2))
+    ui.set_project_mode(panel, ui.ship.FORK)
+    await ui.show_card(panel, state)
+    _buttons(panel)["New branch and PR"].click()
+    await _until(lambda: not panel._shipping)
+    assert state.shipped.get("pushed") and state.shipped["pr"].endswith("/7")
+    assert state.shipped["review_base"] == initial and state.shipped["earlier_commits"] == 0
+    branch = state.shipped["branch"]
+    assert (
+        created[0][0][2] == "me:" + branch and created[0][1]["repository"] == "github.com/team/app"
+    )
+    assert "github.com/me/app" in " ".join(seen[0]["notes"])
+    assert _git(origin, "rev-parse", branch).strip() == state.shipped["commit"]
+    assert _git(upstream, "rev-parse", "HEAD").strip() == initial
+    assert not _git(upstream, "branch", "--list", branch).strip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["confirmation", "commit", "reopen", "unchanged"])
+async def test_discovered_request_guard_through_publication(qtbot, project, monkeypatch, stage):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+    from dataclasses import replace
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    _git(project, "switch", "-qc", "topic")
+    _git(project, "push", "-qu", "origin", "topic")
+    head = _git(project, "rev-parse", "HEAD").strip()
+    source = "github.com/team/app"
+    url = "https://github.com/team/app/pull/7"
+    read = ui.ship.read_facts
+    monkeypatch.setattr(
+        ui.ship,
+        "read_facts",
+        lambda root: replace(
+            read(root),
+            gh=True,
+            remote_url=f"https://{source}.git",
+            target_url=f"https://{source}.git",
+        ),
+    )
+    pub = ui.publication
+    target = [read(project).default]
+    monkeypatch.setattr(
+        pub, "discover", lambda *a: pub.Request(url, head, source, "topic", "me", target[0])
+    )
+    monkeypatch.setattr(
+        pub, "bind", lambda *a: pub.Request(url, head, source, "topic", "me", target[0])
+    )
+    await ui.show_card(panel, state)
+    if stage == "reopen":
+        _buttons(panel)["Commit"].click()
+        await _until(lambda: "Push to PR #7" in _buttons(panel))
+        saved = panel._saved_loop = LoopState.from_json(state.to_json())
+        target[0] = "release"
+        await ui.show_card(panel, saved)
+        assert "original request changed" in " ".join(_texts(panel))
+        return
+    if stage in ("confirmation", "commit"):
+        parent, name = (ui, "confirm") if stage == "confirmation" else (ui.ship, "commit")
+        func = getattr(parent, name)
+
+        def retarget(*args, **kwargs):
+            result = func(*args, **kwargs)
+            target[0] = "release"
+            return result
+
+        monkeypatch.setattr(parent, name, _wrapped(retarget, stage == "confirmation"))
+    _buttons(panel)["Commit and push to PR #7"].click()
+    await _until(lambda: not panel._shipping)
+    tip = _git(project.parent / "remote.git", "rev-parse", "topic").strip()
+    if stage == "unchanged":
+        assert state.shipped["pushed"] and tip == state.shipped["commit"]
+    else:
+        assert tip == head and not state.shipped.get("pushed")
+        assert bool(state.shipped.get("commit")) == (stage == "commit")
+
+
+def test_publication_policy_by_mode_and_project(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QDialog, QCheckBox, QComboBox
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    repo = "github.com/team/app"
+    monkeypatch.setattr(ui, "repository_resolution", lambda *_: (repo, ""))
+    ui.set_project_mode(panel, ui.ship.TEAM)
+
+    def choose(dialog):
+        boxes = dialog.findChildren(QCheckBox)
+        assert not next(b for b in boxes if "direct default" in b.text()).isEnabled()
+        next(b for b in boxes if "human approval" in b.text()).setChecked(True)
+        dialog.findChild(QComboBox, "preferredMergeMethod").setCurrentText("squash")
+        next(b for b in boxes if "cleanup" in b.text()).setChecked(False)
+        return QDialog.DialogCode.Accepted
+
+    from PyQt6.QtWidgets import QDialogButtonBox
+
+    dialog = ui.edit_policy(panel)
+    choose(dialog)
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+    remote, _ = ui.repository_rules(panel, repo)
+    assert remote.approval and remote.method == "squash" and remote.cleanup
+    assert not ui.policy(panel).cleanup and ui.policy(panel).method == "repository"
+    ui.set_project_mode(panel, ui.ship.SOLO)
+    assert ui.policy(panel).direct and ui.policy(panel).cleanup
+    ui.set_project_mode(panel, ui.ship.TEAM)
+    assert not ui.policy(panel).cleanup
+    panel._get_project_root = lambda: project.parent / "other"
+    assert ui.policy(panel, ui.ship.TEAM).cleanup
+    assert ui.repository_rules(panel, repo)[0] == remote
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_resume_request_after_interrupted_creation(qtbot, project, monkeypatch, existing):
+    from dataclasses import replace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    read = ui.ship.read_facts
+
+    def facts(root, *, fork=False):
+        return replace(
+            read(root),
+            gh=True,
+            remote_url="github.com:me/demo.git",
+            target_url="github.com:me/demo.git",
+        )
+
+    monkeypatch.setattr(ui.ship, "read_facts", facts)
+    monkeypatch.setattr(ui.publication.github, "posting_token", lambda *_: "pinned")
+    monkeypatch.setattr(ui.publication, "current_actor", lambda *_: "me")
+    monkeypatch.setattr(ui.publication, "discover", lambda *_: None)
+    calls = []
+
+    def create(*args, **kw):
+        calls.append("create")
+        if len(calls) == 1:
+            raise ui.ship.ShipError("Response lost")
+        return "https://github.com/me/demo/pull/7"
+
+    monkeypatch.setattr(ui.ship, "create_pr", create)
+    ui.set_project_mode(panel, ui.ship.TEAM)
+    await ui.show_card(panel, state)
+    _buttons(panel)["New branch and PR"].click()
+    await _until(lambda: not panel._shipping)
+    assert state.shipped["pushed"] and state.shipped["pending_request"]
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    f = facts(project)
+    req = ui.publication.Request(
+        "https://github.com/me/demo/pull/7", f.head, "github.com/me/demo", f.branch, "me", f.default
+    )
+    monkeypatch.setattr(ui.publication, "bind", lambda *_: req)
+    if existing:
+        monkeypatch.setattr(ui.publication, "discover", lambda *_: req)
+    monkeypatch.setattr(ui.ship, "commit", lambda *_a, **kw: pytest.fail("duplicate commit"))
+    monkeypatch.setattr(ui.ship, "push", lambda *_a, **kw: pytest.fail("duplicate push"))
+    from polyglot_ai.ui.panels import chat_merge
+
+    monkeypatch.setattr(chat_merge, "after_push", lambda *_: None)
+    ui.offer(panel, state)
+    panel._policy_saving = True
+    _buttons(panel)["Check or resume request…"].click()
+    assert not panel._shipping and calls == ["create"]
+    panel._policy_saving = False
+    if not existing:
+        monkeypatch.setattr(ui.publication, "current_actor", lambda *_: "other")
+        _buttons(panel)["Check or resume request…"].click()
+        await _until(lambda: not panel._shipping)
+        assert not state.shipped.get("pr") and calls == ["create"]
+        assert "original publishing account" in " ".join(_texts(panel))
+        monkeypatch.setattr(ui.publication, "current_actor", lambda *_: "me")
+        for change in ("workflow", "provider"):
+            with monkeypatch.context() as context:
+
+                def change_settings(*_):
+                    key = ui.repo_key("github.com/me/demo") + ".rules"
+                    if change == "workflow":
+                        panel._settings_for_test[ui.mode_key(panel)] = "solo"
+                    else:
+                        panel._settings_for_test[key] = dict(provider="gitlab")
+
+                context.setattr(ui.publication, "discover", change_settings)
+                _buttons(panel)["Check or resume request…"].click()
+                await _until(lambda: not panel._shipping)
+                assert calls == ["create"] and state.shipped["pending_request"]
+                panel._settings_for_test[ui.mode_key(panel)] = "team"
+                panel._settings_for_test.pop(ui.repo_key("github.com/me/demo") + ".rules", None)
+    _buttons(panel)["Check or resume request…"].click()
+    await _until(lambda: not panel._shipping)
+    assert state.shipped.get("pr") == req.url and not state.shipped["pending_request"]
+    assert len(calls) == (1 if existing else 2)
+    assert facts(project).head == f.head
+
+
+@pytest.mark.parametrize("answer", [("", False), ("invalid name", True)])
+def test_cancelled_reviewers_keep_polling(qtbot, monkeypatch, answer):
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QInputDialog, QLabel
+    from polyglot_ai.ui.panels.chat_merge import Card
+
+    timer = QTimer()
+    timer.start(20000)
+    label = QLabel()
+    qtbot.addWidget(label)
+    card = SimpleNamespace(
+        current=lambda: True,
+        busy=False,
+        panel=SimpleNamespace(_workflow_running=False, _streaming=False),
+        snapshot=SimpleNamespace(author="sam"),
+        timer=timer,
+        label=label,
+    )
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_: answer)
+    Card.manage(card, True)
+    assert timer.isActive()
+    timer.stop()
+
+
+@pytest.mark.asyncio
+async def test_local_commit_shortcut_and_preferences(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    panel._save_setting(
+        ui.mode_key(panel) + ".policy.solo", dict(prefix="[tasks]", include_body=False)
+    )
+    await ui.show_card(panel, state)
+    button = _buttons(panel)["Commit"]
+    assert button.shortcut().toString() == "Ctrl+Alt+K"
+    choices = []
+
+    async def cancel(panel, route, steps, files, notes, draft, **kwargs):
+        choices.append((route, draft.subject, draft.body))
+
+    monkeypatch.setattr(ui, "confirm", cancel)
+    button.click()
+    await _until(lambda: not panel._shipping)
+    assert button.isEnabled()
+    assert choices == [(ui.ship.COMMIT, "[tasks] Limit upload retries to five", "")]
+    assert not state.shipped
+
+
+def test_policy_screen_saves_remote_groups_separately(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QDialog, QPlainTextEdit, QTabWidget
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    ui.set_project_mode(panel, ui.ship.SOLO)
+
+    def choose(dialog):
+        assert dialog.findChild(QTabWidget).count() == 3
+        dialog.findChild(QPlainTextEdit).setPlainText("sam, bob\nalice")
+        return QDialog.DialogCode.Accepted
+
+    from PyQt6.QtWidgets import QDialogButtonBox
+
+    dialog = ui.edit_policy(panel, target="github.com/team/app")
+    choose(dialog)
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+    policy, _ = ui.remote_policy(panel, "https://github.com/team/app/pull/1", "")
+    assert policy.groups == "sam, bob\nalice" and policy.latest
+    assert ui.policy(panel).direct and not ui.policy(panel).groups
+
+
+def test_policy_overview_confirmation_and_saved_destinations(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import (
+        QComboBox,
+        QPlainTextEdit,
+        QDialogButtonBox,
+        QMessageBox,
+        QTabWidget,
+        QPushButton,
+        QLabel,
+    )
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_pr_review
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    data = panel._settings_for_test
+    panel._save_setting = data.__setitem__
+    repo = "code.example.org/org/app"
+    _git(project, "remote", "add", "origin", f"https://{repo}.git")
+    ui.set_project_mode(panel, ui.ship.SOLO)
+    answers = iter([QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes])
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: next(answers))
+
+    def edit(dialog):
+        tabs = dialog.findChild(QTabWidget)
+        assert tabs.count() == 4 and tabs.tabText(0) == "Overview"
+        assert any(
+            "Local publication · Individual" in label.text()
+            for label in dialog.findChildren(QLabel)
+        )
+        dialog.findChild(QComboBox, "repositoryProvider").setCurrentText("GitLab")
+        groups = dialog.findChild(QPlainTextEdit)
+        groups.setPlainText("Backend: sam")
+        next(b for b in tabs.widget(3).findChildren(QPushButton) if "Reset" in b.text()).click()
+        assert not groups.toPlainText()
+        save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+        groups.setPlainText("Backend: bad name")
+        save.click()
+        assert not dialog.result()
+        groups.setPlainText("Backend: sam")
+        dialog.findChild(QComboBox, "mergePreset").activated.emit(1)
+        save.click()
+        assert not dialog.result() and not ui.saved_repositories(data)
+        save.click()
+        return dialog.result()
+
+    edit(ui.edit_policy(panel))
+    assert ui.saved_repositories(data) == [repo]
+    assert ui.provider_for(panel, repo) == "gitlab"
+    assert chat_pr_review.review_destination(panel) == (repo, True)
+    opened = []
+    monkeypatch.setattr(chat_pr_review, "begin", lambda panel, url, *a, **k: opened.append(url))
+    chat_pr_review.handle_pr_command(panel, "42")
+    assert opened == ["https://code.example.org/org/app/-/merge_requests/42"]
+    rules, _ = ui.repository_rules(panel, repo)
+    assert not rules.ci and not rules.latest and rules.groups == "Backend: sam"
+    ui.set_project_mode(panel, ui.ship.FORK)
+    assert ui.repository_rules(panel, repo)[0] == rules
+    assert not ui.policy(panel).direct
+
+
+@pytest.mark.asyncio
+async def test_method_override_and_cleanup_after_policy_change(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_merge, pr_workspace
+    from polyglot_ai.core.review.pr import post_merge, merge_gate
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    url = "https://github.com/team/app/pull/1"
+    state.shipped = dict(commit="a" * 40, pr=url, checkout="bound", pushed=True)
+    card = chat_merge.Card(panel, url, "a" * 40, state=state)
+    card.timer.stop()
+    methods = ("merge", "squash")
+    card.update_methods(methods)
+    panel._save_setting(ui.repo_key("github.com/team/app") + ".rules", dict(method="squash"))
+    card.update_methods(methods)
+    assert card.method.currentText() == "squash"
+    card.method.textActivated.emit("merge")
+    card.update_methods(methods)
+    assert card.method.currentText() == "merge"
+    card.update_methods(("squash",))
+    card.update_methods(methods)
+    assert card.method.currentText() == "squash"
+    card.snapshot = merge_gate.Status(
+        url,
+        "alice",
+        "id",
+        "merged",
+        "topic",
+        "a" * 40,
+        "main",
+        "b" * 40,
+        "success",
+        "approved",
+        methods,
+        (),
+        False,
+        False,
+    )
+    card.show_receipt(card.snapshot)
+    key = ui.mode_key(panel) + ".policy.solo"
+
+    async def disable(*args, **kwargs):
+        panel._save_setting(key, dict(cleanup=False))
+        return True
+
+    monkeypatch.setattr(pr_workspace, "confirm", disable)
+    monkeypatch.setattr(
+        post_merge, "prepare", lambda *a: type("Plan", (), {"describe": lambda self: "delete"})()
+    )
+    monkeypatch.setattr(merge_gate, "read", lambda *a: pytest.fail("cleanup no longer allowed"))
+    monkeypatch.setattr(
+        post_merge, "execute", lambda *a: pytest.fail("deleted despite disabled cleanup")
+    )
+    await card.follow_up("delete", "Delete")
+    card.update_cleanup()
+    assert card.followups[-2].isHidden()
+    panel._save_setting(key, dict(cleanup=True))
+    card.update_cleanup()
+    assert not card.followups[-2].isHidden()
+
+
+@pytest.mark.asyncio
+async def test_manual_github_handoff_restores_after_cli_login(qtbot, project, monkeypatch):
+    from dataclasses import replace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_merge, pr_workspace
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    original = ui.ship.read_facts
+    installed = False
+
+    def facts(root, *, fork=False):
+        return replace(
+            original(root),
+            gh=installed,
+            remote_url="github.com:me/demo.git",
+            target_url="github.com:me/demo.git",
+        )
+
+    monkeypatch.setattr(ui.ship, "read_facts", facts)
+    ui.set_project_mode(panel, ui.ship.TEAM)
+    await ui.show_card(panel, state)
+    _buttons(panel)["New branch and push, then continue on GitHub"].click()
+    await _until(lambda: not panel._shipping)
+    assert (
+        state.shipped["earlier_commits"] == 0
+        and state.shipped["review_head"] == state.shipped["commit"]
+    )
+    assert state.shipped["manual_request"] and "Continue on GitHub" in seen[-1]["steps"][-1]
+    installed = True
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    f = facts(project)
+    req = ui.publication.Request(
+        "https://github.com/me/demo/pull/5",
+        f.head,
+        "github.com/me/demo",
+        f.branch,
+        "alice",
+        f.default,
+    )
+    monkeypatch.setattr(ui.publication, "discover", lambda *args: req)
+    monkeypatch.setattr(chat_merge, "after_push", lambda *a: None)
+    monkeypatch.setattr(ui.ship, "push", lambda *a, **kw: pytest.fail("repeated push"))
+    answers = iter([False, True])
+
+    async def answer(*a, **kw):
+        assert "@alice" in a[2] and f.head in a[3]
+        confirmed = next(answers)
+        if confirmed:
+            _git(project.parent / "remote.git", "branch", "coworker/search", f.head)
+        return confirmed
+
+    monkeypatch.setattr(pr_workspace, "confirm", answer)
+    await ui.retry_request(panel, state, panel._current_conversation)
+    assert state.shipped["manual_request"] and not state.shipped.get("pr")
+    await ui.retry_request(panel, state, panel._current_conversation)
+    assert state.shipped["pr"] == req.url and state.shipped["request_actor"] == "alice"
+    assert state.shipped["earlier_commits"] == 0 and state.shipped["review_head"] == f.head
+
+
+@pytest.mark.asyncio
+async def test_saved_repository_picker_reopens_persisted_destination(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QLineEdit, QListWidget
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+    from types import SimpleNamespace
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    persisted = {}
+
+    async def save(changes):
+        await asyncio.sleep(0)
+        persisted.update(changes)
+
+    panel._settings = SimpleNamespace(set_many=save, get_all=lambda: persisted)
+    repo = "code.example.org/team/app"
+    key = ui.repo_key(repo) + ".rules"
+    ui.save_preferences(panel, {key: dict(repository=repo, groups="QA: alex")})
+    await _until(lambda: key in persisted)
+    selected = []
+    monkeypatch.setattr(ui, "edit_policy", lambda panel, *, target: selected.append(target))
+    dialog = ui.manage_policies(panel)
+    search = dialog.findChild(QLineEdit)
+    listing = dialog.findChild(QListWidget)
+    search.setText("nothing")
+    assert not listing.count()
+    search.setText("TEAM")
+    listing.itemDoubleClicked.emit(listing.currentItem())
+    assert selected == [repo]
+
+
+def test_fork_review_commands_use_upstream_or_require_explicit_url(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_pr_review as pr
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    ui.set_project_mode(panel, ui.ship.FORK)
+    target = "github.com/upstream/repo"
+    monkeypatch.setattr(
+        ui, "repository_resolution", lambda root, mode: (target, "Cannot identify upstream.")
+    )
+    seen = []
+    monkeypatch.setattr(pr, "begin", lambda panel, url, *a, **kw: seen.append(url))
+    monkeypatch.setattr(pr, "show_open", lambda panel, *a, **kw: seen.append(kw["repository"]))
+    pr.handle_pr_command(panel, "list")
+    pr.handle_pr_command(panel, "4")
+    target = ""
+    pr.handle_pr_command(panel, "5")
+    pr.handle_pr_command(panel, "https://github.com/other/org/pull/6")
+    assert seen == [
+        "github.com/upstream/repo",
+        "https://github.com/upstream/repo/pull/4",
+        "https://github.com/other/org/pull/6",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_loop_earlier_commits_require_full_review_for_merge_and_queue(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_merge, chat_pr_review
+    from polyglot_ai.core.review.pr import merge_gate
+    from dataclasses import replace
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    real = ui.ship.read_facts
+    _git(project, "commit", "--allow-empty", "-m", "Earlier work")
+
+    def facts(root, *, fork=False):
+        return replace(
+            real(root),
+            gh=False,
+            remote_url="github.com:me/app.git",
+            target_url="github.com:me/app.git",
+        )
+
+    monkeypatch.setattr(ui.ship, "read_facts", facts)
+    ui.set_project_mode(panel, ui.ship.TEAM)
+    await ui.show_card(panel, state)
+    _buttons(panel)["New branch and push, then continue on GitHub"].click()
+    await _until(lambda: not panel._shipping)
+    assert state.shipped["earlier_commits"] == 1
+    url = "https://github.com/me/app/pull/3"
+    state.shipped.update(pr=url, pending_request=False)
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    head = state.shipped["commit"]
+    status = merge_gate.Status(
+        url,
+        "me",
+        "id",
+        "open",
+        state.shipped["branch"],
+        head,
+        "main",
+        state.shipped["review_base"],
+        "success",
+        "approved",
+        ("merge",),
+        (),
+        False,
+        False,
+        approvals=1,
+        current_approvals=1,
+    )
+    monkeypatch.setattr(merge_gate, "read", lambda *a: status)
+    card = chat_merge.after_push(panel, state)
+    card.reload()
+    await _until(lambda: card.snapshot is not None)
+    assert "1 earlier commit" in card.local_problem() and not card.merge.isEnabled()
+    card.snapshot = replace(status, can_queue=True, blockers=("Waiting for CI",))
+    card.controls()
+    assert not card.queue.isEnabled()
+    calls = []
+    monkeypatch.setattr(
+        chat_pr_review, "begin", lambda panel, url, depth, again: calls.append((url, again))
+    )
+    assert card.again.text() == "Review full PR"
+    card.again.click()
+    assert calls == [(url, False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["team", "fork", "solo"])
+async def test_ask_first_invalidates_all_existing_publish_modes(qtbot, project, monkeypatch, mode):
+    from types import SimpleNamespace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    panel._settings_for_test[ui.mode_key(panel)] = mode
+    button = _buttons(panel)["Commit"]
+    ui.set_project_mode(panel, None)
+    assert not button.isEnabled() and button.shortcut().isEmpty()
+    button.click()
+    assert not seen
+    await _until(lambda: "Through pull requests: a team" in _buttons(panel))
+    op = ui._Operation(panel, state, panel._current_conversation, project, object())
+    preview = SimpleNamespace(
+        mode=mode, source_default="main", routes=lambda _: [ui.ship.COMMIT_PR]
+    )
+    with pytest.raises(ui.ship.ShipError, match="settings changed"):
+        await op.verify_request(SimpleNamespace(preview=preview), ui.ship.COMMIT_PR, "topic")
+
+
+@pytest.mark.asyncio
+async def test_policy_atomic_retry_history_login_and_removal(qtbot, project, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QDialogButtonBox, QLabel, QMessageBox, QPlainTextEdit, QComboBox
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    repo = "code.example.org/team/demo"
+    key = ui.repo_key(repo)
+    local = ui.mode_key(panel) + ".policy.None"
+    settings = panel._settings_for_test
+    settings[key + ".rules"] = dict(repository=repo, groups="QA: sam", provider="gitlab")
+    settings[key + ".policy.team"] = dict(groups="old")
+    attempts = []
+
+    async def save(changes):
+        attempts.append(changes)
+        if len(attempts) == 1:
+            raise OSError("disk full")
+        settings.update(changes)
+
+    async def delete(keys):
+        for k in keys:
+            settings.pop(k, None)
+
+    panel._settings = SimpleNamespace(
+        set_many=save, delete_many=delete, get=settings.get, get_all=lambda: settings
+    )
+    monkeypatch.setattr(ui, "repository_resolution", lambda *_: (repo, ""))
+    monkeypatch.setattr(ui.shutil, "which", lambda name: name)
+    actors = []
+    monkeypatch.setattr(
+        ui.publication, "current_actor", lambda host, lab: actors.append((host, lab)) or "alice"
+    )
+
+    def click(dialog, label):
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == label).click()
+
+    dialog = ui.edit_policy(panel)
+    click(dialog, "Check connection")
+    await _until(lambda: "@alice" in dialog.findChild(QLabel, "providerStatus").text())
+    assert actors == [("code.example.org", True)]
+    groups = dialog.findChild(QPlainTextEdit)
+    groups.setPlainText("QA: sam\nUI: joe")
+    button = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+    button.click()
+    assert panel._policy_saving and not dialog.isEnabled()
+    assert not ui.save_preferences(panel, {"extra": 1})
+    await _until(lambda: not panel._policy_saving)
+    assert dialog.isEnabled() and dialog.isVisible() and "joe" in groups.toPlainText()
+    assert any("not saved" in x.text() for x in dialog.findChildren(QLabel))
+    assert local not in settings and key + ".history" not in settings
+    button.click()
+    await _until(lambda: not panel._policy_saving)
+    assert len(attempts) == 2 and attempts[1].keys() == {local, key + ".rules", key + ".history"}
+    assert "joe" in settings[key + ".rules"]["groups"]
+    dialog = ui.edit_policy(panel, target=repo)
+    assert dialog.findChild(QComboBox, "policyHistory").count() == 1
+    click(dialog, "Restore previous rules")
+    assert dialog.findChild(QPlainTextEdit).toPlainText() == "QA: sam"
+    assert "joe" in settings[key + ".rules"]["groups"]
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Cancel)
+    click(dialog, "Save")
+    assert not dialog.result() and len(attempts) == 2
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    click(dialog, "Save")
+    await _until(lambda: not panel._policy_saving)
+    assert settings[key + ".rules"]["groups"] == "QA: sam"
+    dialog = ui.manage_policies(panel)
+    click(dialog, "Remove policy…")
+    await _until(lambda: not panel._policy_saving)
+    assert local in settings and not any(k.startswith(key) for k in settings)
+    rules, _ = ui.repository_rules(panel, repo)
+    assert rules.latest and rules.ci and not rules.groups
+
+
+@pytest.mark.asyncio
+async def test_protected_branch_waits_for_persistence_and_allows_retry(qtbot, project, monkeypatch):
+    from types import SimpleNamespace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    gate = asyncio.Event()
+    saves = []
+    data = panel._settings_for_test
+
+    async def save(changes):
+        saves.append(changes)
+        await gate.wait()
+        if len(saves) == 1:
+            raise OSError("disk full")
+        data.update(changes)
+
+    panel._settings = SimpleNamespace(set_many=save, get=data.get)
+
+    def protected(*a, **kwargs):
+        raise ui.ship.ShipError("protected", protected=True)
+
+    monkeypatch.setattr(ui.ship, "push", protected)
+    _buttons(panel)["Commit and push"].click()
+    await _until(lambda: bool(saves))
+    head = state.shipped["commit"]
+    assert "Push commit on new branch" not in _buttons(panel)
+    assert ui.project_mode(panel) == "solo"
+    gate.set()
+    await _until(lambda: "Retry Team setup" in _buttons(panel))
+    assert "Push commit on new branch" not in _buttons(panel)
+    _buttons(panel)["Retry Team setup"].click()
+    await _until(lambda: "Push commit on new branch" in _buttons(panel))
+    assert ui.project_mode(panel) == "team"
+    assert len(saves) == 2 and state.shipped["commit"] == head and not state.shipped.get("pushed")
+
+
+def test_policy_case_history_comparison_and_fork_preset(qtbot, project):
+    from PyQt6.QtWidgets import QCheckBox, QComboBox, QDialogButtonBox, QLabel, QPlainTextEdit
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    data = panel._settings_for_test
+    panel._save_setting = data.__setitem__
+    repo = "github.com/Team/Demo"
+    key = ui.repo_key(repo)
+    data[key + ".rules"] = dict(
+        repository=repo, groups="QA: bob", method="merge", ci=False, approval=True
+    )
+    data[key + ".history"] = [dict(time="yesterday", rules=dict(repository=repo, method="squash"))]
+    dialog = ui.edit_policy(panel, target=repo.lower())
+    previous = dialog.findChild(QComboBox, "policyHistory")
+    assert (
+        previous.count() == 1
+        and "yesterday" in previous.currentText()
+        and "→" in previous.currentText()
+    )
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Compare").click()
+    comparison = next(v for v in dialog.findChildren(QPlainTextEdit) if v.isReadOnly())
+    assert "merge → squash" in comparison.toPlainText()
+    comparison.window().reject()
+    groups = next(v for v in dialog.findChildren(QPlainTextEdit) if not v.isReadOnly())
+    assert groups.toPlainText() == "QA: bob"
+    groups.setPlainText("Backend: sam")
+    dialog.findChild(QComboBox, "mergePreset").activated.emit(3)
+    assert "QA: bob" in groups.toPlainText() and "Backend: sam" in groups.toPlainText()
+    assert all(
+        b.isChecked() for b in dialog.findChildren(QCheckBox) if b.text().startswith("Require")
+    )
+    summary = dialog.findChild(QLabel, "policySummary").text()
+    assert "Remote CI · Off → On" in summary and "None → Backend: sam" in summary
+    assert not data[key + ".rules"]["ci"]
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+    assert data[key + ".rules"]["method"] == "merge" and data[key + ".rules"]["ci"]
+    assert [e["rules"]["method"] for e in data[key + ".history"]] == ["merge", "squash"]
+
+
+@pytest.mark.asyncio
+async def test_policy_overview_fork_destination_and_access(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QLabel
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    _git(project, "remote", "add", "origin", "ssh://git@github.com:2222/me/demo.git")
+    _git(project, "remote", "add", "upstream", "https://github.com/org/demo.git")
+    ui.set_project_mode(panel, ui.ship.FORK)
+    calls = []
+    which = ui.shutil.which
+    monkeypatch.setattr(ui.shutil, "which", lambda cmd: which(cmd) if cmd == "ssh" else cmd)
+    monkeypatch.setattr(
+        ui.publication,
+        "verify_fork",
+        lambda *args: calls.append(args) or ui.publication.Fork("sam", 1, 2),
+    )
+    dialog = ui.edit_policy(panel)
+    summary = dialog.findChild(QLabel, "policySummary").text()
+    assert "origin · github.com/me/demo" in summary and "Upstream · github.com/org/demo" in summary
+    assert "2222" not in summary and not calls
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Check connection").click()
+    await _until(
+        lambda: "write access verified" in dialog.findChild(QLabel, "providerStatus").text()
+    )
+    assert calls == [("github.com/me/demo", "github.com/org/demo", False)]
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+async def test_policy_gitlab_request_pins_probe_and_manual_method(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QComboBox, QLabel
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_merge
+    from polyglot_ai.core.review.pr import merge_gate
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    repo = "code.example.org/team/app"
+    url = f"https://{repo}/-/merge_requests/7"
+    state.shipped = dict(
+        commit="a" * 40, branch="topic", pr=url, pushed=True, source="code.example.org/me/app"
+    )
+    card = chat_merge.Card(panel, url, "a" * 40, state=state)
+    card.timer.stop()
+    methods = ("project default", "squash")
+    card.snapshot = merge_gate.Status(
+        url,
+        "me",
+        "mr",
+        "open",
+        "topic",
+        "a" * 40,
+        "main",
+        "b" * 40,
+        "success",
+        "approved",
+        methods,
+        (),
+        False,
+        False,
+        squash_setting=False,
+    )
+    card.update_methods(methods)
+    card.method.textActivated.emit("squash")
+    card.update_methods(methods)
+    card.status_checked_at = ui.datetime.now(ui.timezone.utc)
+    probes = []
+    monkeypatch.setattr(ui.shutil, "which", lambda cmd: cmd)
+    monkeypatch.setattr(
+        ui.publication, "current_actor", lambda host, lab: probes.append((host, lab)) or "me"
+    )
+    assert ui.edit_policy(panel, target="other.org/team/demo", card=card) is None
+    dialog = ui.edit_policy(panel, target=repo, card=card)
+    dialog.findChild(QComboBox, "repositoryProvider").setCurrentText("GitHub")
+    summary = dialog.findChild(QLabel, "policySummary")
+    assert "Manual selection · squash" in summary.text()
+    assert "Published from · code.example.org/me/app · topic" in summary.text()
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Check connection").click()
+    await _until(lambda: "@me" in dialog.findChild(QLabel, "providerStatus").text())
+    assert probes == [("code.example.org", True)]
+    assert "Provider · GitLab" in summary.text()
+    assert "Hosting account · @me" in summary.text()
+    assert any(b.text() == "View on GitLab" for b in dialog.findChildren(QPushButton))
+    from datetime import timedelta
+    from PyQt6.QtCore import QTimer
+
+    card.status_checked_at -= timedelta(minutes=6)
+    dialog.findChild(QTimer, "policyWatcher").timeout.emit()
+    assert "Refresh required" in summary.text() and "Manual selection" not in summary.text()
+    assert "Merge and auto-merge eligibility · Unknown" in summary.text()
+    assert card.snapshot is None
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+async def test_unknown_remote_requires_acknowledgement_with_gh_installed(
+    qtbot, project, monkeypatch
+):
+    from dataclasses import replace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    read = ui.ship.read_facts
+    url = "https://code.example.org:8443/org/demo.git?key=opaque123"
+    f = replace(read(project), branch="topic", remote_url=url, target_url=url, gh=True)
+    monkeypatch.setattr(ui.ship, "read_facts", lambda root: f)
+    monkeypatch.setattr(
+        ui.publication, "advertised", lambda *_: ("main", dict(main=f.head, topic=f.head))
+    )
+    monkeypatch.setattr(ui.publication, "discover", lambda *_: pytest.fail("No provider lookup"))
+    seen = []
+
+    async def cancel(*args, **kwargs):
+        seen.append((args[4], kwargs["unknown_request"]))
+
+    monkeypatch.setattr(ui, "confirm", cancel)
+    await ui.show_card(panel, state)
+    _buttons(panel)["Review push risk…"].click()
+    await _until(lambda: not panel._shipping)
+    assert seen and seen[0][1]
+    text = str(_texts(panel)) + str(seen)
+    assert "No open request found" not in text and "opaque123" not in text
+    assert "Request status unknown" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drift", ["branch", "fork", "port"])
+async def test_policy_refresh_after_checkout_change(qtbot, project, monkeypatch, drift):
+    from PyQt6.QtWidgets import QLabel, QDialogButtonBox
+    from PyQt6.QtCore import QTimer
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    _git(project, "remote", "add", "origin", "ssh://git@github.com:2222/me/demo.git")
+    _git(project, "remote", "add", "upstream", "https://github.com/org/demo.git")
+    ui.set_project_mode(panel, ui.ship.FORK)
+    which = ui.shutil.which
+    monkeypatch.setattr(ui.shutil, "which", lambda cmd: which(cmd) if cmd == "ssh" else cmd)
+    monkeypatch.setattr(
+        ui.publication, "verify_fork", lambda *args: ui.publication.Fork("sam", 1, 2)
+    )
+    dialog = ui.edit_policy(panel)
+
+    def button(label):
+        return next(b for b in dialog.findChildren(QPushButton) if b.text() == label)
+
+    status = dialog.findChild(QLabel, "providerStatus")
+    summary = dialog.findChild(QLabel, "policySummary")
+    save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+    button("Check connection").click()
+    await _until(lambda: "write access verified" in status.text())
+    assert "Feature branch push · Allowed → Allowed" in summary.text()
+    assert "Feature branch push · Verification required" in summary.text()
+    assert "Workflow · Fork" in summary.text()
+    if drift == "branch":
+        _git(project, "switch", "-c", "changed")
+    else:
+        new = "other/demo" if drift == "fork" else "me/demo"
+        _git(project, "remote", "set-url", "origin", f"ssh://git@github.com:3333/{new}.git")
+    if drift == "port":
+        dialog.findChild(QTimer, "policyWatcher").timeout.emit()
+        await _until(lambda: "Checkout changed" in status.text())
+    save.click()
+    assert dialog.isVisible() and "verified" not in status.text()
+    assert "Checkout changed" in summary.text() and "Local push" not in summary.text()
+    button("Refresh all").click()
+    await _until(lambda: "write access verified" in status.text())
+    assert "Git destination checked" in summary.text()
+    assert ("changed" if drift == "branch" else new) in summary.text()
+    save.click()
+    assert not dialog.isVisible()
+
+
+@pytest.mark.asyncio
+async def test_individual_policy_scope_and_expiry(qtbot, project, monkeypatch):
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QLabel, QCheckBox
+    from datetime import timedelta
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    _git(project, "remote", "add", "origin", "https://github.com/me/demo.git")
+    ui.set_project_mode(panel, ui.ship.SOLO)
+    which = ui.shutil.which
+    monkeypatch.setattr(ui.shutil, "which", lambda cmd: which(cmd) if cmd == "ssh" else cmd)
+    monkeypatch.setattr(ui.publication, "current_actor", lambda *_: "sam")
+    dialog = ui.edit_policy(panel)
+    summary = dialog.findChild(QLabel, "policySummary")
+    assert any(
+        "Host protections apply to everyone" in label.text()
+        for label in dialog.findChildren(QLabel)
+    )
+    for box in dialog.findChildren(QCheckBox):
+        if box.text().startswith(("Allow direct", "Offer local")):
+            box.setChecked(False)
+    assert "Direct default push · Allowed → Blocked" in summary.text()
+    assert "Offer local branch cleanup · Allowed → Blocked" in summary.text()
+    assert "Merge and auto-merge eligibility · Unknown" in summary.text()
+    status = dialog.findChild(QLabel, "providerStatus")
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Refresh all").click()
+    await _until(lambda: "@sam" in status.text())
+
+    class Later(ui.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(minutes=6)
+
+    monkeypatch.setattr(ui, "datetime", Later)
+    dialog.findChild(QTimer, "policyWatcher").timeout.emit()
+    assert "expired" in status.text() and "@sam" not in status.text()
+    dialog.reject()
+
+
+@pytest.mark.parametrize("mode", ["solo", "team"])
+def test_automatic_github_commands_pin_push_destination(qtbot, project, monkeypatch, mode):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_pr_review as pr
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    ui.set_project_mode(panel, mode)
+    _git(project, "remote", "add", "origin", "https://github.com/other/app.git")
+    _git(project, "remote", "add", "work", "git@github.com:team/app.git")
+    _git(project, "config", "remote.pushDefault", "work")
+    monkeypatch.setenv("GH_REPO", "unrelated/app")
+    seen = []
+    monkeypatch.setattr(pr, "begin", lambda panel, url, *a, **kw: seen.append(url))
+    monkeypatch.setattr(pr, "show_open", lambda panel, *a, **kw: seen.append(kw["repository"]))
+    pr.handle_pr_command(panel, "list")
+    pr.handle_pr_command(panel, "42 again")
+    assert seen == ["github.com/team/app", "https://github.com/team/app/pull/42"]
+    assert "Review destination" in " ".join(_texts(panel))
+
+
+@pytest.mark.parametrize("lab", [False, True])
+def test_protected_recovery_manual_handoff(lab, monkeypatch):
+    from types import SimpleNamespace as NS
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_review_loop
+
+    captured = []
+    monkeypatch.setattr(ui, "_current", lambda *a: True)
+    monkeypatch.setattr(ui, "project_mode", lambda panel: ui.ship.TEAM)
+    monkeypatch.setattr(ui, "set_project_mode", lambda *a, done, **kw: done(""))
+    monkeypatch.setattr(
+        chat_review_loop, "_add_actions", lambda panel, actions: captured.extend(actions)
+    )
+    panel = NS(_shipping=False, _add_system_message=lambda *_: None)
+    op = NS(
+        panel=panel,
+        state=NS(shipped={"commit": "abc"}),
+        conversation=None,
+        facts=ui.ship.GitFacts(repo=True, branch="main"),
+    )
+    preview = ui.publication.Preview(
+        "code.org/me/app", "code.org/me/app", "main", "abc", {}, (), lab=lab, manual=True
+    )
+    ui._protected_recovery(op, NS(preview=preview), "abc")
+    assert captured[0][0] == "New branch and push, then continue on " + (
+        "GitLab" if lab else "GitHub"
+    )
+
+
+@pytest.mark.asyncio
+async def test_policy_live_actions_require_matching_active_preview(qtbot, project, monkeypatch):
+    from dataclasses import replace
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from PyQt6.QtGui import QDesktopServices
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    read = ui.ship.read_facts
+    url = "ssh://git@github.com:2222/me/demo.git"
+    monkeypatch.setattr(
+        ui.ship, "read_facts", lambda root: replace(read(root), remote_url=url, target_url=url)
+    )
+    await ui.show_card(panel, state)
+    dialog = ui.edit_policy(panel)
+    summary = dialog.findChild(QLabel, "policySummary")
+    await _until(lambda: "Local commit · Available" in summary.text())
+    assert "Direct default push · Confirmation available" in summary.text()
+    assert "Hosting account · Unverified" in summary.text()
+    from PyQt6.QtCore import QTimer
+
+    timer = dialog.findChild(QTimer, "policyWatcher")
+    # Availability comes from the shared preview, never from visible buttons.
+    panel._publication_buttons = []
+    path = project / "src/upload.py"
+    approved = path.read_bytes()
+    path.write_text("changed after approval")
+    timer.timeout.emit()
+    await _until(lambda: "Review required — files changed since approval" in summary.text())
+    assert "Confirmation available" not in summary.text()
+    path.write_bytes(approved)
+    timer.timeout.emit()
+    await _until(lambda: "Local commit · Available" in summary.text())
+    assert "Confirmation available" in summary.text()
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "View on GitHub").click()
+    assert opened == ["https://github.com/me/demo"]
+    panel._publication_generation += 1
+    timer.timeout.emit()
+    assert "Local commit · No active preview" in summary.text()
+    assert "Direct default push · Verification required" in summary.text()
+    dialog.reject()
+
+
+@pytest.mark.parametrize("mode", ["solo", "team", "fork"])
+@pytest.mark.parametrize("problem", ["multiple", "missing", "local", "none"])
+def test_request_commands_never_guess_invalid_destination(
+    qtbot, project, monkeypatch, mode, problem
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_pr_review as pr
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    ui.set_project_mode(panel, mode)
+    if problem != "none":
+        _git(project, "remote", "add", "origin", "https://github.com/me/app.git")
+        _git(project, "remote", "add", "upstream", "https://github.com/org/app.git")
+    if problem == "multiple":
+        for owner in ("me", "org"):
+            _git(
+                project,
+                "remote",
+                "set-url",
+                "--add",
+                "--push",
+                "origin",
+                f"git@github.com:{owner}/app.git",
+            )
+    elif problem == "missing":
+        _git(project, "config", "remote.pushDefault", "gone")
+    elif problem == "local":
+        _git(
+            project,
+            "remote",
+            "set-url",
+            "upstream" if mode == "fork" else "origin",
+            "local/org/demo.git",
+        )
+    monkeypatch.setenv("GH_REPO", "unrelated/repo")
+    calls = []
+    monkeypatch.setattr(pr, "begin", lambda panel, what, *a, **k: calls.append(what))
+    monkeypatch.setattr(pr, "show_open", lambda *a, **k: pytest.fail("unbound CLI"))
+    for command in ("42", "list", "!2", "gitlab"):
+        pr.handle_pr_command(panel, command)
+    assert not calls and "paste the full request URL" in " ".join(_texts(panel))
+    url = "https://github.com/acme/demo/pull/12"
+    pr.handle_pr_command(panel, url)
+    assert calls == [url]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor", ["bob", ""])
+async def test_policy_connection_discards_inflight_merge_status(qtbot, project, monkeypatch, actor):
+    from threading import Event
+    from polyglot_ai.ui.panels import chat_merge
+    from polyglot_ai.core.review.pr import merge_gate
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    url = "https://github.com/org/app/pull/42"
+    head = "a" * 40
+    state.shipped = dict(pr=url, commit=head, pushed=True, branch="topic")
+    card = chat_merge.Card(panel, url, head, state=state)
+    card.timer.stop()
+    started, finish = Event(), Event()
+
+    def read(*args):
+        started.set()
+        assert finish.wait(5)
+        return merge_gate.Status(
+            url,
+            "alice",
+            "id",
+            "open",
+            "topic",
+            head,
+            "main",
+            "b" * 40,
+            "success",
+            "approved",
+            ("merge",),
+            (),
+            False,
+            False,
+        )
+
+    monkeypatch.setattr(merge_gate, "read", read)
+    card.reload()
+    try:
+        await _until(started.is_set)
+        card.connection_checked(actor)
+    finally:
+        finish.set()
+    await _until(lambda: not card.busy)
+    assert card.snapshot is None and card.status_checked_at is None
+    assert ("Account changed" if actor else "Connection unverified") in card.label.text()
+    assert not card.merge.isEnabled() and not card.queue.isEnabled()
+    card.reload()
+    await _until(lambda: card.snapshot is not None)
+    assert card.snapshot.account == "alice"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["solo", "team", "fork"])
+async def test_publication_rechecks_before_confirmation_and_allows_retry(
+    qtbot, project, monkeypatch, mode
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    read = ui.ship.read_facts
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    monkeypatch.setattr(ui.ship, "read_facts", read)
+    panel._settings_for_test[ui.mode_key(panel)] = mode
+    await ui.show_card(panel, state)
+    path = project / "src/upload.py"
+    original = path.read_bytes()
+    path.write_text("unreviewed")
+    button = _buttons(panel)["Commit"]
+    button.click()
+    await _until(lambda: not panel._shipping)
+    assert not seen and not state.shipped
+    status = panel._publication_status
+    assert "Review required" in status.reason(panel, status.facts)
+    path.write_bytes(original)
+    button.click()
+    await _until(lambda: not panel._shipping)
+    assert len(seen) == 1 and state.shipped["commit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_publication_expiry_revalidates_selected_template(
+    qtbot, project, monkeypatch, tmp_path, changed
+):
+    from datetime import timedelta
+    from polyglot_ai import constants
+    from polyglot_ai.core.review import env_template
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    monkeypatch.setattr(constants, "DATA_DIR", tmp_path / "data")
+    name = ".env.example"
+    data = b"POSTGRES_PASSWORD=changeme\n"
+    (project / name).write_bytes(data)
+    mark = ui.ship._template_digest(data)
+    state.approved = {
+        name: ui.ship.manifest_fingerprint([0, "template", mark, env_template.validate(data)])
+    }
+    await ui.show_card(panel, state, included=(name,))
+    old = panel._publication_status
+    old.created -= timedelta(minutes=6)
+    if changed:
+        (project / name).write_bytes(data + b"PORT=1234\n")
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: panel._publication_status not in (None, old))
+    fresh = panel._publication_status
+    assert not seen and not state.shipped
+    assert (name in fresh.approved) is not changed
+    assert (ui.ship.COMMIT in fresh.routes) is not changed
+    if changed:
+        assert "Inspect templates again" in " ".join(_texts(panel))
+    else:
+        _buttons(panel)["Commit"].click()
+        await _until(lambda: not panel._shipping)
+        assert seen[0]["files"] == [name]
+
+
+async def _bound_fork(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    read = ui.ship.read_facts
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    monkeypatch.setattr(ui.ship, "read_facts", read)
+    _git(project, "remote", "add", "origin", "git@github.com:alice/app.git")
+    _git(project, "remote", "add", "upstream", "git@github.com:team/app.git")
+    _git(project, "switch", "-qc", "topic")
+    panel._settings_for_test[ui.mode_key(panel)] = "fork"
+    head = read(project).head
+    source = "github.com/alice/app"
+    state.pr_checkout = dict(branch="topic", head=head, remote=source)
+    state.pr_url = "https://github.com/team/app/pull/43"
+    state.pr_scope = {"merge_base": head, "target": "main"}
+    pub = ui.publication
+    req = pub.Request(state.pr_url, head, source, "topic", "alice", "main")
+    monkeypatch.setattr(pub, "bind", lambda *args: req)
+    monkeypatch.setattr(pub, "verify_fork", lambda *args: pub.Fork("alice", 1, 2))
+    monkeypatch.setattr(pub, "request_tip", lambda *args: head)
+    return panel, state, seen
+
+
+@pytest.mark.asyncio
+async def test_policy_bound_fork_uses_source_and_pinned_upstream(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QLabel
+    from PyQt6.QtCore import QTimer
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _bound_fork(qtbot, project, monkeypatch)
+    await ui.show_card(panel, state)
+    dialog = ui.edit_policy(panel)
+    summary = dialog.findChild(QLabel, "policySummary")
+    await _until(lambda: "Local commit · Available" in summary.text())
+    assert "Policy source ·" in summary.text()
+    assert "Source repository · github.com/alice/app" in summary.text()
+    assert "Policy destination · github.com/team/app" in summary.text()
+    assert "PR #43 already exists" in summary.text()
+    path = project / "src/upload.py"
+    data = path.read_bytes()
+    path.write_text("unexpected edit")
+    dialog.findChild(QTimer, "policyWatcher").timeout.emit()
+    await _until(lambda: "Review required" in summary.text())
+    path.write_bytes(data)
+    dialog.reject()
+    _git(project, "remote", "set-url", "upstream", "https://github.com/team/app.git")
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert not seen and "Checkout changed" in " ".join(_texts(panel))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor", ["bob", None])
+async def test_policy_probe_invalidates_all_matching_cards(qtbot, project, monkeypatch, actor):
+    from types import SimpleNamespace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_merge
+    from polyglot_ai.core.review.pr import merge_gate
+
+    panel, _, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    head = "a" * 40
+    repo = "github.com/team/app"
+
+    def make(url):
+        review = SimpleNamespace(pr=SimpleNamespace(url=url, head=head), depth="standard")
+        card = chat_merge.Card(panel, url, head, review=review)
+        card.timer.stop()
+        card.snapshot = merge_gate.Status(
+            url,
+            "alice",
+            "id",
+            "open",
+            "topic",
+            head,
+            "main",
+            "b" * 40,
+            "success",
+            "approved",
+            ("merge",),
+            (),
+            False,
+            False,
+        )
+        card.status_checked_at = ui.datetime.now(ui.timezone.utc)
+        return card
+
+    cards = [make(f"https://{repo}/pull/{i}") for i in (1, 2)]
+    other = make("https://gitlab.com/team/app/-/merge_requests/7")
+
+    def login(*args):
+        if not actor:
+            raise ui.publication.Error("offline")
+        return actor
+
+    monkeypatch.setattr(ui.shutil, "which", lambda cmd: cmd)
+    monkeypatch.setattr(ui.publication, "current_actor", login)
+    dialog = ui.edit_policy(panel, target=repo)
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "Check connection").click()
+    await _until(lambda: all(c.snapshot is None for c in cards))
+    assert all(not c.merge.isEnabled() and not c.queue.isEnabled() for c in cards)
+    assert other.snapshot and other.snapshot.account == "alice"
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+async def test_publication_background_refresh_cannot_replace_selected_card(
+    qtbot, project, monkeypatch
+):
+    from threading import Event
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    status = panel._publication_status
+    read = ui.ship.read_facts
+    started, resume = Event(), Event()
+
+    def delayed(root):
+        facts = read(root)
+        if not started.is_set():
+            started.set()
+            assert resume.wait(5)
+        return facts
+
+    monkeypatch.setattr(ui.ship, "read_facts", delayed)
+    refresh = asyncio.create_task(ui.show_card(panel, state))
+    try:
+        await _until(started.is_set)
+        _buttons(panel)["Commit"].click()
+    finally:
+        resume.set()
+    await refresh
+    await _until(lambda: not panel._shipping)
+    assert panel._publication_status is status
+    assert len(seen) == 1 and state.shipped["commit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["preview", "confirmation", "commit"])
+async def test_publication_fork_mismatch_keeps_push_blocked(qtbot, project, monkeypatch, stage):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+    from PyQt6.QtWidgets import QLabel
+
+    panel, state, seen = await _bound_fork(qtbot, project, monkeypatch)
+
+    def change():
+        _git(project, "remote", "set-url", "upstream", "git@github.com:other/app.git")
+
+    monkeypatch.setattr(ui.ship, "push", lambda *a, **kw: pytest.fail("unexpected push"))
+    if stage == "preview":
+        change()
+    await ui.show_card(panel, state)
+    if stage == "preview":
+        assert panel._publication_status.routes == (ui.ship.COMMIT,)
+        assert "Fork upstream does not match" in " ".join(_texts(panel))
+        dialog = ui.edit_policy(panel)
+        summary = dialog.findChild(QLabel, "policySummary")
+        assert "Fork upstream does not match" in summary.text()
+        await _until(lambda: "Local commit · Available" in summary.text())
+        dialog.reject()
+        _buttons(panel)["Commit"].click()
+    else:
+        module, name = (ui, "confirm") if stage == "confirmation" else (ui.ship, "commit")
+        original = getattr(module, name)
+
+        def switch(*args, **kwargs):
+            result = original(*args, **kwargs)
+            change()
+            return result
+
+        monkeypatch.setattr(module, name, _wrapped(switch, stage == "confirmation"))
+        _buttons(panel)["Commit and push to PR #43"].click()
+    await _until(lambda: not panel._shipping)
+    assert len(seen) == 1
+    assert bool(state.shipped.get("commit")) == (stage != "confirmation")
+    assert not state.shipped.get("pushed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "bytes", "approval"])
+async def test_policy_save_revalidates_template_and_retires_actions(
+    qtbot, project, monkeypatch, change
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+    from polyglot_ai.core.review import env_template
+    from PyQt6.QtWidgets import QDialogButtonBox
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    name = ".env.example"
+    data = b"POSTGRES_PASSWORD=changeme\n"
+
+    def approve(content):
+        (project / name).write_bytes(content)
+        state.approved[name] = ui.ship.manifest_fingerprint(
+            [0, "template", ui.ship._template_digest(content), env_template.validate(content)]
+        )
+
+    approve(data)
+    await ui.show_card(panel, state, included=(name,))
+    old = panel._publication_status
+    buttons = panel._publication_buttons[:]
+    dialog = ui.edit_policy(panel, target="github.com/team/other")
+    if change == "bytes":
+        (project / name).write_bytes(data + b"PORT=3333\n")
+    if change == "approval":
+        approve(data + b"PORT=4444\n")
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+    await _until(lambda: panel._publication_status not in (None, old))
+    assert (name in panel._publication_status.approved) == (change == "none")
+    for button in buttons:
+        assert not button.isEnabled() and button.shortcut().isEmpty()
+    previous = panel._publication_buttons[:]
+    await ui.show_card(panel, state)
+    assert all(not b.isEnabled() and "replaced" in b.toolTip() for b in previous)
+    assert (name in panel._publication_status.approved) == (change == "none")
+    assert not seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lab", [False, True])
+async def test_policy_request_selector_isolates_status_and_recovery(
+    qtbot, project, monkeypatch, lab
+):
+    from types import SimpleNamespace
+    from PyQt6.QtGui import QDesktopServices
+    from PyQt6.QtWidgets import QComboBox, QLabel, QPlainTextEdit
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_merge, chat_pr_review
+    from polyglot_ai.core.review.pr import merge_gate
+
+    panel, _, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    repo = "code.example.org/team/app"
+    path = "-/merge_requests" if lab else "pull"
+
+    def make(i, actor, ci):
+        url = f"https://{repo}/{path}/{i}"
+        head = str(i) * 40
+        review = SimpleNamespace(
+            pr=SimpleNamespace(url=url, head=head, title=f"Work {i}"),
+            depth="standard",
+            gaps=lambda: [],
+        )
+        card = chat_merge.Card(panel, url, head, review=review)
+        card.timer.stop()
+        card.snapshot = merge_gate.Status(
+            url,
+            actor,
+            "id",
+            "open",
+            "feature",
+            head,
+            "main",
+            "b" * 40,
+            ci,
+            "approved",
+            ("merge",),
+            (),
+            False,
+            False,
+            approvals=i,
+        )
+        card.status_checked_at = ui.datetime.now(ui.timezone.utc)
+        monkeypatch.setattr(card, "readiness", lambda policy: policy.remote_checks(card.snapshot))
+        return card
+
+    first = make(1, "alice", "success")
+    second = make(2, "bob", "pending")
+    opened = []
+    reviews = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    monkeypatch.setattr(
+        chat_pr_review, "begin", lambda panel, url, depth, again: reviews.append((url, again))
+    )
+    dialog = ui.edit_policy(panel, target=repo, card=first)
+    selector = dialog.findChild(QComboBox, "policyRequest")
+    summary = dialog.findChild(QLabel, "policySummary")
+    assert "Work 1" in selector.currentText() and "@alice" in summary.text()
+    groups = dialog.findChild(QPlainTextEdit)
+    groups.setPlainText("QA: sam")
+    selector.setCurrentIndex(
+        next(i for i in range(selector.count()) if "Work 2" in selector.itemText(i))
+    )
+    assert "CI pending" in summary.text() and "@bob" in summary.text()
+    assert "@alice" not in summary.text() and first.url not in summary.text()
+    assert "Independent approvals · 2" in summary.text() and "222222222222" in summary.text()
+    assert groups.toPlainText() == "QA: sam"
+    for label in ("View checks", "View reviewers", "Review full MR" if lab else "Review full PR"):
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == label).click()
+    assert opened == [second.url + ("/pipelines" if lab else "/checks"), second.url]
+    assert reviews == [(second.url, False)]
+    selector.setCurrentIndex(0)
+    assert "@bob" not in summary.text() and "Select a request" in summary.text()
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+async def test_policy_recovery_actions_refresh_and_show_safe_remotes(qtbot, project, monkeypatch):
+    from datetime import timedelta
+    from PyQt6.QtWidgets import QLabel, QMessageBox
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _bound_fork(qtbot, project, monkeypatch)
+    await ui.show_card(panel, state)
+    old = panel._publication_status
+    old_buttons = panel._publication_buttons[:]
+    old.created -= timedelta(minutes=6)
+    dialog = ui.edit_policy(panel)
+    summary = dialog.findChild(QLabel, "policySummary")
+
+    def button(label):
+        return next(b for b in dialog.findChildren(QPushButton) if b.text() == label)
+
+    assert "Preview expired" in summary.text()
+    button("Refresh destination").click()
+    await _until(lambda: "Local commit · Available" in summary.text())
+    assert all(not b.isEnabled() and b.shortcut().isEmpty() for b in old_buttons)
+    assert not state.shipped
+    (project / "src/upload.py").write_text("changed")
+    current = panel._publication_status
+    button("Refresh destination").click()
+    await _until(
+        lambda: panel._publication_status is not current and "Review required" in summary.text()
+    )
+    assert not button("Review changes").isHidden()
+    changes = []
+    monkeypatch.setattr(
+        panel.window(), "show_changes", lambda arg: changes.append(arg), raising=False
+    )
+    button("Review changes").click()
+    assert changes == [None]
+    seen = []
+    monkeypatch.setattr(QMessageBox, "information", lambda parent, title, text: seen.append(text))
+    _git(project, "remote", "set-url", "upstream", "https://fake:private@example.org/team/app.git")
+    button("View Git remotes").click()
+    assert "private" not in seen[0] and "example.org/team/app" in seen[0]
+    assert "Reviewed destination · github.com/team/app" in seen[0]
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+async def test_a_background_fetch_doesnt_pause_a_local_commit(qtbot, project, monkeypatch):
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    other = project.parent / "teammate"
+    _git(project.parent, "clone", "-q", str(project.parent / "remote.git"), str(other))
+    _git(other, "commit", "--allow-empty", "-qm", "theirs")
+    _git(other, "push", "-q")
+    _git(project, "fetch", "-q")
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert seen and state.shipped["commit"]
+
+
+@pytest.mark.asyncio
+async def test_a_changed_checkout_brings_a_fresh_card(qtbot, project, monkeypatch):
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    _git(project, "commit", "--allow-empty", "-qm", "mine")
+    old = _buttons(panel)["Commit"]
+    old.click()
+    await _until(lambda: _buttons(panel).get("Commit", old) is not old)
+    assert not seen and "Checkout changed" in " ".join(_texts(panel))
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert seen and state.shipped["commit"]
+
+
+@pytest.mark.asyncio
+async def test_first_push_to_an_empty_repository(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    bare = project.parent / "empty.git"
+    _git(project.parent, "init", "-q", "--bare", str(bare))
+    _git(project, "remote", "add", "origin", str(bare))
+    branch = _git(project, "branch", "--show-current").strip()
+    ui.set_project_mode(panel, "team")
+    await ui.show_card(panel, state)
+    assert "Loop → After approval" in _texts(panel)[-2] and "Commit and push" not in _buttons(panel)
+    ui.set_project_mode(panel, None)
+    await ui.show_card(panel, state)
+    assert "still empty" in _texts(panel)[-1]
+    _buttons(panel)[f"Straight to {branch}: I work alone"].click()
+    await _until(lambda: "Commit and push" in _buttons(panel))
+    _buttons(panel)["Commit and push"].click()
+    await _until(lambda: not panel._shipping)
+    assert _git(bare, "rev-parse", branch).strip() == state.shipped["commit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["older version", "no remote", "pushed by hand"])
+async def test_a_finished_commit_isnt_called_paused(qtbot, project, monkeypatch, case):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=case != "no remote")
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and state.shipped.get("commit"))
+    await _until(lambda: case == "no remote" or "Push" in _buttons(panel))
+    if case == "older version":
+        for name in ("checkout", "remote_id", "remote", "target_id"):
+            state.shipped.pop(name)
+    else:
+        _git(project, "commit", "--allow-empty", "-qm", "later")
+    if case == "pushed by hand":
+        _git(project, "push", "-q")
+    before = _texts(panel)
+    await ui.show_card(panel, state)
+    assert _texts(panel) == before
+
+
+@pytest.mark.asyncio
+async def test_saving_a_policy_without_files_says_nothing_about_secrets(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    state.approved = {}
+    ui.save_preferences(panel, {ui.mode_key(panel): "team"})
+    await asyncio.sleep(0.3)
+    assert "look like secrets" not in " ".join(_texts(panel))
+
+
+@pytest.mark.asyncio
+async def test_a_file_changed_behind_the_window_leaves_usable_buttons(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    confirm = ui.confirm
+
+    async def edited(*args, **kwargs):
+        plan = await confirm(*args, **kwargs)
+        (project / "src/upload.py").write_text("retries = 9\n")
+        return plan
+
+    monkeypatch.setattr(ui, "confirm", edited)
+    old = _buttons(panel)["Commit"]
+    old.click()
+    await _until(lambda: _buttons(panel).get("Commit", old) is not old)
+    assert "changed since the review" in " ".join(_texts(panel)) and not state.shipped
+    assert _buttons(panel)["Commit"].isEnabled()
+
+
+@pytest.mark.asyncio
+async def test_policy_background_fetch_preserves_fork_probe_watcher_and_save(
+    qtbot, project, monkeypatch
+):
+    from dataclasses import replace
+    from PyQt6.QtWidgets import QLabel, QDialogButtonBox
+    from PyQt6.QtCore import QTimer
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _bound_fork(qtbot, project, monkeypatch)
+    read = ui.ship.read_facts
+    count = [0]
+
+    def fetch(root, *, fork=False):
+        count[0] += 1
+        return replace(read(root, fork=fork), ahead=count[0], behind=count[0] + 1)
+
+    monkeypatch.setattr(ui.ship, "read_facts", fetch)
+    which = ui.shutil.which
+    monkeypatch.setattr(ui.shutil, "which", lambda cmd: which(cmd) if cmd == "ssh" else cmd)
+    await ui.show_card(panel, state)
+    assert ui.ship.PUSH_PR in panel._publication_status.routes
+    dialog = ui.edit_policy(panel)
+    status = dialog.findChild(QLabel, "providerStatus")
+    summary = dialog.findChild(QLabel, "policySummary")
+
+    def button(label):
+        return next(b for b in dialog.findChildren(QPushButton) if b.text() == label)
+
+    await _until(lambda: button("Refresh all").isEnabled())
+    button("Check connection").click()
+    await _until(lambda: "write access verified" in status.text())
+    dialog.findChild(QTimer, "policyWatcher").timeout.emit()
+    await _until(lambda: button("Refresh all").isEnabled())
+    assert "Checkout changed" not in summary.text()
+    assert "write access verified" in status.text()
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+    assert not dialog.isVisible()
+    await _until(lambda: panel._publication_status is not None)
+
+
+@pytest.mark.parametrize("host", ["bitbucket.org", "codeberg.org"])
+def test_git_only_policy_and_pr_commands_do_not_assume_github(qtbot, project, monkeypatch, host):
+    from PyQt6.QtWidgets import QLabel, QComboBox
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_pr_review as pr
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    _git(project, "remote", "add", "origin", f"https://{host}/team/app.git")
+    monkeypatch.setattr(ui.shutil, "which", lambda cmd: cmd)
+    monkeypatch.setattr(pr, "begin", lambda *a, **k: pytest.fail("unexpected review"))
+    monkeypatch.setattr(pr, "show_open", lambda *a, **k: pytest.fail("unexpected provider lookup"))
+    for command in ("list", "42"):
+        pr.handle_pr_command(panel, command)
+    assert "Git-only destination" in " ".join(_texts(panel))
+    dialog = ui.edit_policy(panel)
+    summary = dialog.findChild(QLabel, "policySummary")
+    assert "Provider · Git only" in summary.text()
+    buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
+    assert "View repository" in buttons and not buttons["Check connection"].isEnabled()
+    dialog.findChild(QComboBox, "repositoryProvider").setCurrentText("GitHub")
+    assert "Provider · GitHub" in summary.text() and buttons["Check connection"].isEnabled()
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+async def test_unread_ssh_settings_dont_say_the_checkout_changed(qtbot, project, monkeypatch):
+    from dataclasses import replace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    read = ui.ship.read_facts
+    unread = [True]
+
+    def facts(*args, **options):
+        found = read(*args, **options)
+        if not unread[0]:
+            return found
+        return replace(found, remote_id="0" * 64, push_problem=ui.ship.SSH_UNREAD)
+
+    monkeypatch.setattr(ui.ship, "read_facts", facts)
+    old = _buttons(panel)["Commit"]
+    old.click()
+    await _until(lambda: _buttons(panel).get("Commit", old) is not old)
+    said = " ".join(_texts(panel))
+    assert "read the SSH settings" in said and "Checkout changed" not in said and not seen
+    unread[0] = False
+    await ui.show_card(panel, state)
+    assert "Commit and push" in _buttons(panel)
+
+
+@pytest.mark.asyncio
+async def test_local_commit_during_persistent_ssh_outage(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    _git(project, "remote", "add", "origin", "git@github.com:me/app.git")
+    monkeypatch.setattr(ui.ship, "_ssh_host", lambda *_, **kwargs: None)
+    await ui.show_card(panel, state)
+    assert "You can still commit locally" in " ".join(_texts(panel))
+    assert "Commit and push" not in _buttons(panel)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert seen and not state.shipped.get("pushed")
+    assert state.shipped["commit"] == _git(project, "rev-parse", "HEAD").strip()
+    assert "Committed" in " ".join(_texts(panel))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["watch", "save", "refresh"])
+async def test_policy_ssh_outage_and_recovery(qtbot, project, monkeypatch, trigger):
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QLabel, QDialogButtonBox
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    _git(project, "remote", "add", "origin", "git@github.com:me/app.git")
+    endpoint = ("github.com", "git", "22")
+    monkeypatch.setattr(ui.ship, "_ssh_host", lambda *_, **kwargs: endpoint)
+    which = ui.shutil.which
+    monkeypatch.setattr(
+        ui.shutil, "which", lambda cmd: None if cmd in ("gh", "glab") else which(cmd)
+    )
+    dialog = ui.edit_policy(panel)
+    status = dialog.findChild(QLabel, "providerStatus")
+    summary = dialog.findChild(QLabel, "policySummary")
+    save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+    refresh = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Refresh all")
+    endpoint = None
+    if trigger == "watch":
+        dialog.findChild(QTimer, "policyWatcher").timeout.emit()
+    elif trigger == "save":
+        save.click()
+    else:
+        refresh.click()
+    await _until(lambda: ui.ship.SSH_UNREAD in status.text())
+    assert ui.ship.SSH_UNREAD in summary.text() and not save.isEnabled()
+    assert "Checkout changed" not in summary.text() and "Local push" not in summary.text()
+    endpoint = ("github.com", "git", "22")
+    refresh.click()
+    await _until(lambda: save.isEnabled() and "Git destination checked" in summary.text())
+    assert not any(ui.ship.SSH_UNREAD in label.text() for label in dialog.findChildren(QLabel))
+    save.click()
+    assert not dialog.isVisible()
+
+
+@pytest.mark.asyncio
+async def test_legacy_pr_card_saves_pinned_ssh_destination(qtbot, project, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from polyglot_ai.core.review.pr import workspace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _bound_fork(qtbot, project, monkeypatch)
+    endpoint = ("github.com", "git", "22")
+    monkeypatch.setattr(ui.ship, "_ssh_host", lambda *_, **kwargs: endpoint)
+    facts = ui.ship.read_facts(project)
+    state.pr_checkout["remote_id"] = facts.legacy_remote_id
+    state.pr_scope = {}
+    save = AsyncMock()
+    panel._current_conversation.id = 42
+    panel._db = SimpleNamespace(set_review_loop=save)
+    await ui.show_card(panel, state)
+    save.assert_awaited_once()
+    restored = type(state).from_json(save.await_args.args[1])
+    assert restored.pr_checkout["remote_id"] == facts.remote_id != facts.legacy_remote_id
+    endpoint = ("github.com", "git", "2222")
+    assert "Restore the original" in workspace.checkout_problem(project, restored.pr_checkout)
+
+
+@pytest.mark.asyncio
+async def test_active_fork_policy_keeps_upstream_ssh_diagnostic(qtbot, project, monkeypatch):
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QLabel
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _bound_fork(qtbot, project, monkeypatch)
+    _git(project, "remote", "set-url", "upstream", "git@team-alias:team/app.git")
+    offline = False
+    monkeypatch.setattr(
+        ui.ship,
+        "_ssh_host",
+        lambda host, *_, **kwargs: (
+            None if offline and host == "team-alias" else ("github.com", "git", "22")
+        ),
+    )
+    await ui.show_card(panel, state)
+    dialog = ui.edit_policy(panel)
+    summary = dialog.findChild(QLabel, "policySummary")
+    await _until(lambda: "Local commit · Available" in summary.text())
+    offline = True
+    dialog.findChild(QTimer, "policyWatcher").timeout.emit()
+    await _until(lambda: ui.ship.SSH_UNREAD in summary.text())
+    assert "Checkout changed" not in summary.text()
+    dialog.reject()
+    await ui.show_card(panel, state)
+    assert ui.ship.SSH_UNREAD in " ".join(_texts(panel))
+    assert "Fork upstream does not match" not in " ".join(_texts(panel))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "remote", "after_preview"])
+async def test_confirm_recovered_destination_before_publishing(qtbot, project, monkeypatch, change):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    _git(project, "remote", "add", "origin", "git@work:me/app.git")
+    endpoint = None
+    monkeypatch.setattr(ui.ship, "_ssh_host", lambda *_, **kwargs: endpoint)
+    previews = []
+    pushes = []
+
+    def advertised(*args, **kwargs):
+        previews.append(args)
+        return branch, {branch: parent}
+
+    monkeypatch.setattr(ui.publication, "advertised", advertised)
+    monkeypatch.setattr(ui.ship, "push", lambda *args, **kw: pushes.append(kw["sha"]))
+    await ui.show_card(panel, state)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Refresh destination" in _buttons(panel))
+    saved = panel._saved_loop = LoopState.from_json(state.to_json())
+    parent, branch = saved.shipped["parent"], saved.shipped["branch"]
+    assert saved.shipped["unverified_destination"] and not saved.shipped["remote_id"]
+    await ui.show_card(panel, saved)
+    if change == "remote":
+        _git(project, "remote", "set-url", "origin", "git@other:me/app.git")
+    endpoint = ("github.com", "git", "22")
+    _buttons(panel)["Refresh destination"].click()
+    if change == "remote":
+        await _until(lambda: "Restore the original" in " ".join(_texts(panel)))
+        assert "Confirm destination" not in _buttons(panel) and not previews
+        return
+    await _until(lambda: "Confirm destination" in _buttons(panel))
+    assert "github.com/me/app" in " ".join(_texts(panel))
+    assert not previews and not pushes and "Push" not in _buttons(panel)
+    if change == "after_preview":
+        endpoint = ("github.com", "git", "2222")
+    _buttons(panel)["Confirm destination"].click()
+    if change == "after_preview":
+        await _until(lambda: "github.com:2222" in " ".join(_texts(panel)))
+        assert saved.shipped["unverified_destination"] and not previews and not pushes
+        return
+    await _until(lambda: "Push" in _buttons(panel))
+    assert "unverified_destination" not in saved.shipped and not pushes
+    _buttons(panel)["Push"].click()
+    await _until(lambda: not panel._shipping)
+    assert pushes == [saved.shipped["commit"]] and len(seen) == 2
+    assert _git(project, "rev-list", "--count", "HEAD").strip() == "2"
+
+
+def test_policy_opens_during_ssh_outage_and_recovers(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QLabel, QDialogButtonBox
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = panel._settings_for_test.__setitem__
+    _git(project, "remote", "add", "origin", "git@work:me/app.git")
+    endpoint = None
+    monkeypatch.setattr(ui.ship, "_ssh_host", lambda *_, **kwargs: endpoint)
+    dialog = ui.edit_policy(panel)
+    assert ui.ship.SSH_UNREAD in dialog.findChild(QLabel, "providerStatus").text()
+    assert (
+        not dialog.findChild(QDialogButtonBox)
+        .button(QDialogButtonBox.StandardButton.Save)
+        .isEnabled()
+    )
+    refresh = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Refresh all")
+    refresh.click()
+    assert dialog.isVisible()
+    endpoint = ("github.com", "git", "22")
+    refresh.click()
+    recovered = next(d for d in panel.findChildren(ui._PolicyDialog) if d.isVisible())
+    assert "github.com/me/app" in recovered.findChild(QLabel, "policySummary").text()
+    assert (
+        recovered.findChild(QDialogButtonBox)
+        .button(QDialogButtonBox.StandardButton.Save)
+        .isEnabled()
+    )
+    recovered.reject()
+
+
+@pytest.mark.parametrize("choice", ["approve", "cancel", "edited", "destination"])
+def test_policy_config_trust_before_ssh(qtbot, project, monkeypatch, choice):
+    from PyQt6.QtWidgets import QMessageBox, QLabel
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    config = project.parent / "work config"
+    config.write_text("Host work\n  HostName github.com\n")
+    _git(project, "remote", "add", "origin", "git@work:me/app.git")
+    _git(project, "config", "core.sshCommand", f'ssh -F "{config.as_posix()}"')
+    calls = []
+
+    def host(*args, **kwargs):
+        calls.append(kwargs)
+        return ("github.com", "git", "22")
+
+    def prompt(box):
+        assert config.as_posix() in box.text()
+        assert box.defaultButton() == box.button(QMessageBox.StandardButton.Cancel)
+        if choice == "destination":
+            _git(project, "remote", "set-url", "origin", "git@work:other/app.git")
+        if choice == "edited":
+            config.write_text("Host work\n  HostName gitlab.com\n")
+        if choice != "cancel":
+            button = next(b for b in box.buttons() if b.text() == "Trust for this session")
+            box.clickedButton = lambda: button
+        return 0
+
+    monkeypatch.setattr(ui.ship, "_ssh_host", host)
+    monkeypatch.setattr(QMessageBox, "exec", prompt)
+    dialog = ui.edit_policy(panel)
+    assert not calls
+    next(b for b in dialog.findChildren(QPushButton) if "Review SSH" in b.text()).click()
+    active = next(d for d in panel.findChildren(ui._PolicyDialog) if d.isVisible())
+    if choice == "approve":
+        assert calls and "github.com/me/app" in active.findChild(QLabel, "policySummary").text()
+    else:
+        assert not calls and ui.ship.SSH_TRUST in active.findChild(QLabel, "providerStatus").text()
+    active.reject()
+
+
+@pytest.mark.asyncio
+async def test_bound_https_fork_with_trusted_ssh_upstream(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _bound_fork(qtbot, project, monkeypatch)
+    _git(project, "remote", "set-url", "origin", "https://github.com/alice/app.git")
+    _git(project, "remote", "set-url", "upstream", "git@team:team/app.git")
+    config = project.parent / "team"
+    config.write_text("Host team\n  HostName github.com\n")
+    _git(project, "config", "core.sshCommand", f'ssh -F "{config.as_posix()}"')
+    pending = ui.ship.read_facts(project, fork=True)
+    assert pending.push_problem == ui.ship.SSH_TRUST
+    ui.ship.ssh_trust.approve(pending.ssh_request)
+    await ui.show_card(panel, state)
+    assert ui.ship.PUSH_PR in panel._publication_status.routes
+    config.write_text("Host team\n  HostName gitlab.com\n")
+    await ui.show_card(panel, state)
+    assert ui.ship.PUSH_PR not in panel._publication_status.routes
+    assert ui.ship.SSH_TRUST in " ".join(_texts(panel))
+
+
+def test_policy_open_before_remote_added_requires_trust(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QDialogButtonBox, QLabel
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = lambda *args: pytest.fail("stale policy saved")
+    dialog = ui.edit_policy(panel)
+    _git(project, "remote", "add", "origin", "git@work:me/app.git")
+    config = project.parent / "config"
+    config.write_text("Host work\n  HostName github.com\n")
+    _git(project, "config", "core.sshCommand", f'ssh -F "{config.as_posix()}"')
+    save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+    save.click()
+    assert dialog.isVisible() and not save.isEnabled()
+    assert any(ui.ship.SSH_TRUST in label.text() for label in dialog.findChildren(QLabel))
+    assert any("Review SSH" in b.text() and b.isVisible() for b in dialog.findChildren(QPushButton))
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_policy_preserves_local_draft_across_destination_refresh(
+    qtbot, project, monkeypatch, existing
+):
+    from PyQt6.QtWidgets import QDialogButtonBox, QLineEdit, QCheckBox, QMessageBox
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    panel._save_setting = lambda *_: pytest.fail("draft persisted without confirmation")
+    if existing:
+        _git(project, "remote", "add", "origin", "https://github.com/me/old.git")
+    dialog = ui.edit_policy(panel)
+
+    def setting(parent, text):
+        return next(b for b in parent.findChildren(QCheckBox) if text in b.text())
+
+    def prefix(parent):
+        return next(b for b in parent.findChildren(QLineEdit) if "[tasks]" in b.placeholderText())
+
+    prefix(dialog).setText("draft-prefix")
+    cleanup = setting(dialog, "branch cleanup")
+    wanted = not cleanup.isChecked()
+    cleanup.setChecked(wanted)
+    _git(
+        project,
+        "remote",
+        "set-url" if existing else "add",
+        "origin",
+        "https://github.com/me/new.git",
+    )
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save).click()
+    if existing:
+        rule = setting(dialog, "Require passing local checks")
+        default = rule.isChecked()
+        rule.setChecked(not default)
+        refresh = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Refresh all")
+        monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Cancel)
+        refresh.click()
+        await _until(refresh.isEnabled)
+        assert dialog.isVisible() and rule.isChecked() != default
+        monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Discard)
+        refresh.click()
+        await _until(lambda: not dialog.isVisible())
+    else:
+        next(
+            b for b in dialog.findChildren(QPushButton) if b.text().startswith("Refresh repository")
+        ).click()
+    new = next(d for d in panel.findChildren(ui._PolicyDialog) if d.isVisible())
+    assert prefix(new).text() == "draft-prefix"
+    assert setting(new, "branch cleanup").isChecked() == wanted
+    if existing:
+        assert setting(new, "Require passing local checks").isChecked() == default
+    new.reject()

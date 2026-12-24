@@ -48,7 +48,9 @@ def fix_items(review: PrReview):
 def check_checkout(root, branch, head, remote, *, clean=True, remote_id=None, facts=None):
     """Require a clean start. Existing builder edits are expected on later passes."""
     facts = facts or loop_ship.read_facts(root)
-    url = re.sub(r"^(?:https://|ssh://|git@)", "", facts.remote_url).replace(":", "/", 1)
+    if unread := loop_ship.ssh_problem(facts):
+        raise GitHubError(unread)
+    url = loop_ship.repository(facts.remote_url)
     if (
         not facts.repo
         or not branch
@@ -57,8 +59,9 @@ def check_checkout(root, branch, head, remote, *, clean=True, remote_id=None, fa
         or facts.head != head
         or facts.on_default
         or facts.busy
-        or url.removesuffix(".git").casefold() != remote.casefold()
-        or (remote_id is not None and facts.remote_id != remote_id)
+        or not url
+        or url.casefold() != remote.casefold()
+        or (remote_id is not None and remote_id not in (facts.remote_id, facts.legacy_remote_id))
         or loop_ship._git(root, "rev-parse", "--show-prefix")
         or (
             clean
@@ -76,13 +79,17 @@ def checkout_problem(root, binding, *, facts=None):
     if not binding:
         return ""
     try:
-        check_checkout(root, **binding, clean=False, facts=facts)
-    except (GitHubError, loop_ship.ShipError, OSError, subprocess.SubprocessError):
+        validated = check_checkout(root, **binding, clean=False, facts=facts)
+        # Upgrade legacy URL-only bindings before the resumed loop saves its state.
+        binding["remote_id"] = validated["remote_id"]
+    except (GitHubError, loop_ship.ShipError, OSError, subprocess.SubprocessError) as exc:
+        if str(exc) in loop_ship.SSH_PROBLEMS:
+            return f"PR fixes paused. {exc}"
         return "PR fixes paused. Restore the original repository root, remote, branch and commit before resuming."
     return ""
 
 
-def _live_source(pr):
+def _live_source(pr, *, details=False, scope=None):
     """Check the provider's open request and its source, including upstream PRs from forks."""
     if pr.provider == "github":
         login = github._json(["api", "--hostname", pr.host, "user"])["login"]
@@ -90,6 +97,11 @@ def _live_source(pr):
         head = raw["head"]
         repo = head.get("repo") or {}
         source = repo.get("full_name")
+        target = (raw.get("base") or {}).get("ref", "")
+        if scope and (
+            target != scope["target"] or github._merge_base(pr, target) != scope["merge_base"]
+        ):
+            raise GitHubError("The original review target or merge base changed.")
         default = repo.get("default_branch")
         valid = (
             source
@@ -104,16 +116,37 @@ def _live_source(pr):
         login = gitlab._api(pr.host, "user")["username"]
         live = gitlab._read(pr.host, pr.owner, pr.repo, pr.number)
         source = f"{pr.owner}/{pr.repo}"
-        default = gitlab._api(pr.host, gitlab.project_path(pr.owner, pr.repo)).get("default_branch")
+        target = getattr(live, "base", "")
+        if scope and (target, live.merge_base) != (scope["target"], scope["merge_base"]):
+            raise GitHubError("The original review target or merge base changed.")
+        if live.fork and details:
+            raw = gitlab._api(pr.host, f"{gitlab._path(pr.owner, pr.repo)}/{pr.number}")
+            if (
+                not raw.get("source_project_id")
+                or raw["sha"] != live.head
+                or raw["source_branch"] != live.branch
+                or raw["target_branch"] != target
+            ):
+                raise GitHubError("The GitLab source changed.")
+            project = gitlab._api(pr.host, f"projects/{int(raw['source_project_id'])}")
+            source = project["path_with_namespace"]
+        else:
+            project = gitlab._api(pr.host, gitlab.project_path(pr.owner, pr.repo))
+        default = project.get("default_branch")
         valid = (
-            not live.fork
+            (not live.fork or details)
             and live.state == "open"
             and live.author == login
             and live.branch == pr.branch
             and live.head == pr.head
             and (not pr.base or (live.base, live.merge_base) == (pr.base, pr.merge_base))
         )
-    if not valid or not login or (pr.author and login != pr.author):
+    if (
+        not valid
+        or not login
+        or (pr.author and login != pr.author)
+        or (scope and login != scope["author"])
+    ):
         raise GitHubError(
             "Fix these requires your own open, current review and a verified source branch."
         )
@@ -123,6 +156,8 @@ def _live_source(pr):
         raise GitHubError(
             "Fix these requires a feature branch, not the source repository's default branch."
         )
+    if details:
+        return f"{pr.host}/{source}", login, target
     return f"{pr.host}/{source}"
 
 

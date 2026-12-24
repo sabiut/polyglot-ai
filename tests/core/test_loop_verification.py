@@ -673,3 +673,50 @@ def test_only_file_names_are_read_as_citations(note):
     row = dict(text="T", status="met", note=note)
     assert not v.evidence_problem(state, [row], patches)
     assert v.evidence_problem(state, [dict(row, note="src/old.py:-1")], patches)
+
+
+def test_report_separates_scope_security_push_and_merge():
+    state = _verified_stack()
+    state.round = 1
+    state.security = dict(tree=state.last_tree, needed=False, reviewed=False)
+    state.approved = {"app": [0, "x"], ".env.example": [0, "withheld"]}
+    text = report(state, {})
+    assert (
+        "Secret scan · Completed" in text
+        and "Security review · Skipped by automatic policy" in text
+    )
+    assert "1 eligible · 1 excluded" in text and "Awaiting push" in text
+    state.shipped = dict(
+        commit="abc", pushed=True, pr="https://github.com/acme/demo/pull/1", excluded=1
+    )
+    assert "Manual review needed" in report(state, {})
+    assert "Full request coverage unverified" in report(state, {})
+    state.shipped.update(excluded=0, review_head="abc", review_base="base", earlier_commits=2)
+    assert "2 earlier commits outside loop review" in report(
+        LoopState.from_json(state.to_json()), {}
+    )
+    state.shipped.update(earlier_commits=0, checked_base="new")
+    assert "Request target revision changed" in report(state, {})
+    state.shipped.update(checked_base="base")
+    assert "Merge readiness · Check live request status" in report(state, {})
+    state.shipped.update(excluded=0, auto_merge=True)
+    assert "Auto-merge requested" in report(state, {})
+    state.shipped.update(merged=True)
+    assert "Merge readiness · Merged" in report(LoopState.from_json(state.to_json()), {})
+
+
+def test_compact_repeated_medium_source_preserves_recent_and_original():
+    output = "line\n" * 120
+    history = []
+    for i in range(3):
+        history.extend(
+            [
+                dict(
+                    role="assistant", tool_calls=[dict(id=str(i), function=dict(name="file_read"))]
+                ),
+                dict(role="tool", tool_call_id=str(i), content=output),
+            ]
+        )
+    compact = v.compact_history(history)
+    assert "Identical" in compact[1]["content"]
+    assert history[1]["content"] == output and compact[-4:] == history[-4:]

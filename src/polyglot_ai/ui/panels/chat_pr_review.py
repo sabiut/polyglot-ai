@@ -100,6 +100,27 @@ def parse(arg: str) -> tuple[str, str] | None:
     return (what, depth) if github.parse_link(what) else None
 
 
+def review_destination(panel):
+    from . import chat_loop_ship as shipping
+    from polyglot_ai.core.review.pr import publication
+
+    mode = shipping.project_mode(panel)
+    repo, problem = shipping.repository_resolution(panel._get_project_root(), mode)
+    if not repo:
+        panel._add_system_message(
+            problem + " Choose one destination in Git or paste the full request URL."
+        )
+        return None, False
+    provider = shipping.provider_for(panel, repo)
+    if publication.git_only_host(repo, provider):
+        panel._add_system_message(
+            f"Git-only destination · {repo}. Review requests on the hosting site."
+        )
+        return None, False
+    lab = publication.is_gitlab(repo, provider)
+    return repo, lab
+
+
 def handle_pr_command(panel: "ChatPanel", arg: str) -> None:
     panel._welcome.hide()
     words = arg.split()
@@ -113,9 +134,21 @@ def handle_pr_command(panel: "ChatPanel", arg: str) -> None:
     if parsed is None or (again and parsed[0] in ("list", "gitlab")):
         panel._add_system_message(USAGE)
     elif parsed[0] in ("list", "gitlab"):
-        show_open(panel, parsed[1], parsed[0] == "gitlab")
+        repo, lab = review_destination(panel)
+        if repo is None:
+            return
+        panel._add_system_message(f"Listing requests for `{repo}`.")
+        show_open(panel, parsed[1], parsed[0] == "gitlab" or lab, repository=repo)
     else:
-        begin(panel, *parsed, again=again)
+        what, depth = parsed
+        if what.lstrip("!").isdigit():
+            repo, lab = review_destination(panel)
+            if repo is None:
+                return
+            path = "-/merge_requests" if lab or what.startswith("!") else "pull"
+            what = f"https://{repo}/{path}/{what.lstrip('!')}"
+            panel._add_system_message(f"Review destination · {what}")
+        begin(panel, what, depth, again=again)
 
 
 def _busy(panel: "ChatPanel") -> bool:
@@ -125,7 +158,9 @@ def _busy(panel: "ChatPanel") -> bool:
     return False
 
 
-def show_open(panel: "ChatPanel", depth: str, merge_requests: bool = False) -> None:
+def show_open(
+    panel: "ChatPanel", depth: str, merge_requests: bool = False, *, repository=""
+) -> None:
     """The project's open pull requests, each with a button that reviews it."""
     from polyglot_ai.core.async_utils import safe_task
 
@@ -139,7 +174,9 @@ def show_open(panel: "ChatPanel", depth: str, merge_requests: bool = False) -> N
         prefix = "!" if merge_requests else "#"
         try:
             rows = await asyncio.to_thread(
-                (gitlab if merge_requests else github).list_open, Path(root)
+                (gitlab if merge_requests else github).list_open,
+                Path(root),
+                **({"repository": repository} if repository else {}),
             )
         except github.GitHubError as error:
             panel._add_system_message(str(error))
@@ -466,7 +503,6 @@ class PrRun:
             )
             reader = self._model(self.reviewer)
             second = self._model(self.challenger) if self.challenger else None
-            review.versions = copy.versions
             review.state = State.REVIEWING.value
             await save(self.panel, review, self.conversation)
             await self._read(work, earlier, reader, second)
@@ -501,10 +537,7 @@ class PrRun:
         work.unchanged = last.unchanged
         # A rejected one isn't known to be true: if it is found again, it is looked at again.
         work.known = [f for f in last.findings if f.follow != "kept"]
-        checked = earlier.security
-        work.secure_all = bool(
-            checked.get("error") or (checked.get("wanted") and not checked.get("reviewed"))
-        )
+        work.secure_all = not earlier.has_security_record()
         found = last.absorb(await work.read(reader))
         # Kept if the next step is stopped.
         review.findings, review.fixed = merge([last.findings, found]), last.fixed
@@ -712,7 +745,13 @@ def show(panel: "ChatPanel", review: PrReview) -> None:
     if review.state == State.READY:
         from polyglot_ai.ui.panels import pr_workspace
 
+        def status():
+            from .chat_merge import Card
+
+            Card(panel, review.pr.url, review.pr.head, review=review)
+
         actions.append(("Review workspace", lambda: pr_workspace.show(panel, review)))
+        actions.append(("Merge status…", status))
         if review.pr.provider == "github" and not review.posted_id:
             actions.append(("Post review…", lambda: pr_workspace.post(panel, review)))
         if review.findings:
@@ -789,7 +828,10 @@ def copy(panel: "ChatPanel", review: PrReview):
                 return
             text = report.copy_text(review)
             checks = list(review.pr.checks)
-            warnings = [f"{review.pr.service} checks · " + report.checks_summary(review)]
+            warnings = [
+                f"{review.pr.service} checks · " + report.checks_summary(review),
+                *review.evidence_problems(),
+            ]
             if any(f.grave and not f.ticked for f in review.findings):
                 warnings.append("Some serious findings are excluded.")
             if any(not f.verified for f in chosen):

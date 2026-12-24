@@ -346,6 +346,7 @@ class LoopState:
     pr_checkout: dict = field(default_factory=dict)
     # The review destination can differ from the push remote for a fork.
     pr_url: str = ""
+    pr_scope: dict = field(default_factory=dict)
     waiting_for_user: bool = False
     # Preserve the pending question across interruption of a mixed-result review.
     deferred_blockers: list[str] = field(default_factory=list)
@@ -568,7 +569,10 @@ class LoopState:
         return (
             self.reviewer_approved
             and not self.blocking()
-            and (not self.confirmed_rows or verification.references_current(self))
+            and (
+                not (self.confirmed_rows or self.config.require_evidence)
+                or verification.references_current(self)
+            )
         )
 
     @property
@@ -703,6 +707,7 @@ class LoopState:
             "project_key",
             "pr_checkout",
             "pr_url",
+            "pr_scope",
             "waiting_for_user",
             "deferred_blockers",
             "deferred_rulings",
@@ -809,6 +814,8 @@ def _valid_check(item):
         and type(item.get("check_id", 1)) is int
         and item.get("check_id", 1) > 0
         and isinstance(item.get("attempts", []), list)
+        and isinstance(item.get("attempt_trees", []), list)
+        and all(isinstance(t, str) for t in item.get("attempt_trees", []))
         and all(
             a in ("passed", "failed", "not started", "invalidated", "incomplete")
             for a in item.get("attempts", [])
@@ -913,6 +920,16 @@ def _checked(name: str, value, default):
             )
         ):
             return value
+    elif name == "pr_scope":
+        if value == {}:
+            return value
+        if (
+            isinstance(value, dict)
+            and set(value) == {"url", "author", "target", "merge_base"}
+            and all(isinstance(x, str) and x for x in value.values())
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value["merge_base"])
+        ):
+            return value
     elif name == "pr_checkout":
         if isinstance(value, dict) and (
             not value
@@ -976,6 +993,14 @@ def _checked(name: str, value, default):
             isinstance(key, str) and (item is None or isinstance(item, (str, int, bool)))
             for key, item in value.items()
         ):
+            if name == "shipped" and "request_repo" in value:
+                from .loop_ship import repository_identity
+
+                # Older builds sometimes stored a transport URL for Git-only pushes.
+                repo = value["request_repo"]
+                if not isinstance(repo, str) or not repo or repository_identity(repo) != repo:
+                    value.pop("request_repo")
+                    value.pop("pending_request", None)
             return value
     elif name == "security":
         if isinstance(value, dict) and all(
@@ -1460,7 +1485,17 @@ def checks_summary(state: LoopState, *, numbered=False) -> str:
             parts.append(f"{c['command']} → passed before later changes")
         else:
             parts.append(f"{c['command']} → passed")
-        if c.get("attempts"):
+        attempts = c.get("attempts", [])
+        if attempts and all(a == "passed" for a in attempts) and parts[-1].endswith(" → passed"):
+            trees = c.get("attempt_trees", [])
+            if tree and len(trees) == len(attempts) and all(trees):
+                repeats = sum(t == tree for t in trees)
+                parts[-1] += f" · {repeats + 1} on final files"
+                if len(trees) > repeats:
+                    parts[-1] += f", {len(trees) - repeats} before changes"
+            else:
+                parts[-1] += f" · {len(attempts) + 1} runs"
+        elif attempts:
             parts[-1] = parts[-1].replace(" → ", " → " + " → ".join(c["attempts"]) + " → ", 1)
     return ("\n- " if numbered else "; ").join(parts)
 
@@ -2644,6 +2679,9 @@ def approval_line(state: LoopState) -> str:
         if state.files is not None or state.approved
         else "file count unavailable",
     ]
+    runs = sum(1 + len(c.get("attempts", [])) for c in state.checks)
+    if runs > len(state.checks):
+        parts.insert(3, f"{runs} recorded attempts")
     if checked := security.short(state):
         parts.append(checked)
     shipped = state.shipped
@@ -2654,7 +2692,10 @@ def approval_line(state: LoopState) -> str:
         if shipped.get("pushed"):
             done += ", pushed"
         if shipped.get("pr"):
-            done += f", pull request {shipped['pr']}"
+            label = (
+                "merge request" if "/-/merge_requests/" in str(shipped["pr"]) else "pull request"
+            )
+            done += f", {label} {shipped['pr']}"
         parts.append(done)
     else:
         parts.append("nothing committed yet")
@@ -2685,6 +2726,75 @@ def _findings_table(state: LoopState) -> str:
         + "\n"
         + "\n".join(rows)
     )
+
+
+def security_summary(state):
+    settled = {f"{f.file} — {f.body}" for f in security.accepted(state)}
+    pending = any(
+        "needs inspection" in check and check not in settled for check in state.template_checks
+    )
+    if security.problems(state) or pending:
+        security_status = "Needs attention"
+    elif state.config.security == "off":
+        security_status = "Disabled"
+    elif (
+        state.scan_failed
+        or not state.security_done
+        or state.pause_tree
+        and state.pause_tree != state.last_tree
+    ):
+        security_status = "Incomplete"
+    elif (
+        state.security.get("scan_skipped")
+        or state.security.get("unscanned")
+        or security.accepted(state)
+        or any("settings to check" in check for check in state.template_checks)
+    ):
+        security_status = "Limited"
+    else:
+        security_status = "Completed"
+    return security_status
+
+
+def publication_gap(record, base=None):
+    """A loop approves its own commit. The rest of the request needs separate coverage."""
+    count = record.get("earlier_commits")
+    if (
+        type(count) is not int
+        or count < 0
+        or not record.get("review_base")
+        or not record.get("commit")
+        or record.get("review_head") != record["commit"]
+    ):
+        return "Full request coverage unverified"
+    if base is not None and base != record["review_base"]:
+        return "Request target revision changed"
+    if count:
+        return f"{count} earlier commit{'s' if count != 1 else ''} outside loop review"
+    return ""
+
+
+def approval_checks(state, *, require_checks=True):
+    """Named checks shared by the loop report, policy preview and merge gate."""
+    checks = [
+        ("Independent review", state.converged and not state.waived and not state.scoped_approval),
+        ("Security verification", security_summary(state) == "Completed"),
+        ("Functional verification", not verification.missing(state)),
+        (
+            "Requirements",
+            all(
+                r["status"] == "withdrawn" or (r["status"] == "met" and not r.get("prior"))
+                for r in state.requirements
+            ),
+        ),
+    ]
+    if require_checks or state.project_checks:
+        checks.append(("Local checks", state.checks_ok()))
+    return checks
+
+
+def needs_manual_review(state, *, require_checks=True):
+    return not all(ok for _, ok in approval_checks(state, require_checks=require_checks))
 
 
 def report(
@@ -2754,31 +2864,7 @@ def report(
         )
         lines.append(verification.summary(state, show_count=show_count))
         if state.round and not state.verification_only:
-            settled = {f"{f.file} — {f.body}" for f in security.accepted(state)}
-            pending = any(
-                "needs inspection" in check and check not in settled
-                for check in state.template_checks
-            )
-            if security.problems(state) or pending:
-                security_status = "Needs attention"
-            elif state.config.security == "off":
-                security_status = "Disabled"
-            elif (
-                state.scan_failed
-                or not state.security_done
-                or state.pause_tree
-                and state.pause_tree != state.last_tree
-            ):
-                security_status = "Incomplete"
-            elif (
-                state.security.get("scan_skipped")
-                or state.security.get("unscanned")
-                or security.accepted(state)
-                or any("settings to check" in check for check in state.template_checks)
-            ):
-                security_status = "Limited"
-            else:
-                security_status = "Completed"
+            security_status = security_summary(state)
             assessment = (
                 "Approved"
                 if state.reviewer_approved
@@ -2788,20 +2874,79 @@ def report(
             )
             readiness = "Blocked"
             if state.converged:
-                readiness = "Ready for human approval"
-                if (
-                    security_status != "Completed"
-                    or state.waived
-                    or state.scoped_approval
-                    or verification.missing(state)
-                    or not state.checks_ok()
-                    or any(r["status"] not in ("met", "withdrawn") for r in state.requirements)
-                ):
+                readiness = (
+                    "Awaiting push"
+                    if not state.shipped.get("pushed")
+                    else "Check live request status"
+                )
+                if needs_manual_review(state):
                     readiness = "Manual review needed"
+            from .loop_ship import withheld
+
+            record = state.security
+            scan = "Disabled" if state.config.security == "off" else "Incomplete"
+            if (
+                state.config.security != "off"
+                and record
+                and not record.get("scan_error")
+                and record.get("tree") == state.last_tree
+            ):
+                scan = "Partial" if record.get("unscanned") else "Completed"
+            review = (
+                "Disabled"
+                if state.config.security == "off"
+                else "Completed"
+                if record.get("reviewed") and record.get("tree") == state.last_tree
+                else "Skipped by automatic policy"
+                if state.config.security == "auto"
+                and record
+                and record.get("tree") == state.last_tree
+                and not record.get("needed")
+                else "Incomplete"
+            )
+            if security_status == "Completed" and review.startswith("Skipped"):
+                security_status = "Scan only"
+            eligible = len(state.approved) - len(withheld(state.approved))
+            local = "Not approved"
+            if state.converged:
+                local = (
+                    "Committed"
+                    if state.shipped.get("commit")
+                    else (
+                        f"{eligible} eligible · {len(state.approved) - eligible} excluded"
+                        if state.approved
+                        else "No eligible files"
+                    )
+                )
+            remote = "Pushed" if state.shipped.get("pushed") else "Not pushed"
+            if state.shipped.get("excluded"):
+                remote += f" · {state.shipped['excluded']} reviewed paths left out"
+                readiness = "Manual review needed"
+            if state.shipped.get("pr") and (
+                gap := publication_gap(state.shipped, state.shipped.get("checked_base"))
+            ):
+                readiness = f"Manual review needed · {gap} · review the full request"
+            if state.shipped.get("merged"):
+                readiness = "Merged"
+            elif state.shipped.get("remote_state") == "changed":
+                readiness = "Head changed · review again"
+            elif state.shipped.get("remote_state") == "closed":
+                readiness = "Closed without merging"
+            elif state.shipped.get("auto_merge"):
+                readiness = "Auto-merge requested · check live status"
+            elif state.shipped.get("pushed") and not state.shipped.get("pr"):
+                readiness = "No linked request"
+            remote_ci = "No linked request"
+            if state.shipped.get("pr") and state.shipped.get("pushed"):
+                remote_ci = state.shipped.get("ci") or "Check live status"
+                if state.shipped.get("checked_at"):
+                    remote_ci += f" · last checked {state.shipped['checked_at']}"
             lines.append(
                 f"Security verification · {security_status}  \n"
+                f"Secret scan · {scan}  \nSecurity review · {review}  \n"
                 f"Independent review · {assessment}  \n"
-                f"Merge readiness · {readiness}"
+                f"Local commit · {local}  \nRemote branch · {remote}  \n"
+                f"Remote CI · {remote_ci}  \nMerge readiness · {readiness}"
             )
         if state.template_checks:
             lines.append("Environment templates\n\n- " + "\n- ".join(state.template_checks))
@@ -2820,9 +2965,10 @@ def report(
         and (
             state.pause_tree
             and state.pause_tree != state.last_tree
-            or any(row.get("prior") for row in state.requirements)
-            or any(f.builder_fixed for f in state.ledger.values())
-            or state.waiting_for_user
+            or any(row.get("prior") and row["status"] != "withdrawn" for row in state.requirements)
+            or any(f.builder_fixed and f.status == "open" for f in state.ledger.values())
+            or not state.converged
+            and state.waiting_for_user
             and any(c.get("attempts") for c in state.checks)
         )
     )

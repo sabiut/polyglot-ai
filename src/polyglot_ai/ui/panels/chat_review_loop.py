@@ -387,6 +387,7 @@ def start_loop(
     goals: tuple[str, ...] = (),
     pr_target=None,
     pr_url="",
+    pr_scope=None,
     pr_items=(),
     again=None,
 ) -> bool:
@@ -530,6 +531,7 @@ def start_loop(
     if pr_target:
         state.pr_checkout = binding
         state.pr_url = pr_url
+        state.pr_scope = dict(pr_scope or {})
     state.verification_only = verification_only
     state.verification_plan = list(goals) or verification.plan(
         verification.request_text(state), required=config.require_functional
@@ -1644,12 +1646,20 @@ class ReviewLoop:
                     state.pending_tree = ""
                     await self._settle(cumulative)  # pauses for your decision again
                     return
-                if tree == state.last_tree and state.reviewer_approved and state.confirmed_rows:
+                if tree == state.last_tree and state.reviewer_approved and state.requirements:
                     # A checks-only pass can invalidate a citation even without a file edit.
                     state.evidence_verified = not verification.evidence_problem(
                         state, state.requirements, cumulative.patches
                     ) and not verification.invalidated(state)
-                    if state.evidence_verified:
+                    if state.evidence_verified or (
+                        not state.confirmed_rows
+                        and not state.config.require_evidence
+                        and not verification.invalidated(state)
+                        and not any(
+                            re.search(r"\bC[1-9]\d*\b", row.get("note", ""))
+                            for row in state.requirements
+                        )
+                    ):
                         for row in state.requirements:
                             row.pop("prior", None)
                 if tree == state.last_tree and state.only_checks_left:
@@ -2983,6 +2993,8 @@ def builder_instruction(panel: "ChatPanel") -> str:
         "Say where you are at natural milestones, in a sentence or two: what you found, "
         "what you changed, what you are checking next. Not for each file you read or tool "
         "you call.\n"
+        "Reuse file contents already in context when unchanged. Reuse passing checks on the same "
+        "snapshot if dependencies and runtime are unchanged. Rerun failures and invalidated checks. "
         "Before you hand over: read your own final diff; check nothing is half done and "
         "every part of the request is covered; run the project's tests, linters and type "
         "checks. If a direct command such as pytest isn't available, look for the "
@@ -3124,7 +3136,19 @@ def combine_checks(checks: list[dict]) -> list[dict]:
                 else "failed"
             )
             history = [*previous.get("attempts", []), outcome, *check.get("attempts", [])]
+
+            # Preserve snapshot boundaries without retaining previous output.
+            def snapshots(item):
+                attempts = item.get("attempts", [])
+                trees = item.get("attempt_trees", [])
+                return trees if len(trees) == len(attempts) else [""] * len(attempts)
+
+            trees = [*snapshots(previous), previous.get("tree") or "", *snapshots(check)]
             check = dict(check, attempts=history[-32:])
+            if all(a == "passed" for a in history[-32:]):
+                check["attempt_trees"] = trees[-32:]
+            else:
+                check.pop("attempt_trees", None)
         latest.pop(key, None)
         latest[key] = check
     passes = []
@@ -4316,8 +4340,7 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         actions.append(("Accept risk…", lambda: _accept_risk(panel, state)))
     from PyQt6.QtWidgets import QApplication
 
-    summary = report(state, names)
-    actions.append(("Copy report", lambda: QApplication.clipboard().setText(summary)))
+    actions.append(("Copy report", lambda: QApplication.clipboard().setText(report(state, names))))
     if state.files:
         # Only when the loop changed something: otherwise the button
         # opened an empty Changes tab, which looked like a lost edit.
@@ -4636,6 +4659,7 @@ class LoopSetup(QFrame):
             ("Ask the first time", ""),
             ("Commit to the default branch", "solo"),
             ("New branch and pull request", "team"),
+            ("Push to my fork and open an upstream PR", "fork"),
         ]:
             self.ship_mode.addItem(title, value)
         self.ship_mode.setCurrentIndex(
@@ -4643,11 +4667,21 @@ class LoopSetup(QFrame):
         )
         self.ship_mode.setToolTip(
             "For this project: what the chat offers first once the reviewer approves work on "
-            "the default branch. On any other branch it offers a pull request. Nothing is "
-            "committed until you confirm."
+            "the default branch. Fork mode uses origin unless Git specifies a push remote, "
+            "and targets upstream. Check both destinations on the approval card."
         )
         self.ship_mode.setEnabled(chat_loop_ship.mode_key(panel) is not None)
         form.addRow("After approval:", self.ship_mode)
+        preferences = QPushButton("Repository policy…")
+        preferences.setEnabled(self.ship_mode.isEnabled())
+        preferences.clicked.connect(lambda: chat_loop_ship.edit_policy(self.panel))
+        saved_policies = QPushButton("Saved repositories…")
+        saved_policies.clicked.connect(lambda: chat_loop_ship.manage_policies(self.panel))
+        form.addRow(preferences, saved_policies)
+        self.sync_fork = QPushButton("Sync fork before work…")
+        self.sync_fork.setVisible(self.ship_mode.currentData() == "fork")
+        self.sync_fork.clicked.connect(lambda: chat_loop_ship.start_sync(panel))
+        form.addRow("", self.sync_fork)
         layout.addLayout(form)
         self.warning = QLabel()
         self.warning.setWordWrap(True)
@@ -4713,7 +4747,24 @@ class LoopSetup(QFrame):
     def _ship_mode_changed(self, *_):
         from polyglot_ai.ui.panels import chat_loop_ship
 
-        chat_loop_ship.set_project_mode(self.panel, self.ship_mode.currentData() or None)
+        from PyQt6 import sip
+
+        def saved(message):
+            if message:
+                self.panel._add_system_message(message)
+            if sip.isdeleted(self.ship_mode):
+                return
+            self.ship_mode.setEnabled(True)
+            mode = chat_loop_ship.project_mode(self.panel)
+            blocked = self.ship_mode.blockSignals(True)
+            self.ship_mode.setCurrentIndex(max(0, self.ship_mode.findData(mode or "")))
+            self.ship_mode.blockSignals(blocked)
+            self.sync_fork.setVisible(mode == "fork")
+
+        self.ship_mode.setEnabled(False)
+        chat_loop_ship.set_project_mode(
+            self.panel, self.ship_mode.currentData() or None, done=saved
+        )
 
     def _enabled_changed(self, on: bool) -> None:
         self.panel._save_setting(ENABLED_KEY, on)
