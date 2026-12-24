@@ -33,17 +33,24 @@
       <description>
         <p>Take approved work from commit to merge. A preview shows where a
         push will go before anything is sent, for working alone, in a team
-        or from a fork.</p>
-        <p>Set merge rules for each repository. A merge card shows what the
-        host still requires, and offers fork sync and cleanup after the
-        merge.</p>
+        or from a fork. Commit now and push later from the same
+        conversation.</p>
+        <p>Set merge rules for each repository under Repository policy. A
+        merge card shows what the host still requires, and offers fork sync
+        and cleanup after the merge. Nothing is pushed, merged or deleted
+        until you confirm.</p>
         <p>Pushes go only to the address you previewed. SSH aliases, ports
-        and custom SSH settings are checked first.</p>
+        and custom SSH commands are checked first, and a custom SSH config
+        file has to be trusted for the session. If SSH can't be checked you
+        can still commit locally, and confirm the destination later.</p>
         <p>On GitHub, only approvals from people with write access count,
-        and a later comment no longer cancels an approval.</p>
+        and a later comment no longer cancels an approval. GitLab servers
+        without approval rules no longer wait for one.</p>
         <p>Bitbucket, Codeberg and other Git hosts publish with Git alone.
-        Review again on an older review keeps its findings and your
-        choices.</p>
+        The first push to an empty repository asks how you work.</p>
+        <p>Review again on an older review keeps its findings and your
+        choices. Other work keeps running while the commit window is open,
+        and a refused push says why.</p>
       </description>
     </release>
     <release version="0.18.56" date="2026-12-24">
