@@ -189,6 +189,7 @@ def php_check(argv):
             "--list-groups",
             "--list-covers",
             "--list-uses",
+            "--list-tests",
             "--list-tests-xml",
             "--generate-configuration",
             "--migrate-configuration",
@@ -220,10 +221,17 @@ def plain_output(output):
     return re.sub(r"\x1b\[[0-9;]*m", "", output)
 
 
+# Every state Pest prints beside "passed" that is not a failure.
+_PEST_OTHER = r"(?:skipped|pending|incomplete|risky|warnings?|todos?|deprecated|notices?)"
+
+
 def php_summary(tool, output):
     """Classify a zero exit using runner summaries, before clipping the saved tail."""
+    # Read the runner's own lines only. A passing test may be named after a
+    # failure ("it marks FAILED payments", "it returns 3 errors").
     if re.search(
-        r"\b(?:[1-9]\d* (?:failed|errors?)|FAIL(?:ED|URES)?|ERRORS|(?:Failures|Errors):\s*[1-9]\d*)\b",
+        r"(?m)^[ \t]*(?:(?:FAILURES|ERRORS)![ \t]*$|FAIL(?:ED)?\b"
+        r"|Tests:.*\b(?:[1-9]\d* (?:failed|errors?)|(?:Failures|Errors):\s*[1-9]))",
         output,
     ):
         return "failed", 0
@@ -247,8 +255,8 @@ def php_summary(tool, output):
         if match:
             return "passed", int(match[1] or match[2])
         match = re.fullmatch(
-            r"(?:Tests:\s*)?(?:\d+ (?:skipped|pending|incomplete|risky|warnings?),\s*)*"
-            r"([1-9]\d{0,8}) passed(?:, \d+ (?:skipped|pending|incomplete|risky|warnings?))*"
+            rf"(?:Tests:\s*)?(?:\d+ {_PEST_OTHER},\s*)*"
+            rf"([1-9]\d{{0,8}}) passed(?:, \d+ {_PEST_OTHER})*"
             r"(?:\s+\(\d+ assertions?\))?",
             line,
         )

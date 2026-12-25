@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
 from pathlib import Path
@@ -58,6 +59,9 @@ def _image_stage(root, context, build):
     stage = None
     entrypoint = False
     custom_shell = False
+    # Where the image runs, and where the build context's root was copied to.
+    # package.json is only known to be the context's own when the two agree.
+    workdir, copied = "/", frozenset()
     for line in docker_headers(iter(text.splitlines()), []):
         if "<<" in line:
             return None
@@ -71,9 +75,17 @@ def _image_stage(root, context, build):
                 return None
             found = True
             parent, stage = source.groups()
-            cmd, entrypoint, custom_shell = stages.get(parent.lower(), ([], False, False))
+            cmd, entrypoint, custom_shell, workdir, copied = stages.get(
+                parent.lower(), ([], False, False, "/", frozenset())
+            )
             if stage:
                 stage = stage.lower()
+        elif instruction == "WORKDIR":
+            workdir = posixpath.normpath(posixpath.join(workdir, value.strip().strip("\"'")))
+        elif instruction in ("COPY", "ADD"):
+            words = [w for w in value.split() if not w.startswith("--")]
+            if len(words) == 2 and words[0] in (".", "./") and "--from" not in value:
+                copied = copied | {posixpath.normpath(posixpath.join(workdir, words[1]))}
         elif instruction == "ENTRYPOINT":
             entrypoint = not re.fullmatch(r"\[\s*\]", value)
             cmd = []
@@ -85,10 +97,10 @@ def _image_stage(root, context, build):
             else:
                 cmd = [] if custom_shell else _words(value)
         if stage:
-            stages[stage] = (cmd, entrypoint, custom_shell)
+            stages[stage] = (cmd, entrypoint, custom_shell, workdir, copied)
     if selected:
         return stages.get(selected.lower())
-    return (cmd, entrypoint, custom_shell) if found else None
+    return (cmd, entrypoint, custom_shell, workdir, copied) if found else None
 
 
 def _package_command(root, folder, words):
@@ -159,10 +171,15 @@ def _service(root, start, file, name):
         if stage is None or stage[1]:
             return []
         words = stage[0] if command is None else _words(command)
+        # The script is read from the context's package.json. Another file
+        # decides what it runs when the Dockerfile copies the context root
+        # somewhere the image does not run, or Compose moves the directory.
+        at_root = "working_dir" not in spec and (not stage[4] or stage[3] in stage[4])
     else:
         words = _words(command)
+        at_root = False
     if words[:1] == ["npm"]:
-        return _package_command(root, folder, words) if "build" in spec else []
+        return _package_command(root, folder, words) if at_root else []
     return words
 
 

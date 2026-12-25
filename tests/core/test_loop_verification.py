@@ -1079,3 +1079,100 @@ def test_browser_recovery_recomputes_all_outstanding_checks_after_resume():
     assert "php artisan test" in retry and "pytest" in retry and "python smoke_test.py" in retry
     assert "invalidated check" in retry and "ruff check" not in retry
     assert v.LABELS["persistence"] in retry and "npx playwright test" in retry
+
+
+@pytest.mark.parametrize(
+    "tool,output,expected",
+    [
+        # Every state Pest prints beside "passed" that is not a failure.
+        ("pest", "  Tests:    1 todo, 2 passed (2 assertions)\n", ("passed", 2)),
+        ("pest", "  Tests:    1 deprecated, 2 passed (2 assertions)\n", ("passed", 2)),
+        ("pest", "  Tests:    1 warning, 1 notice, 2 passed (2 assertions)\n", ("passed", 2)),
+        # A passing test may be named after a failure.
+        (
+            "pest",
+            "  ✓ it marks FAILED payments\n  ✓ it returns 3 errors for bad input\n\n"
+            "  Tests:    2 passed (2 assertions)\n",
+            ("passed", 2),
+        ),
+        ("phpunit", "✔ Order FAILED is refunded\n\nOK (4 tests, 9 assertions)\n", ("passed", 4)),
+        # The runner's own failure lines still win.
+        ("pest", "  Tests:    1 failed, 2 passed (2 assertions)\n", ("failed", 0)),
+        ("pest", "   FAIL  Tests\\Feature\\PayTest\n  Tests:    2 passed\n", ("failed", 0)),
+        ("phpunit", "FAILURES!\nTests: 5, Assertions: 9, Failures: 1.\n", ("failed", 0)),
+        ("phpunit", "ERRORS!\nTests: 5, Assertions: 9, Errors: 2.\n", ("failed", 0)),
+        ("pint", "    FAIL   .............. 7 files, 1 style issue\n", ("failed", 0)),
+    ],
+)
+def test_php_summary_reads_only_the_runners_own_lines(tool, output, expected):
+    from polyglot_ai.core.review.loop_verification import php_summary
+
+    assert php_summary(tool, output) == expected
+
+
+def test_listing_tests_is_not_a_php_check():
+    from polyglot_ai.core.review.loop_verification import php_check
+
+    assert php_check(["vendor/bin/phpunit", "--list-tests"]) == ""
+    assert php_check(["vendor/bin/phpunit"]) == "phpunit"
+
+
+@pytest.mark.parametrize(
+    "dockerfile,service,expected",
+    [
+        # The image runs where the context root was copied: its package.json is the one npm reads.
+        (
+            "FROM node:22\nWORKDIR /app\nCOPY . .\nCMD npm run test:e2e\n",
+            "",
+            ["playwright", "test"],
+        ),
+        (
+            "FROM node:22\nCOPY . /srv\nWORKDIR /srv\nCMD npm run test:e2e\n",
+            "",
+            ["playwright", "test"],
+        ),
+        (
+            "FROM node:22 AS base\nWORKDIR /app\nCOPY . .\nFROM base\nCMD npm run test:e2e\n",
+            "",
+            ["playwright", "test"],
+        ),
+        # Nothing says the context root is elsewhere.
+        (
+            "FROM node:22\nWORKDIR /app\nCOPY package.json .\nCMD npm run test:e2e\n",
+            "",
+            ["playwright", "test"],
+        ),
+        ("FROM node:22\nCMD npm run test:e2e\n", "", ["playwright", "test"]),
+        # It runs somewhere else, so another package.json decides what the script is.
+        ("FROM node:22\nCOPY . /app\nWORKDIR /app/frontend\nCMD npm run test:e2e\n", "", []),
+        (
+            "FROM node:22\nWORKDIR /app\nCOPY . .\nCMD npm run test:e2e\n",
+            "    working_dir: /app/web\n",
+            [],
+        ),
+        # A literal runner needs no package.json.
+        (
+            "FROM node:22\nWORKDIR /app/frontend\nCMD npx playwright test\n",
+            "",
+            ["npx", "playwright", "test"],
+        ),
+    ],
+)
+def test_compose_npm_script_is_read_only_from_the_directory_the_image_runs_in(
+    tmp_path, dockerfile, service, expected
+):
+    import json
+
+    from polyglot_ai.core.review.compose_checks import default_command
+
+    (tmp_path / "compose.yaml").write_text("services:\n  e2e:\n    build: .\n" + service)
+    (tmp_path / "Dockerfile").write_text(dockerfile)
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test:e2e": "playwright test"}}))
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text(
+        json.dumps({"scripts": {"test:e2e": "vitest run"}})
+    )
+
+    assert (
+        default_command(str(tmp_path), ".", ["docker", "compose", "run", "--rm", "e2e"]) == expected
+    )
