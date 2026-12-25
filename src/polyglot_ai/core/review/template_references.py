@@ -1,5 +1,6 @@
 """Static setup reference parsers. Emit literal names without resolving or opening paths."""
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import posixpath
@@ -7,6 +8,7 @@ import re
 import shlex
 
 from . import loop_ship as ship
+from .python_access import inspect_python
 from .shell_execution import Input, resolve_execution
 
 # Spaces are part of a path only inside a quoted literal. A command string
@@ -91,6 +93,19 @@ class AmbiguousShell(ship.ShipError):
         super().__init__("Inspection incomplete. " + self.guidance)
 
 
+@dataclass(frozen=True)
+class _Deferred:
+    """A source that a downstream build must provide for an ONBUILD trigger."""
+
+    path: str
+
+
+def _rooted(root, name):
+    if isinstance(name, _Deferred):
+        return _Deferred(posixpath.join(root, name.path))
+    return posixpath.join(root, name)
+
+
 def _heredoc_modes(header, pending):
     """Resolve the format and local base directory of each redirected input."""
     # Use distinct placeholders so later redirects can supersede earlier ones.
@@ -150,7 +165,14 @@ def _heredoc_modes(header, pending):
             if source is not None:
                 execution = resolve_execution(words)
                 mode = execution.stdin
-                if mode in (Input.SCRIPT, Input.CONFIGURATION, Input.DOCKERFILE, Input.UNKNOWN):
+                if mode in (
+                    Input.SCRIPT,
+                    Input.PYTHON,
+                    Input.JAVASCRIPT,
+                    Input.CONFIGURATION,
+                    Input.DOCKERFILE,
+                    Input.UNKNOWN,
+                ):
                     modes[source] = (Input.UNKNOWN if transformed else mode, execution.input_root)
                     # Configuration is consumed here, but a later interpreter
                     # would read the tool's output, not the original document.
@@ -209,13 +231,15 @@ class _ShellContext:
             if mode is Input.SCRIPT:
                 code, _ = self.scan(body, depth + 1)
                 self.scripts.append(code)
+            elif mode in (Input.PYTHON, Input.JAVASCRIPT):
+                self.paths.extend(_interpreter_paths(mode, body, self.comments))
             elif mode in (Input.DOCKERFILE, Input.CONFIGURATION):
                 comments = self.comments if self.comments is not None else []
                 if mode is Input.DOCKERFILE:
                     paths = _dockerfile_paths(Path("Dockerfile"), body, comments)
                 else:
                     paths = _structured_paths(Path("stdin.yaml"), body, comments)
-                self.paths.extend(posixpath.join(root, name) for name in paths)
+                self.paths.extend(_rooted(root, name) for name in paths)
         return i
 
     def scan(self, text, depth, i=0, *, stop="", data=False):
@@ -509,6 +533,13 @@ def _docker_arguments(body):
     return flags, body
 
 
+def _context_source(source):
+    """Clamp parent navigation to the Docker build context before applying its root."""
+    if "://" in source or source.startswith("git@"):
+        return source
+    return posixpath.normpath("/" + source.replace("\\", "/")).lstrip("/")
+
+
 def _bind_sources(flags):
     for flag in flags:
         if not flag.startswith("--mount="):
@@ -517,45 +548,15 @@ def _bind_sources(flags):
         if options.get("type", "bind") == "bind" and "from" not in options:
             source = options.get("source") or options.get("src")
             if source:
-                yield source
+                yield _context_source(source)
 
 
-_DOCKER_HEREDOC = re.compile(r"\s*(RUN|COPY|ADD)\s", re.I)
-
-
-def _docker_block(command, body):
-    """Rebuild a RUN command and its heredoc as the shell text it stands for."""
-    marker = _HEREDOC.search(command)
-    return "\n".join([command, *body, marker[2] or marker[3] or marker[4]])
-
-
-def _dockerfile_paths(file, text, comments):
-    """Parse Docker instructions before choosing shell or exec form."""
-    lines = []
+def _docker_headers(lines, comments):
+    """Join physical instruction lines. The caller consumes bodies from the same iterator."""
     escape = "\\"
     directives = True
-    blocks = []
-    block = None
-    for line in text.splitlines():
-        if block is not None:
-            # A BuildKit heredoc: its lines are a script or a file, not instructions.
-            op, header, delimiter, tabs, body = block
-            if (line.lstrip("\t") if tabs else line) == delimiter:
-                blocks.append((op, header, body))
-                block = None
-            else:
-                body.append(line)
-            continue
-        opened = _DOCKER_HEREDOC.match(line)
-        if opened and (marker := _HEREDOC.search(line, opened.end(1))):
-            block = (
-                opened[1].upper(),
-                line[opened.end() :],
-                marker[2] or marker[3] or marker[4],
-                bool(marker[1]),
-                [],
-            )
-            continue
+    parts = []
+    for line in lines:
         if directives:
             directive = re.fullmatch(r"\s*#\s*(syntax|escape|check)\s*=\s*(\S+)\s*", line, re.I)
             if not directive:
@@ -564,69 +565,222 @@ def _dockerfile_paths(file, text, comments):
                 escape = directive[2]
         if line.lstrip().startswith("#"):
             comments.append(line)
-        elif line.strip():
-            lines.append(line)
-    if block is not None:
-        raise ship.ShipError("Unterminated Dockerfile heredoc during template inspection.")
-    for op, header, body in blocks:
-        if op != "RUN" or not any(".env." in part for part in (header, *body)):
-            # COPY <<EOF /dest writes the text to a file in the image.
             continue
-        flags, command = _docker_arguments(header)
-        yield from _bind_sources(flags)
-        if command.lstrip().startswith("<<"):
-            # RUN <<EOF hands the block to the default shell.
-            yield from _literal_paths("\n".join(body), True, comments=comments)
+        if not line.strip():
+            continue
+        trimmed = line.rstrip(" \t")
+        if trimmed.endswith(escape) and not trimmed.endswith(escape * 2):
+            parts.append(trimmed[:-1])
+            continue
+        parts.append(line)
+        yield "".join(parts)
+        parts.clear()
+    if parts:
+        raise ship.ShipError("Unfinished Dockerfile continuation during template inspection.")
+
+
+# Retain the original quoting. A quoted operator is text, but quoting just
+# the delimiter (<<'EOF') still opens a block.
+_DOCKER_WORD = re.compile(r"""(?:[^\s"'\\]|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+""")
+
+
+@dataclass(frozen=True)
+class _DockerBlock:
+    start: int
+    end: int
+    descriptor: str
+    quoted: bool
+    content: str
+
+
+def _docker_blocks(command, lines):
+    """Decode each delimiter word but never expand variables or run a shell."""
+    blocks = []
+    if "<<" not in command or re.match(r'^\[\s*"', command):
+        return blocks
+    for word in _DOCKER_WORD.finditer(command):
+        marker = re.fullmatch(r"(\d*)<<(-?)([^<]+)", word[0])
+        if not marker:
+            continue
+        try:
+            (delimiter,) = shlex.split(marker[3])
+        except ValueError:
+            raise ship.ShipError("Cannot decode Dockerfile heredoc delimiter.") from None
+        if not delimiter:
+            raise ship.ShipError("Empty Dockerfile heredoc delimiter.")
+        body = []
+        for line in lines:
+            if marker[2]:
+                line = line.lstrip("\t")
+            if line == delimiter:
+                break
+            body.append(line)
         else:
-            # RUN bash <<EOF, RUN cat <<EOF > file: the shell reader decides.
-            yield from _literal_paths(_docker_block(command, body), True, comments=comments)
-    # BuildKit only joins a line when the last escape is itself unescaped.
-    token = re.escape(escape)
-    continuation = re.compile(rf"(?<!{token}){token}[ \t]*\n")
-    for line in continuation.sub("", "\n".join(lines)).splitlines():
-        if ".env." not in line:
+            raise ship.ShipError("Unterminated Dockerfile heredoc during template inspection.")
+        blocks.append(
+            _DockerBlock(
+                word.start(), word.end(), marker[1], marker[3] != delimiter, "\n".join(body)
+            )
+        )
+    return blocks
+
+
+def _source_lines(file, lines, comments, skip=None):
+    """Line scan of a script that could not be parsed, leaving out lines that match skip."""
+    block = False
+    for line in lines:
+        matches = []
+
+        def collect(name, *, advisory=False, local=False):
+            if advisory and comments is not None:
+                comments.append(name)
+            elif not advisory:
+                matches.append(name)
+
+        if skip and re.fullmatch(skip, line):
             continue
+        block = parse_line(file, line, block, collect)
+        yield from matches
+
+
+def _interpreter_paths(mode, script, comments):
+    """Inspect literal file access without treating printed examples as inputs."""
+    if mode is Input.PYTHON:
+        result = inspect_python(script)
+        for path, access in result.accesses:
+            if access.requires_input:
+                yield path
+        for command in result.commands:
+            yield from _command_paths(command)
+        yield from _source_lines(Path("stdin.py"), result.unparsed, comments)
+        return
+    if mode is Input.JAVASCRIPT:
+        yield from _source_lines(
+            Path("stdin.js"),
+            script.splitlines(),
+            comments,
+            r"""\s*console\.(?:log|info|warn|error)\(\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\);?\s*""",
+        )
+        return
+    raise AmbiguousShell()
+
+
+def _docker_run_paths(command, blocks, comments):
+    """Only a standalone marker implies a script. Otherwise let the shell route stdin."""
+    first = blocks[0]
+    if len(blocks) == 1 and first.start == 0 and first.end == len(command.rstrip()):
+        script = first.content
+        if script.startswith("#!"):
+            interpreter = resolve_execution(shlex.split(script.split("\n", 1)[0][2:]))
+            if interpreter.stdin is not Input.SCRIPT:
+                yield from _interpreter_paths(interpreter.stdin, script, comments)
+                return
+        yield from _literal_paths(script, True, comments=comments)
+        return
+    # Quote removal is already complete. Use collision-free, shell-safe
+    # delimiters when passing the blocks back to the shared stdin router.
+    header, bodies = [], []
+    start = 0
+    for index, block in enumerate(blocks):
+        marker = f"__docker_input_{index}__"
+        content_lines = set(block.content.splitlines())
+        while marker in content_lines:
+            marker += "_"
+        token = f"'{marker}'" if block.quoted else marker
+        header.extend((command[start : block.start], block.descriptor + "<<" + token))
+        start = block.end
+        bodies.extend((block.content, marker))
+    header.append(command[start:])
+    yield from _literal_paths("\n".join(["".join(header), *bodies]), True, comments=comments)
+
+
+def _dockerfile_paths(file, text, comments):
+    """Separate downstream triggers from dependencies of the current build."""
+    lines = iter(text.splitlines())
+    triggers = {}
+    stage = None
+    for line in _docker_headers(lines, comments):
         parts = line.split(None, 1)
         if len(parts) < 2:
             continue
         op, body = parts[0].upper(), parts[1]
-        if op in ("COPY", "ADD", "RUN", "CMD", "ENTRYPOINT"):
-            flags, body = _docker_arguments(body)
-            if op == "RUN":
-                yield from _bind_sources(flags)
-            if op in ("COPY", "ADD") and any(flag.startswith("--from=") for flag in flags):
-                continue
-            if re.match(r'^\[\s*"', body):
-                try:
-                    argv = json.loads(body)
-                except ValueError:
-                    raise ship.ShipError("Could not inspect Dockerfile arguments.") from None
-                if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
-                    raise ship.ShipError("Could not inspect Dockerfile arguments.")
-                if op in ("COPY", "ADD"):
-                    yield from argv[:-1]
-                else:
-                    yield from _command_paths(argv, comments=comments)
-                continue
-            if op in ("COPY", "ADD"):
-                try:
-                    yield from shlex.split(body)[:-1]
-                except ValueError:
-                    raise ship.ShipError("Could not inspect Dockerfile sources.") from None
-                continue
-        if op in (
-            "RUN",
-            "CMD",
-            "ENTRYPOINT",
-            "ENV",
-            "ARG",
-            "HEALTHCHECK",
-            "ONBUILD",
-            "SHELL",
-            "WORKDIR",
-            "VOLUME",
+        if op == "FROM":
+            _, base = _docker_arguments(body)
+            words = base.split()
+            if words:
+                yield from triggers.get(words[0].lower(), ())
+            stage = words[2].lower() if len(words) == 3 and words[1].lower() == "as" else None
+            continue
+        if op == "ONBUILD":
+            nested = body.split(None, 1)
+            if len(nested) != 2:
+                raise ship.ShipError("Incomplete ONBUILD instruction.")
+            for name in _docker_instruction_paths(nested[0].upper(), nested[1], lines, comments):
+                if stage:
+                    triggers.setdefault(stage, []).append(name)
+                yield name if isinstance(name, _Deferred) else _Deferred(name)
+        else:
+            yield from _docker_instruction_paths(op, body, lines, comments)
+
+
+def _docker_instruction_paths(op, body, lines, comments):
+    if op in ("COPY", "ADD", "RUN", "CMD", "ENTRYPOINT"):
+        flags, body = _docker_arguments(body)
+        blocks = _docker_blocks(body, lines) if op in ("COPY", "ADD", "RUN") else []
+        if (
+            ".env." not in body
+            and not any(".env." in flag for flag in flags)
+            and not any(".env." in block.content for block in blocks)
         ):
-            yield from _literal_paths(body, True, comments=comments)
+            return
+        if blocks and op == "RUN":
+            yield from _bind_sources(flags)
+            yield from _docker_run_paths(body, blocks, comments)
+            return
+        if blocks:
+            # Inline COPY/ADD sources occupy operand slots. Keep the other
+            # source paths and the final destination in their original order.
+            pieces = []
+            start = 0
+            for block in blocks:
+                pieces.append(body[start : block.start])
+                start = block.end
+            pieces.append(body[start:])
+            body = "".join(pieces)
+        if op == "RUN":
+            yield from _bind_sources(flags)
+        if op in ("COPY", "ADD") and any(flag.startswith("--from=") for flag in flags):
+            return
+        if re.match(r'^\[\s*"', body):
+            try:
+                argv = json.loads(body)
+            except ValueError:
+                raise ship.ShipError("Could not inspect Dockerfile arguments.") from None
+            if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+                raise ship.ShipError("Could not inspect Dockerfile arguments.")
+            if op in ("COPY", "ADD"):
+                yield from map(_context_source, argv[:-1])
+            else:
+                yield from _command_paths(argv, comments=comments)
+            return
+        if op in ("COPY", "ADD"):
+            try:
+                yield from map(_context_source, shlex.split(body)[:-1])
+            except ValueError:
+                raise ship.ShipError("Could not inspect Dockerfile sources.") from None
+            return
+    if op in (
+        "RUN",
+        "CMD",
+        "ENTRYPOINT",
+        "ENV",
+        "ARG",
+        "HEALTHCHECK",
+        "SHELL",
+        "WORKDIR",
+        "VOLUME",
+    ):
+        yield from _literal_paths(body, True, comments=comments)
 
 
 _MAKE_ASSIGNMENT = re.compile(
@@ -724,7 +878,10 @@ def parse(parser, file, text, record):
     comments = []
     try:
         for name in parser(file, text, comments):
-            record(name)
+            if isinstance(name, _Deferred):
+                record(name.path, deferred=True)
+            else:
+                record(name)
     except (ValueError, RecursionError):
         raise ship.ShipError("Could not parse setup file for template inspection.") from None
     for comment in comments:

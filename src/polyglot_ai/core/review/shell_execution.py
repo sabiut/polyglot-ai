@@ -9,6 +9,8 @@ import shlex
 
 class Input(Enum):
     SCRIPT = auto()
+    PYTHON = auto()
+    JAVASCRIPT = auto()
     DOCKERFILE = auto()
     CONFIGURATION = auto()
     DATA = auto()
@@ -412,6 +414,25 @@ def _shell_input(args):
     return Input.SCRIPT, None
 
 
+def _interpreter_input(name, args):
+    """Distinguish scripts read from stdin from inline code and script filenames."""
+    python = bool(re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?", name))
+    if not python and name not in ("node", "nodejs", "ruby", "php", "perl", "lua"):
+        return None
+    for arg in args:
+        if arg == "-":
+            break
+        if not arg.startswith("-") or arg in ("-c", "-m", "-e", "--eval", "-r", "-p", "--print"):
+            return Input.DATA
+        if arg not in ("-u", "-B", "-I", "-O", "-OO", "-S", "-s", "-E", "--"):
+            return Input.UNKNOWN
+    if python:
+        return Input.PYTHON
+    if name in ("node", "nodejs"):
+        return Input.JAVASCRIPT
+    return Input.UNKNOWN
+
+
 def resolve_execution(words, depth=0):
     """Resolve one pipeline stage, retaining the launch target separately from argv."""
     argv = _unwrapped(list(words))
@@ -449,6 +470,8 @@ def resolve_execution(words, depth=0):
                 except _Unresolved:
                     mode = Input.UNKNOWN
             return ExecutionContext(name, tuple(args), mode, command=command, input_root=root)
+        elif (interpreter := _interpreter_input(shell, args)) is not None:
+            mode = interpreter
         elif name in ("eval", "source", "."):
             mode = Input.UNKNOWN
         elif name in ("wc", "true", "false", "echo", "printf"):

@@ -114,7 +114,7 @@ def validate_revision(sha):
         raise ship.ShipError("Invalid commit ID.")
 
 
-SETUP_SCAN = 12
+SETUP_SCAN = 15
 AmbiguousShell = template_references.AmbiguousShell
 
 
@@ -200,15 +200,16 @@ def references(root, paths, sha=None, *, advisories=None):
         grep=True,
     )
 
-    sources, docs = {}, {}
+    sources, docs, triggers = {}, {}, {}
 
-    def record(source, name, *, advisory=False, local=False):
+    def record(source, name, *, advisory=False, local=False, deferred=False):
         name = name.replace("\\", "/")
         candidates = {posixpath.normpath(posixpath.join(posixpath.dirname(source), name))}
         if not local:
             candidates.add(posixpath.normpath(name))
         for path in targets.intersection(candidates):
-            (docs if advisory else sources).setdefault(path, source)
+            bucket = triggers if deferred else docs if advisory else sources
+            bucket.setdefault(path, source)
 
     blocks = set()
     inspected = set()
@@ -233,7 +234,12 @@ def references(root, paths, sha=None, *, advisories=None):
             blocks.discard(source)
     if advisories is not None:
         advisories.extend(
-            f"{path} (mentioned in {docs[path]})" for path in sorted(docs.keys() - sources.keys())
+            f"{path} (deferred ONBUILD in {triggers[path]})"
+            for path in sorted(triggers.keys() - sources.keys())
+        )
+        advisories.extend(
+            f"{path} (mentioned in {docs[path]})"
+            for path in sorted(docs.keys() - sources.keys() - triggers.keys())
         )
     return [f"{path} (referenced by {sources[path]})" for path in sorted(sources)]
 
@@ -417,6 +423,12 @@ def blocker(record):
     return ""
 
 
+def advisory_message(advisory):
+    if "(deferred ONBUILD in " in advisory:
+        return "Setup advisory · Check deferred ONBUILD inputs in downstream builds · " + advisory
+    return "Documentation only · Check whether this template is needed · " + advisory
+
+
 def summary(record):
     sha = record.get("commit")
     if not sha:
@@ -430,7 +442,7 @@ def summary(record):
     check = record.get("install_result") if record.get("install_sha") == sha else None
     lines = [f"Commit verification · {outcome}"]
     if checked and (advisory := record.get("setup_advisory")):
-        lines.append("Documentation only · Check whether this template is needed · " + advisory)
+        lines.append(advisory_message(advisory))
     if check:
         failed = len(outstanding(record)) + int(legacy_failure(record))
         passed = len(commands(record, "passed"))

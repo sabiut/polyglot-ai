@@ -2840,7 +2840,7 @@ def test_setup_scan_active_recipe_and_stdin(repo, source, body):
             "docker exec -i web sh -c 'cat > /tmp/notes' <<EOF\ncat api/.env.example\nEOF",
         ),
         ("setup.sh", "docker exec -i web bash /srv/run.sh <<EOF\ncat api/.env.example\nEOF"),
-        ("setup.sh", "docker exec -i web python <<'EOF'\ncat api/.env.example\nEOF"),
+        ("setup.sh", "docker exec -i web python <<'EOF'\nprint('api/.env.example')\nEOF"),
         ("Makefile", "all: ; @echo ok # cat api/.env.example"),
         ("Makefile", "# target: ; cat api/.env.example"),
     ],
@@ -3120,3 +3120,345 @@ def test_setup_scan_unterminated_dockerfile_heredoc_is_incomplete(repo):
     _git(repo, "commit", "-qm", "open block")
     result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
     assert result["setup_check"] == "incomplete"
+
+
+@pytest.mark.parametrize("source", ["Dockerfile", "build.sh"])
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "RUN --mount=type=cache,target=/cache \\\n    <<EOF\ncat api/.env.example\nEOF",
+        "RUN --mount=type=cache,target=/cache \\\n# comment\n    bash <<'EOF'\ncat api/.env.example\nEOF",
+        "COPY api/.env.example <<EOF /app/\nCOPY ignored/.env.example /x\nEOF",
+        "ADD <<'DOC' api/.env.example /app/\nignored/.env.example\nDOC",
+        "COPY --chown=app <<A api/.env.example <<B /dest/\nignored/.env.example\nA\nCOPY ignored/.env.example /x\nB",
+        "RUN <<A cat >/tmp/a && <<B sh\ncat ignored/.env.example\nA\ncat api/.env.example\nB",
+        "RUN <<'A' bash && <<-B cat > /notes\ncat api/.env.example\nA\n\tcat ignored/.env.example\n\tB",
+        "RUN <<'EOF' bash -eu\ncat api/.env.example\nEOF",
+        "RUN <<EOF\n#!/usr/bin/env bash\ncat api/.env.example\nEOF",
+        "RUN echo '<<EOF'\nCOPY api/.env.example /env",
+        'RUN ["echo", "<<EOF"]\nCOPY api/.env.example /env',
+        'RUN echo "<<NOT_A_BLOCK" && cat api/.env.example',
+        "RUN <<EOF cat >/tmp/out\ncat ignored/.env.example\nEOF\nCOPY api/.env.example /env",
+        "RUN <<EOF python3\nprint('ignored/.env.example')\nEOF\nCOPY api/.env.example /env",
+        "RUN <<EOF\n#!/usr/bin/env python3\nprint('ignored/.env.example')\nEOF\nCOPY api/.env.example /env",
+        "RUN --mount=src=api/.env.example,target=/config <<EOF cat >/tmp/out\ncat ignored/.env.example\nEOF",
+    ],
+)
+def test_setup_scan_docker_logical_heredocs(repo, source, instruction):
+    from polyglot_ai.core.review import published
+
+    text = "FROM alpine\n" + instruction + "\n"
+    if source == "build.sh":
+        text = "docker build -f - . <<'DOCKER'\n" + text + "DOCKER\n"
+    _write(repo / source, text)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "logical Dockerfile instructions")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example", "ignored/.env.example"]
+    expected = f"api/.env.example (referenced by {source})"
+    assert published.references(repo, targets) == [expected]
+    _write(repo / source, "")
+    result = published.inspect_commit(repo, sha, targets)
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == expected
+    assert expected in published.blocker(dict(result, commit=sha, excluded=2))
+
+
+@pytest.mark.parametrize("op", ["RUN <<A cat && <<B bash", "COPY <<A <<B /app/"])
+def test_setup_scan_missing_second_docker_terminator_is_private(repo, op):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "Dockerfile", f"FROM alpine\n{op}\ntext\nA\nprivate-marker api/.env.example\n")
+    _git(repo, "add", "Dockerfile")
+    _git(repo, "commit", "-qm", "unterminated second block")
+    with pytest.raises(published.ship.ShipError, match="Unterminated Dockerfile") as error:
+        published.references(repo, ["api/.env.example"])
+    report = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
+    assert report["setup_check"] == "incomplete"
+    assert "private-marker" not in str(error.value) + str(report)
+
+
+def test_setup_scan_docker_backtick_continuation_before_heredoc(repo):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "Dockerfile",
+        "# escape=`\nFROM alpine\nRUN --mount=type=cache,target=/cache `\n  <<-SH\n\tcat api/.env.example\n\tSH\n",
+    )
+    _git(repo, "add", "Dockerfile")
+    _git(repo, "commit", "-qm", "alternative escape")
+    for revision in (None, _git(repo, "rev-parse", "HEAD")):
+        assert published.references(repo, ["api/.env.example"], revision) == [
+            "api/.env.example (referenced by Dockerfile)"
+        ]
+
+
+@pytest.mark.parametrize("source", ["Dockerfile", "build.sh"])
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "RUN <<END:SCRIPT\ncat api/.env.example\nEND:SCRIPT",
+        "RUN <<E'OF'\ncat api/.env.example\nEOF",
+        'RUN <<-E"N"D:1 bash\n\tcat api/.env.example\n\tEND:1',
+        "RUN <<A:1 cat && <<B'2' sh\ncat ignored/.env.example\nA:1\ncat api/.env.example\nB2",
+        "COPY /api/.env.example <<R'EA'DME /app/\nCOPY ignored/.env.example /x\nREADME",
+        "ADD ../api/.env.example <<README /app/\nignored/.env.example\nREADME",
+        'COPY ["/../../api/.env.example","/env"]',
+        "RUN --mount=src=/api/.env.example,target=/config cat /config",
+        "ONBUILD RUN <<EOF\ncat api/.env.example\nEOF\nFROM base",
+        "ONBUILD COPY <<DOC /app/notes\nCOPY ignored/.env.example /x\nDOC\nCOPY api/.env.example /env",
+        "RUN <<EOF\n#!/usr/bin/env python3\nopen('api/.env.example').read()\nprint('ignored/.env.example')\nEOF",
+        "RUN <<'END:CODE' python3 -u\nfrom pathlib import Path\nPath('api', '.env.example').read_text()\nEND:CODE",
+        "RUN python3 <<EOF\nopen('api/.env.example').read()\nEOF",
+        "RUN <<EOF python3\nfrom pathlib import Path\n(Path('api') / '.env.example').read_text()\nEOF",
+        "RUN <<EOF node\nconsole.log('ready'); fs.readFileSync('api/.env.example');\nEOF",
+        "RUN <<EOF node\nconst fs=require('fs'); fs.readFileSync('api/.env.example');\nconsole.log('ignored/.env.example');\nEOF",
+        "RUN <<EOF\n#!/usr/bin/env node\nrequire('fs').readFileSync('api/.env.example');\nEOF",
+    ],
+)
+def test_setup_scan_docker_extended_inputs(repo, source, instruction):
+    from polyglot_ai.core.review import published
+
+    text = "FROM alpine AS base\n" + instruction + "\n"
+    if source == "build.sh":
+        text = "docker build -f - . <<'DOCKER'\n" + text + "DOCKER\n"
+    _write(repo / source, text)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "extended instructions")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example", "ignored/.env.example"]
+    expected = f"api/.env.example (referenced by {source})"
+    notes = []
+    assert published.references(repo, targets, advisories=notes) == [expected]
+    assert notes == []
+    _write(repo / source, "")
+    check = published.inspect_commit(repo, sha, targets)
+    assert check["setup_check"] == "checked" and check["missing_inputs"] == expected
+    assert not check["setup_advisory"]
+
+
+@pytest.mark.parametrize("source", ["Dockerfile", "build.sh"])
+@pytest.mark.parametrize(
+    "trigger",
+    [
+        "RUN <<E'OF'\ncat api/.env.example\nEOF",
+        "COPY /api/.env.example <<DOC /app/\nCOPY ignored/.env.example /x\nDOC",
+        "ADD ../api/.env.example /app/template",
+    ],
+)
+def test_setup_scan_docker_onbuild_advisory(repo, source, trigger):
+    from polyglot_ai.core.review import published
+
+    text = "FROM alpine AS base\nONBUILD " + trigger + "\n"
+    targets = ["api/.env.example", "ignored/.env.example"]
+    if source == "build.sh":
+        text = "docker build -f - context <<'DOCKER'\n" + text + "DOCKER\n"
+        targets = ["context/" + t for t in targets]
+    _write(repo / source, text)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "deferred")
+    sha = _git(repo, "rev-parse", "HEAD")
+    notes = []
+    assert not published.references(repo, targets, advisories=notes)
+    assert notes == [f"{targets[0]} (deferred ONBUILD in {source})"]
+    _write(repo / source, "")
+    record = dict(published.inspect_commit(repo, sha, targets), commit=sha, excluded=2)
+    assert record["setup_advisory"] == notes[0]
+    assert "downstream" in published.summary(record)
+    assert "Documentation only" not in published.summary(record)
+    assert not published.blocker(record)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "RUN <<EOF\n#!/usr/bin/ruby\nFile.read('api/.env.example') # private-marker\nEOF",
+        "ONBUILD RUN <<END:SCRIPT\ncat api/.env.example # private-marker",
+    ],
+)
+def test_setup_scan_docker_unresolved_interpreter_or_block(repo, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "Dockerfile", "FROM alpine\n" + body + "\n")
+    _git(repo, "add", "Dockerfile")
+    _git(repo, "commit", "-qm", "unsupported")
+    with pytest.raises(published.ship.ShipError) as error:
+        published.references(repo, ["api/.env.example"])
+    sha = _git(repo, "rev-parse", "HEAD")
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "incomplete"
+    assert "private-marker" not in str(error.value) + str(result)
+
+
+@pytest.mark.parametrize(
+    "body,active",
+    [
+        ("import shutil\nshutil.copy('api/.env.example', '.env')", True),
+        ("import shutil\nshutil.copyfile(src='api/.env.example', dst='.env')", True),
+        ("from shutil import move\nmove('api/.env.example', '.env')", True),
+        ("import os\nos.rename('api/.env.example', '.env')", True),
+        ("import os\nos.replace('api/.env.example', '.env')", True),
+        ("import os\nif os.path.exists('api/.env.example'): pass", True),
+        (
+            "from pathlib import Path\nimport shutil\nshutil.copy(Path('api') / '.env.example', '.env')",
+            True,
+        ),
+        # A string method that shares a name with a file call is not file access.
+        ("print('see api/.env.example'.replace('see ', ''))", False),
+        ("names = ['a']\nnames.remove('api/.env.example')", False),
+        # The shell fills in the value, or the script is Python 2: read it line by line.
+        ("x = $COUNT\nopen('api/.env.example')", True),
+        ("print 'ready'\nshutil.copy('api/.env.example', '.env')", True),
+        ("if True:\nopen('api/.env.example')", True),
+        ("x = $COUNT\nprint('copy api/.env.example to .env')", False),
+        ("x = $COUNT\n# open('api/.env.example')", False),
+    ],
+)
+def test_setup_scan_python_heredoc_file_calls(repo, body, active):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", "python3 <<EOF\n" + body + "\nEOF\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "python")
+    sha = _git(repo, "rev-parse", "HEAD")
+    expected = ["api/.env.example (referenced by setup.sh)"] if active else []
+    assert published.references(repo, ["api/.env.example"]) == expected
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == ", ".join(expected)
+
+
+def test_setup_scan_unparseable_python_block_is_read_by_line_and_private(repo):
+    from polyglot_ai.core.review import published
+
+    body = "RUN <<EOF python3\nopen('api/.env.example' # private-marker\nEOF"
+    _write(repo / "Dockerfile", "FROM alpine\n" + body + "\n")
+    _git(repo, "add", "Dockerfile")
+    _git(repo, "commit", "-qm", "broken python")
+    sha = _git(repo, "rev-parse", "HEAD")
+    expected = "api/.env.example (referenced by Dockerfile)"
+    assert published.references(repo, ["api/.env.example"]) == [expected]
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "checked" and result["missing_inputs"] == expected
+    assert "private-marker" not in str(result)
+
+
+@pytest.mark.parametrize("source", ["setup.sh", "Dockerfile"])
+@pytest.mark.parametrize(
+    "script,required",
+    [
+        ("x = $COUNT\nprint(open('api/.env.example').read())", True),
+        ("x = $COUNT\nprint('ready'); open('api/.env.example')", True),
+        ("print open('api/.env.example').read()", True),
+        ("x = $COUNT\nprint('api/.env.example')", False),
+        ("print 'api/.env.example'", False),
+        ("from shutil import copy as cp\ncp('api/.env.example','.env')", True),
+        ("import os as fs\nfs.stat('api/.env.example')", True),
+        ("from os.path import exists as present\nprint(present('api/.env.example'))", True),
+        ("import os.path as paths\npaths.isfile('api/.env.example')", True),
+        (
+            "from shutil import copyfile as cp\nx = $COUNT\ncp(src='api/.env.example', dst='.env')",
+            True,
+        ),
+        ("from shutil import copy as cp\nx = $COUNT\ncp('base', 'api/.env.example')", False),
+        ("import shutil as sh\nsh.copy2(src='base',dst='api/.env.example')", False),
+        ("import shutil\nshutil.copy('defaults.txt','api/.env.example')", False),
+        ("import shutil\nshutil.copystat('base','api/.env.example')", True),
+        ("from os import replace as mv\nmv('api/.env.example','other')", True),
+        ("import os as fs\nfs.rename('src','api/.env.example')", False),
+        ("from pathlib import Path as P\np=P('api') / '.env.example'\np.write_text('new')", False),
+        ("from pathlib import Path as P\nprint((P('api') / '.env.example').read_text())", True),
+        ("from pathlib import Path\nprint(Path('api/.env.example').name)", False),
+        ("from pathlib import Path\nPath('api/.env.example').open(mode='wb')", False),
+        ("from pathlib import Path\nPath('api/.env.example').open('r+')", True),
+        (
+            "from pathlib import Path\nPath('api/.env.example').write_text(open('base').read())",
+            False,
+        ),
+        ("from pathlib import Path\nPath('out').write_text(open('api/.env.example').read())", True),
+        ("import os as fs\nfs.open('api/.env.example',fs.O_WRONLY|fs.O_CREAT)", False),
+        ("import os\nos.open('api/.env.example',os.O_WRONLY)", True),
+        ("import io as f\nf.open('api/.env.example',mode='a+')", False),
+        ("open('api/.env.example','w').write('generated')", False),
+        ("open(file='api/.env.example',mode='x+')", False),
+        ("open('api/.env.example', 'rb+')", True),
+        ("open('api/.env.example', mode=chosen_mode)", True),
+        ("x = $COUNT\nprint(open('api/.env.example','w'))", False),
+        ("x = $COUNT\nprint('ready'); open('api/.env.example','a')", False),
+        ("from shutil import copy as cp\ncp = print\ncp('api/.env.example')", False),
+        ("from shutil import copy as cp\ndef f(cp):\n    cp('api/.env.example')", False),
+        ("from shutil import copy as cp\ndef f():\n    cp('api/.env.example', 'out')", True),
+    ],
+)
+def test_setup_scan_python_access_roles(repo, source, script, required):
+    from polyglot_ai.core.review import published
+
+    header = "FROM alpine\nRUN " if source == "Dockerfile" else "COUNT=1\n"
+    _write(repo / source, header + "python3 <<EOF\n" + script + "\nEOF\n")
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "Python access")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example"]
+    expected = [f"api/.env.example (referenced by {source})"] if required else []
+    assert published.references(repo, targets) == expected
+    _write(repo / source, "")
+    result = published.inspect_commit(repo, sha, targets)
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == ", ".join(expected)
+    assert bool(published.blocker(dict(result, commit=sha, excluded=1))) is required
+
+
+def test_setup_scan_python_source_and_destination_are_distinct(repo):
+    from polyglot_ai.core.review import published
+    from polyglot_ai.core.review.python_access import FileAccess, inspect_python
+
+    script = "from shutil import copyfile as cp\ncp(src='src/.env.example',dst='out/.env.example')\nopen('existing/.env.example','r+')"
+    assert inspect_python(script).accesses == [
+        ("src/.env.example", FileAccess.READ),
+        ("out/.env.example", FileAccess.WRITE),
+        ("existing/.env.example", FileAccess.READ_WRITE),
+    ]
+    _write(
+        repo / "build.sh",
+        "docker build -f - . <<'BUILD'\nFROM python\nRUN <<PY python3\n" + script + "\nPY\nBUILD\n",
+    )
+    _git(repo, "add", "build.sh")
+    _git(repo, "commit", "-qm", "inline script")
+    for tree in (None, _git(repo, "rev-parse", "HEAD")):
+        assert published.references(
+            repo, ["src/.env.example", "out/.env.example", "existing/.env.example"], tree
+        ) == [
+            "existing/.env.example (referenced by build.sh)",
+            "src/.env.example (referenced by build.sh)",
+        ]
+
+
+@pytest.mark.parametrize("prefix", ["x = $COUNT", "x = ${COUNT}", "print 'legacy'"])
+def test_setup_scan_python_fallback_preserves_argument_roles(prefix):
+    from polyglot_ai.core.review.python_access import inspect_python
+
+    script = "\n".join(
+        [
+            "from shutil import copy as cp",
+            prefix,
+            "print(open('api/.env.example').read())",
+            "print('ready'); cp('other/.env.example', 'out/.env.example')",
+            "text = 'literal/.env.example'",
+            "print(text.replace('literal','example'))",
+        ]
+    )
+    result = inspect_python(script)
+    assert [path for path, access in result.accesses if access.requires_input] == [
+        "api/.env.example",
+        "other/.env.example",
+    ]
+
+
+def test_setup_scan_python_multiline_fallback():
+    from polyglot_ai.core.review.python_access import inspect_python, FileAccess
+
+    script = "import shutil as files\nx = $COUNT\nfiles.copyfile(\n src='src/.env.example',\n dst='dst/.env.example',\n)"
+    assert inspect_python(script).accesses == [
+        ("src/.env.example", FileAccess.READ),
+        ("dst/.env.example", FileAccess.WRITE),
+    ]

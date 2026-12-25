@@ -6,7 +6,7 @@ import pytest
 @pytest.mark.asyncio
 async def test_schema_created(db):
     row = await db.fetchone("SELECT MAX(version) as v FROM schema_version")
-    assert row["v"] == 21
+    assert row["v"] == 24
 
 
 @pytest.mark.asyncio
@@ -323,7 +323,8 @@ async def test_pending_publication_matches_verified_source_and_recovers_replaced
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "scan,upgrade", [(5, 15), (6, 16), (7, 17), (8, 18), (9, 19), (10, 20), (11, 21)]
+    "scan,upgrade",
+    [(5, 15), (6, 16), (7, 17), (8, 18), (9, 19), (10, 20), (11, 21), (12, 22), (13, 23), (14, 24)],
 )
 async def test_setup_scan_upgrade_reindexes_old_success_before_chat_reopens(db, scan, upgrade):
     import json

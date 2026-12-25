@@ -1442,10 +1442,7 @@ async def start(
                 notes.append("Setup references could not be checked.")
             else:
                 if advisories:
-                    notes.append(
-                        "Documentation only · Confirm whether these templates are needed: "
-                        + ", ".join(advisories)
-                    )
+                    notes.append(published.advisory_message(", ".join(advisories)))
                 if missing:
                     notes.append(
                         "Missing setup inputs may break a fresh checkout: "
