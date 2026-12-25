@@ -3348,6 +3348,155 @@ def test_setup_scan_unparseable_python_block_is_read_by_line_and_private(repo):
     "script,required",
     [
         ("x = $COUNT\nprint(open('api/.env.example').read())", True),
+        (
+            "p='api/.env.example' if flag else 'other'\nmode='w' if flag else 'r'\nopen(p,mode)",
+            False,
+        ),
+        (
+            "p='api/.env.example' if flag else 'other'\nmode='r' if not flag else 'w'\nopen(p,mode)",
+            False,
+        ),
+        (
+            "p='api/.env.example' if flag else 'other'\nflag=False\nmode='w' if flag else 'r'\nopen(p,mode)",
+            True,
+        ),
+        ("x=$((1+1))\np='api/.env.example'\nif False:\n p='other'\nopen(p)", True),
+        ("p='api/.env.example'\nfor x in []:\n p='other'\nopen(p)", True),
+        ("p='api/.env.example'\nfor x in [1]:\n p='other'\nopen(p)", False),
+        ("p='api/.env.example'\nfor x in dynamic:\n p='other'\nopen(p)", True),
+        ("for name in ['other','api/.env.example']:\n open(name)", True),
+        ("p='api/.env.example'\nwhile False:\n p='other'\nopen(p)", True),
+        ("for i in range(2):\n continue\n open('api/.env.example')", False),
+        ("for i in [1]:\n break\nelse:\n open('api/.env.example')", False),
+        ("for i in []:\n break\nelse:\n open('api/.env.example')", True),
+        ("while True:\n try:\n  break\n finally:\n  p='api/.env.example'\nopen(p)", True),
+        ("def f():\n return\n open('api/.env.example')\nf()", False),
+        ("def f():\n try:\n  return\n finally:\n  open('api/.env.example')\nf()", True),
+        (
+            "def f():\n try:\n  raise ValueError()\n finally:\n  return\n open('api/.env.example')\nf()",
+            False,
+        ),
+        (
+            "p='other'\ntry:\n try:\n  raise ValueError()\n finally:\n  p='api/.env.example'\nexcept ValueError:\n open(p)",
+            True,
+        ),
+        (
+            "p='api/.env.example'\ntry:\n try:\n  raise ValueError()\n finally:\n  p='other'\nexcept ValueError:\n open(p)",
+            False,
+        ),
+        (
+            "try:\n raise ValueError()\nexcept ValueError:\n pass\nelse:\n open('api/.env.example')",
+            False,
+        ),
+        ("enabled=False\nif (enabled:=True): pass\nif enabled: open('api/.env.example')", True),
+        ("enabled=True\nif (enabled:=False): pass\nif enabled: open('api/.env.example')", False),
+        ("if (p:='api/.env.example'):\n open(p)", True),
+        ("open(p:='api/.env.example')", True),
+        (
+            "import subprocess\nargs=['cp']\nargs.append('other' if flag else 'base')\nargs.append('api/.env.example')\nsubprocess.run(args)",
+            False,
+        ),
+        (
+            "import fileinput\nfiles=[]\nfiles.append('api/.env.example')\nfileinput.input(files)",
+            True,
+        ),
+        (
+            "import subprocess\nargs=['cat']\nargs.append('api/.env.example')\nsubprocess.run(args)",
+            True,
+        ),
+        (
+            "import subprocess\nargs=['cat','other']\nargs[1]='api/.env.example'\nsubprocess.run(args)",
+            True,
+        ),
+        (
+            "import subprocess\nargs=['cat','api/.env.example']\nargs[-1]='other'\nsubprocess.run(args)",
+            False,
+        ),
+        (
+            "import subprocess\nargs=['cat']\nother=args\nother.extend(['api/.env.example'])\nsubprocess.run(args)",
+            True,
+        ),
+        ("import subprocess\nargs=['cat']\nargs+=['api/.env.example']\nsubprocess.run(args)", True),
+        (
+            "import subprocess\nargs=['cat','api/.env.example']\nargs.pop()\nsubprocess.run(args)",
+            False,
+        ),
+        (
+            "import subprocess\nargs=['cat','other']\nargs.insert(1,'api/.env.example')\nsubprocess.run(args)",
+            True,
+        ),
+        (
+            "from pathlib import Path\nread,*rest=[Path('api/.env.example').read_text,1]\nread()",
+            True,
+        ),
+        (
+            "from pathlib import Path\n*rest,read=[1,Path('api/.env.example').read_text]\nread()",
+            True,
+        ),
+        (
+            "from pathlib import Path\nwrite,*rest=[Path('api/.env.example').write_text]\nwrite('data')",
+            False,
+        ),
+        ("open('api/.env.example' if flag else 'other','w' if flag else 'r')", False),
+        ("open('api/.env.example' if flag else 'other',mode='r' if not flag else 'w')", False),
+        ("open('api/.env.example' if flag else 'other','r' if flag else 'w')", True),
+        ("open('api/.env.example' if flag else 'other','w' if different else 'r')", True),
+        (
+            "import subprocess,os\nsubprocess.run(['cp',os.getenv('SRC','other'),'api/.env.example'])",
+            False,
+        ),
+        ("import subprocess\nsubprocess.run(['mv',src,'api/.env.example'])", False),
+        ("x=${COUNT:-1+1}\np='api/.env.example'\nif False:\n p='other'\nopen(p)", True),
+        ("print 'ready'\nif False:\n open('api/.env.example')", False),
+        ("from pathlib import Path\nread=Path('api/.env.example').read_text\nread()", True),
+        (
+            "from pathlib import Path\np=Path('api/.env.example')\nr=p.read_bytes\np=Path('other')\nr()",
+            True,
+        ),
+        ("from pathlib import Path\np=Path('api/.env.example')\nr=p.open\nr('w')", False),
+        ("from pathlib import Path\nr=Path('api/.env.example').read_text\nr=print\nr()", False),
+        (
+            "import os\nflags=os.O_CREAT\nflags, mode=os.O_RDONLY,0o600\nos.open('api/.env.example',flags,mode)",
+            True,
+        ),
+        (
+            "import os\nflags=os.O_RDONLY\nflags, mode=os.O_CREAT,0o600\nos.open('api/.env.example',flags,mode)",
+            False,
+        ),
+        ("p,q='api/.env.example','other'\np,q=q,p\nopen(q)", True),
+        (
+            "import os\nflags=os.O_CREAT\nflags, mode=get_settings()\nos.open('api/.env.example',flags,mode)",
+            True,
+        ),
+        (
+            "import subprocess, os\nsubprocess.run(['cp','api/.env.example',os.getenv('OUT','out')],check=True)",
+            True,
+        ),
+        ("import subprocess\ncmd=['cp','base','api/.env.example']\nsubprocess.run(cmd)", False),
+        ("import subprocess\ncmd=['cat',other,'api/.env.example']\nsubprocess.run(cmd)", True),
+        ("p='api/.env.example'\ntry:\n int('1')\nexcept ValueError:\n p='other'\nopen(p)", True),
+        ("try:\n f()\nexcept ValueError:\n p='api/.env.example'\nelse:\n p='other'\nopen(p)", True),
+        (
+            "try:\n p='api/.env.example'\n f()\nexcept ValueError:\n pass\nelse:\n p='other'\nopen(p)",
+            True,
+        ),
+        (
+            "try:\n p='api/.env.example'\nexcept ValueError:\n pass\nfinally:\n p='other'\nopen(p)",
+            False,
+        ),
+        (
+            "if flag:\n p='api/.env.example'\n mode='w'\nelse:\n p='other'\n mode='r'\nopen(p,mode)",
+            False,
+        ),
+        (
+            "if flag:\n p='api/.env.example'\n mode='r'\nelse:\n p='other'\n mode='w'\nopen(p,mode)",
+            True,
+        ),
+        ("p,mode=('api/.env.example','w') if flag else ('other','r')\nopen(p,mode)", False),
+        (
+            "import os\nif flag:\n p,flags='api/.env.example',os.O_CREAT\nelse:\n p,flags='other',os.O_RDONLY\nos.open(p,flags)",
+            False,
+        ),
         ("x = ${COUNT:-1}\nopen(\n 'api/.env.example'\n)", True),
         ("print 'legacy'\nopen(\n 'api/.env.example',\n 'w'\n)", False),
         ("print 'legacy'\nopen(\n 'api/.env.example'\n)", True),
@@ -3519,7 +3668,12 @@ def test_setup_scan_python_branch_inputs_and_bound_expansion():
         ("app/.env.example", FileAccess.READ),
     ]
     with pytest.raises(ValueError, match="expansion"):
-        inspect_python("p = 'a' if flag else 'b'\nopen(Path(p,p,p,p,p,p,p))")
+        # Independent expressions still exceed the path expansion budget.
+        parts = ", ".join(f"'a' if flag{i} else 'b'" for i in range(7))
+        inspect_python(f"open(Path({parts}))")
+    # A repeated variable has only two outcomes, not 2**7.
+    result = inspect_python("p = 'a' if flag else 'b'\nopen(Path(p,p,p,p,p,p,p,'.env.example'))")
+    assert len(result.accesses) == 2
 
 
 @pytest.mark.parametrize(
@@ -3535,7 +3689,8 @@ def test_setup_scan_python_updated_flags(flags, required):
     from polyglot_ai.core.review.python_access import inspect_python
 
     result = inspect_python(f"import os\n{flags}\nos.open('api/.env.example', flags)")
-    assert result.accesses[0][1].requires_input is required
+    assert result.accesses
+    assert any(role.requires_input for _, role in result.accesses) is required
 
 
 def test_setup_scan_python_unknown_directory_only_blocks_inputs():
@@ -3545,3 +3700,274 @@ def test_setup_scan_python_unknown_directory_only_blocks_inputs():
     assert not inspect_python(script + "print(p.name)\np.write_text('output')").accesses
     with pytest.raises(ValueError, match="Unresolved"):
         inspect_python(script + "p.read_text()")
+
+
+@pytest.mark.parametrize("source", ["setup.sh", "Dockerfile"])
+def test_setup_scan_python_state_overflow_names_the_template(repo, source):
+    from polyglot_ai.core.review import published
+
+    header = "FROM alpine\nRUN " if source == "Dockerfile" else ""
+    branches = "".join(f"if flag{i}:\n x{i}='a'\nelse:\n x{i}='b'\n" for i in range(7))
+    _write(
+        repo / source,
+        header + "python3 <<EOF\n" + branches + "open('api/.env.example') # private-marker\nEOF\n",
+    )
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "too many states")
+    sha = _git(repo, "rev-parse", "HEAD")
+    # Too many states to follow: every template literal is named instead.
+    expected = f"api/.env.example (referenced by {source})"
+    assert published.references(repo, ["api/.env.example"]) == [expected]
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "checked" and result["missing_inputs"] == expected
+    assert "private-marker" not in str(result)
+    assert published.blocker(dict(result, commit=sha, excluded=1))
+
+
+def test_setup_scan_python_equivalent_states_collapse():
+    from polyglot_ai.core.review.python_access import inspect_python, FileAccess
+
+    script = "if choose():\n p='api/.env.example'\nelse:\n p='api/.env.example'\n" * 80
+    assert inspect_python(script + "open(p)").accesses == [("api/.env.example", FileAccess.READ)]
+
+
+def test_setup_scan_python_unrepairable_control_flow():
+    from polyglot_ai.core.review.python_access import inspect_python
+
+    with pytest.raises(ValueError, match="control flow"):
+        inspect_python("x = ???\np='api/.env.example'\nif False:\n p='other'\nopen(p)")
+
+
+def test_setup_scan_python_nested_exception_snapshot():
+    from polyglot_ai.core.review.python_access import inspect_python, FileAccess
+
+    result = inspect_python(
+        "p='other'\ntry:\n if flag:\n  p='api/.env.example'\n  f()\n  p='other'\nexcept ValueError:\n open(p)"
+    )
+    assert result.accesses == [("api/.env.example", FileAccess.READ)]
+
+
+@pytest.mark.parametrize(
+    "head", ["for i in [0]:", "while flag:", "class Setup:", "with context():"]
+)
+def test_setup_scan_python_nested_statement_budget(head):
+    from polyglot_ai.core.review.python_access import inspect_python
+
+    with pytest.raises(ValueError, match="work limit"):
+        inspect_python(head + "\n" + " pass\n" * 65537 + "open('api/.env.example')")
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "match value:\n case _: open('api/.env.example')",
+        "import subprocess\nargs=['cat','other']\nargs[i]='api/.env.example'\nsubprocess.run(args)",
+        "args=[]\nwhile flag:\n args.append('api/.env.example')",
+    ],
+)
+def test_setup_scan_python_unsupported_or_unbounded_names_the_template(repo, script):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", "python3 <<EOF\n" + script + " # private-marker\nEOF\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "unsupported")
+    sha = _git(repo, "rev-parse", "HEAD")
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == "api/.env.example (referenced by setup.sh)"
+    assert "private-marker" not in str(result)
+    assert published.blocker(dict(result, commit=sha, excluded=1))
+
+
+T_COPY = "shutil.copy('api/.env.example', '.env')"
+
+
+@pytest.mark.parametrize(
+    "script,outcome",
+    [
+        # A default argument is one of the values the parameter can hold.
+        (
+            "import shutil\ndef setup(src='api/.env.example'):\n shutil.copy(src, '.env')\nsetup()",
+            True,
+        ),
+        ("import shutil\ndef setup(*, src='api/.env.example'):\n shutil.copy(src, '.env')", True),
+        (
+            "import shutil\ndef setup(a, src='api/.env.example', dst='.env'):\n shutil.copy(src, dst)",
+            True,
+        ),
+        ("import shutil\ndef setup(dst='api/.env.example'):\n shutil.copy('base', dst)", False),
+        ("def show(name='api/.env.example'):\n print(name)", False),
+        # Code the tracker cannot follow no longer hides a plain reference.
+        ("import sys, shutil\nargs = ['-q']\nargs.extend(sys.argv[1:])\n" + T_COPY, True),
+        ("import os, shutil\npaths = ['a']\npaths += os.listdir('.')\n" + T_COPY, True),
+        (
+            "import os, shutil\n"
+            + "".join(f"if os.environ.get('F{n}'):\n v{n} = True\n" for n in range(7))
+            + T_COPY,
+            True,
+        ),
+        ("import sys, shutil\nmatch sys.argv[1]:\n case 'a':\n  pass\n" + T_COPY, True),
+        ("import os\nmatch x:\n case _:\n  os.system('cp api/.env.example .env')", True),
+        # In that reading a printed path is still only text...
+        ("match x:\n case _:\n  print('copy api/.env.example to .env')", False),
+        # ...and a template joined to something unknown stays unresolved.
+        ("match x:\n case _:\n  open(base / 'api/.env.example')", None),
+        ("match x:\n case _:\n  open(f'{root}/api/.env.example')", None),
+    ],
+)
+def test_setup_scan_python_defaults_and_flat_fallback(repo, script, outcome):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", "python3 <<'EOF'\n" + script + "\nEOF\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "python fallback")
+    sha = _git(repo, "rev-parse", "HEAD")
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    if outcome is None:
+        assert result["setup_check"] == "incomplete"
+        return
+    expected = "api/.env.example (referenced by setup.sh)" if outcome else ""
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == expected
+
+
+@pytest.mark.parametrize(
+    "files,active",
+    [
+        # A variable in front of the path: the folder is unknown, the tail is not.
+        ({"setup.sh": 'cp "${ROOT}/api/.env.example" .env'}, True),
+        ({"setup.sh": 'cp "$(dirname "$0")/api/.env.example" .env'}, True),
+        ({"setup.sh": 'cp "$(git rev-parse --show-toplevel)/api/.env.example" .env'}, True),
+        ({"setup.sh": 'DIR=api\ncp "$DIR/.env.example" .env'}, True),
+        ({"Makefile": "env:\n\tcp $(ROOT)/api/.env.example .env"}, True),
+        ({"setup.sh": 'cp "${ROOT}/web/.env.example" .env'}, False),
+        ({"setup.sh": 'cp "$ROOT/notapi/.env.example" .env'}, False),
+        # The script moves into a folder and names the template from there.
+        ({"setup.sh": "cd api && cp .env.example .env"}, True),
+        ({"setup.sh": "cd api\ncp .env.example .env"}, True),
+        ({"setup.sh": "(cd api; cp .env.example .env)"}, True),
+        ({"setup.sh": "pushd api\ncp .env.example .env\npopd"}, True),
+        ({"setup.sh": 'cd "$APP"\ncp .env.example .env'}, True),
+        ({"setup.sh": "cd services\ncd ../api\ncp .env.example .env"}, True),
+        ({"setup.sh": "cd web && cp .env.example .env"}, False),
+        ({"setup.sh": "if cd api; then cp .env.example .env; fi"}, True),
+        ({"setup.sh": 'cp "$HOME/.env.example" .env'}, False),
+        (
+            {
+                ".github/workflows/ci.yml": "jobs:\n  a:\n    steps:\n      - run: cp .env.example .env\n  b:\n    steps:\n      - run: ls\n        working-directory: api\n"
+            },
+            False,
+        ),
+        (
+            {
+                ".github/workflows/ci.yml": "defaults:\n  run:\n    working-directory: api\njobs:\n  a:\n    steps:\n      - run: cp .env.example .env\n"
+            },
+            True,
+        ),
+        ({"setup.sh": "cp .env.example .env\ncd api"}, False),
+        ({"Makefile": "env:\n\tcd api && cp .env.example .env"}, True),
+        ({"package.json": '{"scripts": {"setup": "cd api && cp .env.example .env"}}'}, True),
+        (
+            {
+                ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: cp .env.example .env\n        working-directory: api\n"
+            },
+            True,
+        ),
+        (
+            {
+                ".github/workflows/ci.yml": "jobs:\n  t:\n    defaults:\n      run:\n        working-directory: ./api\n    steps:\n      - run: cp .env.example .env\n"
+            },
+            True,
+        ),
+        (
+            {
+                ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: cp .env.example .env\n        working-directory: ${{ matrix.app }}\n"
+            },
+            True,
+        ),
+        (
+            {
+                ".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: cp .env.example .env\n        working-directory: web\n"
+            },
+            False,
+        ),
+        ({".gitlab-ci.yml": "test:\n  script:\n    - cd api\n    - cp .env.example .env\n"}, True),
+        ({"Dockerfile": "FROM x\nCOPY . /app\nWORKDIR /app/api\nRUN cp .env.example .env"}, True),
+        ({"Dockerfile": "FROM x\nWORKDIR /app\nCOPY web/.env.example .env"}, False),
+        (
+            {"setup.sh": "python3 <<'EOF'\nimport os\nos.chdir('api')\nopen('.env.example')\nEOF"},
+            True,
+        ),
+    ],
+)
+def test_setup_scan_moved_directory_and_variable_prefix(repo, files, active):
+    from polyglot_ai.core.review import published
+
+    for name, text in files.items():
+        _write(repo / name, text + "\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "moved")
+    sha = _git(repo, "rev-parse", "HEAD")
+    source = next(iter(files))
+    expected = [f"api/.env.example (referenced by {source})"] if active else []
+    for revision in (None, sha):
+        assert published.references(repo, ["api/.env.example"], revision) == expected
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == ", ".join(expected)
+
+
+@pytest.mark.parametrize(
+    "script,active",
+    [
+        # Values the tracker does not carry across a call or a definition.
+        ("import shutil\ndef cp(src):\n shutil.copy(src, '.env')\ncp('api/.env.example')", True),
+        (
+            "import shutil\ndef cp(src):\n shutil.copy(src, '.env')\ncp(src='api/.env.example')",
+            True,
+        ),
+        ("import shutil\ndef cp(*a):\n shutil.copy(*a)\ncp(*['api/.env.example', '.env'])", True),
+        (
+            "import shutil\ndef main():\n shutil.copy(SRC, '.env')\nSRC = 'api/.env.example'\nmain()",
+            True,
+        ),
+        ("def tpl():\n return 'api/.env.example'\nopen(tpl())", True),
+        ("def tpl():\n return Path('api') / '.env.example'\nopen(tpl())", True),
+        ("class C:\n SRC = 'api/.env.example'\n def go(self):\n  return open(self.SRC)", True),
+        ("class C:\n def __init__(self):\n  self.src = 'api/.env.example'", True),
+        (
+            "class C:\n def go(self):\n  self.read('api/.env.example')\n def read(self, p):\n  open(p)",
+            True,
+        ),
+        ("data = [open(f).read() for f in ['api/.env.example']]", True),
+        ("import os\nos.symlink('api/.env.example', '.env')", True),
+        # Still only text, or only an output.
+        ("print('api/.env.example')", False),
+        ("name = 'api/.env.example'\nprint(name)", False),
+        ("def show(name='api/.env.example'):\n print(name)", False),
+        ("import os\nos.symlink('base', 'api/.env.example')", False),
+        ("def f(cp):\n cp('api/.env.example')", False),
+    ],
+)
+def test_setup_scan_python_literals_that_leave_the_tracker(repo, script, active):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", "python3 <<'EOF'\n" + script + "\nEOF\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "escaped literal")
+    sha = _git(repo, "rev-parse", "HEAD")
+    expected = "api/.env.example (referenced by setup.sh)" if active else ""
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == expected
+
+
+def test_setup_scan_escaped_python_literal_with_unknown_folder_is_incomplete(repo):
+    from polyglot_ai.core.review import published
+
+    script = "def tpl():\n return base / 'api/.env.example'\nprint(tpl())"
+    _write(repo / "setup.sh", "python3 <<'EOF'\n" + script + "\nEOF\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "unknown folder")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
+    assert result["setup_check"] == "incomplete"

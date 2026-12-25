@@ -114,7 +114,7 @@ def validate_revision(sha):
         raise ship.ShipError("Invalid commit ID.")
 
 
-SETUP_SCAN = 16
+SETUP_SCAN = 18
 AmbiguousShell = template_references.AmbiguousShell
 
 
@@ -202,12 +202,20 @@ def references(root, paths, sha=None, *, advisories=None):
 
     sources, docs, triggers = {}, {}, {}
 
-    def record(source, name, *, advisory=False, local=False, deferred=False):
+    def record(source, name, *, advisory=False, local=False, deferred=False, anywhere=False):
         name = name.replace("\\", "/")
-        candidates = {posixpath.normpath(posixpath.join(posixpath.dirname(source), name))}
-        if not local:
-            candidates.add(posixpath.normpath(name))
-        for path in targets.intersection(candidates):
+        if anywhere:
+            # The folder in front is unknown, so any template ending in this path may be meant.
+            tail = posixpath.normpath(name)
+            while tail.startswith("../"):
+                tail = tail[3:]
+            found = {path for path in targets if path == tail or path.endswith("/" + tail)}
+        else:
+            candidates = {posixpath.normpath(posixpath.join(posixpath.dirname(source), name))}
+            if not local:
+                candidates.add(posixpath.normpath(name))
+            found = targets.intersection(candidates)
+        for path in found:
             bucket = triggers if deferred else docs if advisory else sources
             bucket.setdefault(path, source)
 

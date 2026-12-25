@@ -8,7 +8,7 @@ import re
 import shlex
 
 from . import loop_ship as ship
-from .python_access import inspect_python
+from .python_access import Unsupported, flat_scan, inspect_python
 from .shell_execution import Input, resolve_execution
 
 # Spaces are part of a path only inside a quoted literal. A command string
@@ -100,9 +100,66 @@ class _Deferred:
     path: str
 
 
+class Anywhere(str):
+    """A path whose directory is not known: match a template by its trailing part.
+
+    "$ROOT/api/.env.example" names api/.env.example under some folder, and a bare
+    .env.example after "cd api" is in a folder the scan may not know. A str, so
+    every consumer that only joins or compares names keeps working unchanged.
+    """
+
+
+_VARIABLE_PREFIX = re.compile(
+    r"^(?:\$\{[^}]*\}|\$\w+|\$\(\([^)]*\)\)|__substitution__)/+(?P<rest>.+)$"
+)
+
+
+def _relative(name):
+    return (
+        isinstance(name, str)
+        and not isinstance(name, Anywhere)
+        and not name.startswith(("/", "$", "~", "__substitution__"))
+        and "://" not in name
+    )
+
+
+def _moved(cwd, names):
+    """Names as given, and again as seen from the directory the script moved to."""
+    for name in names:
+        yield name
+        if cwd is None or not _relative(name):
+            continue
+        if cwd is True:
+            yield Anywhere(name)
+        else:
+            yield posixpath.normpath(posixpath.join(cwd, name))
+
+
+def _change_directory(cwd, argv):
+    """The directory after this command: None unchanged, True unknown, or a literal."""
+    words = [word for word in argv if not re.match(r"^[A-Za-z_]\w*=", word)]
+    # "if cd api; then", "{ cd api; }", "! cd api"
+    while words and words[0] in ("if", "elif", "then", "else", "do", "while", "until", "!", "{"):
+        del words[0]
+    if not words or words[0] not in ("cd", "pushd", "popd"):
+        return cwd
+    args = [word for word in words[1:] if word == "-" or not word.startswith("-")]
+    if words[0] == "popd" or len(args) != 1 or cwd is True:
+        return True
+    target = args[0]
+    if target == "-" or not _relative(target) or "$" in target or "__substitution__" in target:
+        return True
+    moved = posixpath.normpath(posixpath.join(cwd or "", target))
+    if moved.startswith(".."):
+        return True
+    return None if moved == "." else moved
+
+
 def _rooted(root, name):
     if isinstance(name, _Deferred):
         return _Deferred(posixpath.join(root, name.path))
+    if isinstance(name, Anywhere):
+        return name
     return posixpath.join(root, name)
 
 
@@ -351,16 +408,20 @@ def _command_paths(command: str | list[str], depth=0, *, comments=None, heredocs
         # shlex would also end the line at the "#" in "$#" or a URL fragment.
         lexer.commenters = ""
         argv = []
+        # "cd api && cp .env.example .env": a later name may be relative to
+        # the new directory. Report it both ways, as subshells restore the old one.
+        cwd = None
         for token in lexer:
             if token and not token.strip(";&|()"):
-                yield from _stage_paths(argv, depth, comments, heredocs)
+                yield from _moved(cwd, _stage_paths(argv, depth, comments, heredocs))
+                cwd = _change_directory(cwd, argv)
                 argv = []
             else:
                 argv.append(token)
-    else:
-        # An argument array already represents a single command.
-        argv = command
-    yield from _stage_paths(argv, depth, comments, heredocs)
+        yield from _moved(cwd, _stage_paths(argv, depth, comments, heredocs))
+        return
+    # An argument array already represents a single command.
+    yield from _stage_paths(command, depth, comments, heredocs)
 
 
 def _stage_paths(argv, depth, comments, heredocs):
@@ -377,7 +438,17 @@ def _stage_paths(argv, depth, comments, heredocs):
                 token = token.split("=", 1)[1]
                 if token == execution.command:
                     continue
-            yield token.replace("\\", "/")
+            token = token.replace("\\", "/")
+            if (
+                (prefixed := _VARIABLE_PREFIX.match(token))
+                and ".env." in prefixed["rest"]
+                # The home folder is not inside the checkout.
+                and not token.startswith(("$HOME/", "${HOME}/"))
+            ):
+                # "${ROOT}/api/.env.example": the folder in front is not known.
+                yield Anywhere(prefixed["rest"])
+            else:
+                yield token
 
 
 def _literal_paths(value, command=False, *, comments=None, heredocs=True):
@@ -427,15 +498,47 @@ def _yaml_paths(document):
     """Inspect nodes without constructing tagged objects or expanding alias graphs."""
     import yaml
 
-    pending = [(document, False)]
+    def folder(node):
+        literal = _relative(node.value) and not node.value.startswith("..")
+        return posixpath.normpath(node.value) if literal else True
+
+    def working_directory(mapping):
+        """Folders set on this step, or by this job's or workflow's defaults.run."""
+        found = set()
+        for field, child in mapping.value:
+            if not isinstance(field, yaml.ScalarNode):
+                continue
+            if field.value == "working-directory" and isinstance(child, yaml.ScalarNode):
+                found.add(folder(child))
+            elif field.value == "defaults" and isinstance(child, yaml.MappingNode):
+                for name, run in child.value:
+                    if getattr(name, "value", None) == "run" and isinstance(run, yaml.MappingNode):
+                        found.update(
+                            folder(value)
+                            for key, value in run.value
+                            if getattr(key, "value", None) == "working-directory"
+                            and isinstance(value, yaml.ScalarNode)
+                        )
+        return found
+
+    def moved(names, folders):
+        for name in names:
+            yield name
+            for place in folders:
+                if place != "." and _relative(name):
+                    yield Anywhere(name) if place is True else posixpath.join(place, name)
+
+    pending = [(document, False, frozenset())]
     seen = set()
     while pending:
-        node, command = pending.pop()
-        key = (id(node), command)
+        node, command, folders = pending.pop()
+        key = (id(node), command, folders)
         if key in seen:
             continue
         seen.add(key)
         if isinstance(node, yaml.MappingNode):
+            # A step's working-directory, or a job default, moves the commands below it.
+            folders = folders | working_directory(node)
             for field, child in node.value:
                 is_command = isinstance(field, yaml.ScalarNode) and field.value in (
                     "command",
@@ -453,13 +556,25 @@ def _yaml_paths(document):
                     if all(isinstance(arg, yaml.ScalarNode) for arg in child.value):
                         yield from _command_paths([arg.value for arg in child.value])
                     else:
-                        pending.append((child, False))
+                        pending.append((child, False, folders))
+                elif (
+                    is_command
+                    and isinstance(child, yaml.SequenceNode)
+                    and child.value
+                    and all(isinstance(arg, yaml.ScalarNode) for arg in child.value)
+                ):
+                    # A script list runs in one shell: "cd api" carries to the next entry.
+                    yield from moved(
+                        _literal_paths("\n".join(arg.value for arg in child.value), True),
+                        folders,
+                    )
                 else:
-                    pending.append((child, is_command))
+                    pending.append((child, is_command, folders))
         elif isinstance(node, yaml.SequenceNode):
-            pending.extend((child, command) for child in node.value)
+            pending.extend((child, command, folders) for child in node.value)
         elif isinstance(node, yaml.ScalarNode):
-            yield from _literal_paths(node.value, command)
+            names = _literal_paths(node.value, command)
+            yield from moved(names, folders) if command else names
 
 
 def _without_json_comments(text):
@@ -646,10 +761,18 @@ def _source_lines(file, lines, comments, skip=None):
 def _interpreter_paths(mode, script, comments):
     """Inspect literal file access without treating printed examples as inputs."""
     if mode is Input.PYTHON:
-        result = inspect_python(script)
+        try:
+            result = inspect_python(script)
+        except Unsupported:
+            # A state limit, a match statement or a list the tracker lost is
+            # not a reason to stop: name every template literal instead.
+            result = flat_scan(script)
+        moved = bool(re.search(r"\bchdir\s*\(", script))
         for path, access in result.accesses:
             if access.requires_input:
                 yield path
+                if moved and _relative(path):
+                    yield Anywhere(path)
         for command in result.commands:
             yield from _command_paths(command)
         yield from _source_lines(Path("stdin.py"), result.unparsed, comments)
@@ -699,12 +822,16 @@ def _dockerfile_paths(file, text, comments):
     lines = iter(text.splitlines())
     triggers = {}
     stage = None
+    workdir = False
     for line in _docker_headers(lines, comments):
         parts = line.split(None, 1)
         if len(parts) < 2:
             continue
         op, body = parts[0].upper(), parts[1]
+        if op == "WORKDIR":
+            workdir = True
         if op == "FROM":
+            workdir = False
             _, base = _docker_arguments(body)
             words = base.split()
             if words:
@@ -720,7 +847,12 @@ def _dockerfile_paths(file, text, comments):
                     triggers.setdefault(stage, []).append(name)
                 yield name if isinstance(name, _Deferred) else _Deferred(name)
         else:
-            yield from _docker_instruction_paths(op, body, lines, comments)
+            for name in _docker_instruction_paths(op, body, lines, comments):
+                yield name
+                if workdir and op in ("RUN", "CMD", "ENTRYPOINT") and _relative(name):
+                    # After WORKDIR /app/api a bare .env.example is api/.env.example
+                    # in the checkout. Image folders do not map back, so match by name.
+                    yield Anywhere(name)
 
 
 def _docker_instruction_paths(op, body, lines, comments):
@@ -880,6 +1012,8 @@ def parse(parser, file, text, record):
         for name in parser(file, text, comments):
             if isinstance(name, _Deferred):
                 record(name.path, deferred=True)
+            elif isinstance(name, Anywhere):
+                record(str(name), anywhere=True)
             else:
                 record(name)
     except (ValueError, RecursionError):
