@@ -1469,6 +1469,15 @@ def release_doc(root) -> str | None:
     return None
 
 
+def verify_release_checkout(root, doc):
+    """Fail closed, including untracked files and dirty submodules in the repository."""
+    if _git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"):
+        raise ShipError(
+            "Release requires a clean checkout. Inspect staged, unstaged and untracked files first."
+        )
+    _git(root, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", doc)
+
+
 def release_snapshot(root):
     if name := release_doc(root):
         with (Path(root) / name).open("rb") as source:

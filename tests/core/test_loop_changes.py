@@ -899,3 +899,49 @@ def test_cumulative_review_omits_only_identical_delivered_patches():
     cumulative = Changes(files, {"a": "patch A", "b": "patch B", "c": "full C"})
     assert cumulative.render_remaining(delta, "patch A\nrecent C", 1000) == "patch B\nfull C"
     assert cumulative.for_path("a") == "patch A"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [4, 2_000_001])
+async def test_placeholder_is_not_reviewed_content(repo, tmp_path, size):
+    from polyglot_ai.core.review import published
+    from polyglot_ai.core.review.loop import LoopConfig, LoopState, patch_status
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery
+
+    tracker = await _tracker(repo, tmp_path)
+    base = await tracker.snapshot()
+    prior = {}
+    for value in (b"a", b"b"):
+        (repo / "data.bin").write_bytes(value * size if size > 4 else b"\0" + value * size)
+        tree = await tracker.snapshot()
+        changes = await tracker.changes(base, tree)
+        delivery = PatchDelivery(changes, changes, prior)
+        delivery.prompt(changes.render(1024))
+        state = LoopState(LoopConfig(), "task")
+        state.approved = await tracker.fingerprints(tree, ["data.bin"])
+        state.patch_manifest = changes.fingerprints()
+        state.patch_coverage = delivery.snapshot()
+        state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+        saved = LoopState.from_json(state.to_json())
+        assert "0/1 complete" in patch_status(saved)[0]
+        assert "binary or oversized" in patch_status(saved)[0]
+        assert saved.patch_manifest != prior
+        prior = saved.patch_coverage
+        for action in ("merge", "direct", "release"):
+            assert "Incomplete review" in published.eligibility(
+                saved, action, partial=True, direct=True
+            )
+
+
+@pytest.mark.asyncio
+async def test_template_is_local_validation_only(repo, tmp_path):
+    from polyglot_ai.core.review.loop import LoopConfig, LoopState, patch_status
+
+    tracker = await _tracker(repo, tmp_path)
+    base = await tracker.snapshot()
+    (repo / ".env.example").write_text("PORT=3000\n")
+    changes = await tracker.changes(base, await tracker.snapshot())
+    state = LoopState(LoopConfig(), "task")
+    state.patch_manifest = state.patch_coverage = changes.fingerprints()
+    detail, limited = patch_status(LoopState.from_json(state.to_json()))
+    assert not limited and "0/1 complete" in detail and "locally validated templates" in detail

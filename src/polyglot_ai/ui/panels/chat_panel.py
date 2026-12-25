@@ -4085,9 +4085,7 @@ class ChatPanel(QWidget):
         if not item:
             return
         conv_id = item.data(Qt.ItemDataRole.UserRole)
-        if conv_id != getattr(self._current_conversation, "id", None) and self._busy_with_run(
-            "open another conversation"
-        ):
+        if self._busy_with_run("open a conversation"):
             self._show_current_in_list()
             return
         from polyglot_ai.core.async_utils import safe_task
@@ -4099,9 +4097,7 @@ class ChatPanel(QWidget):
             return
         # Every way in (the list, switching task, forking, session restore)
         # passes here: a run's replies must stay in its own conversation.
-        if conv_id != getattr(self._current_conversation, "id", None) and self._busy_with_run(
-            "open another conversation"
-        ):
+        if self._busy_with_run("open a conversation"):
             self._show_current_in_list()
             return
         conv_data = await self._db.fetchone(
@@ -4109,6 +4105,10 @@ class ChatPanel(QWidget):
         )
         stored_model = conv_data["model"] if conv_data else "gpt-5.5"
         messages = await self._db.get_messages(conv_id)
+        # A check can start while the database is loading even the same chat.
+        if self._busy_with_run("open a conversation"):
+            self._show_current_in_list()
+            return
         self._clear_messages()
         self._welcome.hide()
 

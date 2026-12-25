@@ -32,6 +32,10 @@ _OWN_GROUP: dict = {"start_new_session": True} if os.name == "posix" else {}
 SHELL_OPERATORS = (";", "&&", "||", "`", "$(", "${", "|", ">>", ">", "<")
 
 
+class CommandStartError(ToolFailure):
+    """The runner could not start the process. Child output cannot produce this type."""
+
+
 class SandboxBlocked(ToolFailure):
     """A policy refusal from the execution boundary. Child output is always plain text."""
 
@@ -441,7 +445,8 @@ class Sandbox:
             raise
         except Exception as e:
             await _kill_and_reap(proc)
-            return f"Error executing command: {e}", 1
+            message = f"Error executing command: {e}"
+            return (CommandStartError(message) if proc is None else message), 1
 
     async def exec_command(
         self,
@@ -512,7 +517,8 @@ class Sandbox:
             raise
         except Exception as e:
             await _kill_and_reap(proc)
-            return f"Error executing command: {e}", 1
+            message = f"Error executing command: {e}"
+            return (CommandStartError(message) if proc is None else message), 1
 
 
 async def _kill_and_reap(proc) -> None:

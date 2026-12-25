@@ -6,6 +6,7 @@ import asyncio
 import subprocess
 import threading
 
+from polyglot_ai.ui.dialogs.review_prompt import style_actions
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -67,6 +68,7 @@ async def confirm(panel, heading, info, text, events=(), *, accept_label="Start 
         choice.hide()
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
     send = buttons.addButton(accept_label, QDialogButtonBox.ButtonRole.AcceptRole)
+    style_actions(buttons, send)
     send.setAutoDefault(False)
     if events:
 

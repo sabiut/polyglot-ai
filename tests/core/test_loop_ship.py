@@ -1804,3 +1804,1319 @@ def test_package_ssh_survives_preview_and_network_recheck(repo, monkeypatch, ins
     with ship.network_env(repo, "origin", push=True, expected=facts) as (env, _):
         assert calls and shlex.split(env["GIT_SSH_COMMAND"])[0] == install
     assert ship._trusted_ssh(install) is None
+
+
+def test_setup_reference_inspects_committed_tree_not_workspace(repo):
+    from polyglot_ai.core.review import published
+
+    template = ".env.example"
+    _write(repo / template, "UNPUBLISHED_PRIVATE_VALUE=hidden")
+    script = repo / "scripts/create_env.py"
+    _write(script, 'from pathlib import Path\nPath(".env.example").read_text()\n')
+    assert published.references(repo, [template, ".env"]) == [
+        ".env.example (referenced by scripts/create_env.py)"
+    ]
+    _git(repo, "add", "scripts")
+    _git(repo, "commit", "-qm", "setup")
+    sha = _git(repo, "rev-parse", "HEAD")
+    script.unlink()
+    result = published.inspect_commit(repo, sha, [template, ".env"])
+    assert result["missing_inputs"] == ".env.example (referenced by scripts/create_env.py)"
+    assert "UNPUBLISHED" not in str(result)
+    assert published.blocker(dict(result, commit=sha))
+    _write(repo / template, "API_KEY=change-me")
+    _git(repo, "add", template)
+    _git(repo, "commit", "-qm", "include template")
+    new = _git(repo, "rev-parse", "HEAD")
+    assert not published.references(repo, [template], new)
+    assert published.blocker(dict(result, commit=new)) == "Commit inspection incomplete"
+
+
+@pytest.mark.asyncio
+async def test_clean_setup_runs_from_commit_without_local_inputs(repo):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "setup.py",
+        'from pathlib import Path\nassert not Path(".env").exists()\nPath(".env.example").read_text()\nPath("marker").touch()',
+    )
+    _write(repo / ".env", "LOCAL_ONLY=private")
+    _write(repo / ".env.example", "API_KEY=change-me")
+    _git(repo, "add", "setup.py")
+    _git(repo, "commit", "-qm", "setup")
+    sha = _git(repo, "rev-parse", "HEAD")
+    command = f'"{ship.Path(sys.executable).as_posix()}" setup.py'
+    assert await published.clean_check(repo, sha, command, lambda: False) is None
+    assert await published.clean_check(repo, sha, command, lambda: True) == "failed"
+    _git(repo, "add", ".env.example")
+    _git(repo, "commit", "-qm", "template")
+    new = _git(repo, "rev-parse", "HEAD")
+    assert await published.clean_check(repo, new, command, lambda: True) == "passed"
+    assert not (repo / "marker").exists()
+    with pytest.raises(ship.ShipError):
+        await published.clean_check(repo, "--all", command, lambda: True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["operator", "inline", "typo", "assignment", "link", "missing"])
+async def test_a_clean_check_that_never_started_has_no_outcome(repo, case):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "ok.py", "print(1)\n")
+    if case == "link":
+        try:
+            (repo / "link.py").symlink_to("ok.py")
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "files")
+    sha = _git(repo, "rev-parse", "HEAD")
+    python = f'"{ship.Path(sys.executable).as_posix()}"'
+    command = {
+        "operator": f"{python} ok.py && {python} ok.py",
+        "inline": f'{python} -c "print(1)"',
+        "typo": "polyglot-no-such-program --version",
+        "assignment": f"FOO=1 {python} ok.py",
+        "link": f"{python} ok.py",
+        "missing": "./tools/absent.sh",
+    }[case]
+    assert bool(published.command_problem(repo, command)) == (case in ("operator", "inline"))
+    with pytest.raises(published.NotRun):
+        await published.clean_check(repo, sha, command, lambda: True)
+
+
+def test_setup_reference_reads_quoted_commands_and_skips_comments(repo):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "package.json", '{"scripts": {"setup": "cp api/.env.example api/.env"}}\n')
+    _write(
+        repo / "run.py",
+        'import subprocess\nsubprocess.run("cp web/.env.sample .env", shell=True)\n',
+    )
+    _write(repo / "note.py", "# see backend/.env.template for the settings\nx = 1\n")
+    _write(repo / "both.sh", "# copies jobs/.env.example\ncp jobs/.env.example .env\n")
+    _write(
+        repo / "block.js", "/*\n * worker/.env.example lists the keys\n */\n// and .env.sample\n"
+    )
+    paths = [
+        "api/.env.example",
+        "web/.env.sample",
+        "backend/.env.template",
+        "jobs/.env.example",
+        "worker/.env.example",
+        ".env.sample",
+    ]
+    expected = [
+        "api/.env.example (referenced by package.json)",
+        "jobs/.env.example (referenced by both.sh)",
+        "web/.env.sample (referenced by run.py)",
+    ]
+    mentioned = [
+        ".env.sample (mentioned in block.js)",
+        "backend/.env.template (mentioned in note.py)",
+        "worker/.env.example (mentioned in block.js)",
+    ]
+    advisories = []
+    assert published.references(repo, paths, advisories=advisories) == expected
+    assert advisories == mentioned
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "scripts")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), paths)
+    assert result["missing_inputs"] == ", ".join(expected)
+    assert result["setup_advisory"] == ", ".join(mentioned)
+
+
+def test_nested_setup_inputs_and_documentation_advisories(repo):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "backend/create.py", 'Path(__file__).with_name(".env.example").read_text()')
+    _write(repo / "backend/scripts/setup.sh", "cp ../.env.sample .env")
+    _write(repo / "README.md", "An obsolete example was `.env.example`.")
+    names = [".env.example", "backend/.env.example", "backend/.env.sample", "frontend/.env.example"]
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "nested")
+    sha = _git(repo, "rev-parse", "HEAD")
+    info = published.inspect_commit(repo, sha, names)
+    assert info["setup_advisory"] == ".env.example (mentioned in README.md)"
+    assert (
+        info["missing_inputs"]
+        == "backend/.env.example (referenced by backend/create.py), backend/.env.sample (referenced by backend/scripts/setup.sh)"
+    )
+    doc = dict(published.inspect_commit(repo, sha, [".env.example"]), commit=sha)
+    assert "Documentation only" in published.summary(doc) and not published.blocker(doc)
+    _write(repo / "backend/.env.example", "API_KEY=change-me")
+    _git(repo, "add", "backend/.env.example")
+    _git(repo, "commit", "-qm", "include")
+    assert not published.references(repo, ["backend/.env.example"], _git(repo, "rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize(
+    ("source", "body", "path"),
+    [
+        ("package.json", '{"scripts":{"setup":"cp .env.example .env"}}', ".env.example"),
+        ("compose.yaml", 'env_file: ["./my app/.env.example"]', "my app/.env.example"),
+        ("setup.py", 'template = Path("backend") / ".env.example"', "backend/.env.example"),
+        (
+            "web/setup.py",
+            'template = Path("config") / "local" / ".env.sample"',
+            "web/config/local/.env.sample",
+        ),
+    ],
+)
+def test_template_setup_static_paths(repo, source, body, path):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _write(repo / "README.md", "See .env.example")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "setup")
+    for rev in (None, _git(repo, "rev-parse", "HEAD")):
+        assert published.references(repo, [path, ".env.example"], rev) == [
+            f"{path} (referenced by {source})"
+        ]
+
+
+@pytest.mark.parametrize(
+    "name, text, found",
+    [
+        ("a.js", 'execSync("cat api/.env.example");\n', True),
+        ("a.py", 'import os\nos.popen("cat api/.env.example")\n', True),
+        (
+            "compose.yml",
+            'services:\n  web:\n    command: sh -c "cp api/.env.example .env && run"\n',
+            True,
+        ),
+        ("package.json", '{"scripts": {"setup": "sh -c \'cp api/.env.example .env\'"}}', True),
+        ("dev/devcontainer.json", '{"postCreateCommand": "cp api/.env.example .env"}', True),
+        # JSON with comments or a trailing comma is still read. Broken JSON is not.
+        ("tsconfig.json", '{\n  // note\n  "x": "api/.env.example"\n}\n', True),
+        (
+            "dev/devcontainer.json",
+            '{\n  // c\n  "postCreateCommand": "cat api/.env.example"\n}\n',
+            True,
+        ),
+        ("dev/devcontainer.json", '{\n  // api/.env.example\n  "name": "x"\n}\n', False),
+        ("dev/devcontainer.json", '{\n  "a": ["api/.env.example",], /* c */\n}\n', True),
+        # A quoted folder name keeps its space: never the path after the space.
+        ("x.json", '{"folder": "my api/.env.example"}', False),
+        ("compose.yml", 'services:\n  web:\n    command: cp "my api/.env.example" .env\n', False),
+        ("a.py", 'p = Path("my api/.env.example")\n', False),
+    ],
+)
+def test_setup_reference_reads_shell_strings_and_commented_json(repo, name, text, found):
+    from polyglot_ai.core.review import published
+
+    _write(repo / name, text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "config")
+    sha = _git(repo, "rev-parse", "HEAD")
+    expected = [f"api/.env.example (referenced by {name})"] if found else []
+    for revision in (None, sha):
+        assert published.references(repo, ["api/.env.example"], revision) == expected
+    assert published.inspect_commit(repo, sha, ["api/.env.example"])["setup_check"] == "checked"
+
+
+def test_setup_reference_still_fails_closed_on_broken_yaml(repo):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "bad.yml", "a: [api/.env.example\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "config")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
+    assert result["setup_check"] == "incomplete"
+
+
+@pytest.mark.parametrize("case", ["staged", "unstaged", "untracked", "ignored_instructions"])
+def test_release_requires_clean_checkout_and_tracked_instructions(repo, case):
+    _write(repo / ".gitignore", "ignored.md\n")
+    _write(repo / "RELEASING.md", "Release steps\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "Document release")
+    ship.verify_release_checkout(repo, "RELEASING.md")
+    if case == "ignored_instructions":
+        _write(repo / "ignored.md", "Other instructions")
+        with pytest.raises(ship.ShipError):
+            ship.verify_release_checkout(repo, "ignored.md")
+    else:
+        _write(repo / ("new.py" if case == "untracked" else "a.py"), "changed\n")
+        if case == "staged":
+            _git(repo, "add", "a.py")
+        with pytest.raises(ship.ShipError, match="clean checkout"):
+            ship.verify_release_checkout(repo, "RELEASING.md")
+
+
+@pytest.mark.asyncio
+async def test_clean_copy_child_cannot_report_its_own_start_failure(repo):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "check.py",
+        'print("Error executing command: migration failed")\nraise SystemExit(1)\n',
+    )
+    _git(repo, "add", "check.py")
+    _git(repo, "commit", "-qm", "add check")
+    sha = _git(repo, "rev-parse", "HEAD")
+    command = f'"{ship.Path(sys.executable).as_posix()}" check.py'
+    result = await published.clean_check(repo, sha, command, lambda: True)
+    assert result == "failed"
+    record = dict(commit=sha)
+    published.record_check(record, sha, command, result)
+    assert "failed" in published.blocker(record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["temporary_directory", "export", "launch"])
+async def test_clean_copy_preparation_errors_have_no_outcome(repo, monkeypatch, stage):
+    import asyncio
+    from polyglot_ai.core.review import published
+
+    sha = _git(repo, "rev-parse", "HEAD")
+    command = f'"{ship.Path(sys.executable).as_posix()}" a.py'
+
+    def unavailable(*args, **kwargs):
+        raise PermissionError("unavailable")
+
+    if stage == "temporary_directory":
+        monkeypatch.setattr(published.tempfile, "TemporaryDirectory", unavailable)
+    elif stage == "export":
+        monkeypatch.setattr(published, "_export", unavailable)
+    else:
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", unavailable)
+    with pytest.raises(published.NotRun):
+        await published.clean_check(repo, sha, command, lambda: True)
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ("compose.yaml", 'env_file: ["./my app/.env.sample"]'),
+        ("setup.py", 'path = Path("my app/.env.sample")'),
+        ("setup.sh", "cp 'my app/.env.sample' .env"),
+    ],
+)
+def test_quoted_template_is_one_path(repo, source, line):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, line)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "setup")
+    for rev in (None, _git(repo, "rev-parse", "HEAD")):
+        assert not published.references(repo, ["app/.env.sample"], rev)
+        assert published.references(repo, ["my app/.env.sample", "app/.env.sample"], rev) == [
+            f"my app/.env.sample (referenced by {source})"
+        ]
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ("setup.py", 'flag = "#" ; p = ".env.example" # from .env.template'),
+        ("setup.sh", 'echo "#"; cp .env.example .env # see .env.template'),
+        ("compose.yaml", 'env_file: ".env.example" # or ".env.template"'),
+        (
+            "setup.ts",
+            'const url = "https://example.org"; load(".env.example"); // old .env.template',
+        ),
+    ],
+)
+def test_trailing_comment_is_advisory_only(repo, source, line):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, line)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "setup")
+    for rev in (None, _git(repo, "rev-parse", "HEAD")):
+        notes = []
+        refs = published.references(repo, [".env.example", ".env.template"], rev, advisories=notes)
+        assert refs == [f".env.example (referenced by {source})"]
+        assert notes == [f".env.template (mentioned in {source})"]
+
+
+@pytest.mark.parametrize(
+    ("source", "body", "target"),
+    [
+        ("package.json", '{"scripts":{"setup":"cat api/.env.example"}}', "api/.env.example"),
+        ("setup.py", 'subprocess.run("cat api/.env.example", shell=True)', "api/.env.example"),
+        ("setup.js", '/* default */ load(".env.example");', ".env.example"),
+        ("setup.ts", 'const x=1; /* old */ read(".env.example"); // next', ".env.example"),
+        ("setup.ps1", r"Copy-Item .\config\.env.example .env", "config/.env.example"),
+        ("setup.cmd", r'copy "my app\.env.example" .env', "my app/.env.example"),
+        ("setup.bat", r"copy .\config\.env.sample .env", "config/.env.sample"),
+    ],
+)
+def test_setup_command_and_platform_paths(repo, source, body, target):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "setup")
+    for rev in (None, _git(repo, "rev-parse", "HEAD")):
+        assert published.references(repo, [target], rev) == [f"{target} (referenced by {source})"]
+
+
+def test_block_comment_does_not_swallow_live_references(repo):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "setup.js", '/*\nload(".env.example")\n*/ load(".env.sample"); /* .env.template */\n'
+    )
+    _git(repo, "add", "setup.js")
+    _git(repo, "commit", "-qm", "setup")
+    for rev in (None, _git(repo, "rev-parse", "HEAD")):
+        notes = []
+        assert published.references(
+            repo, [".env.example", ".env.sample", ".env.template"], rev, advisories=notes
+        ) == [".env.sample (referenced by setup.js)"]
+        assert notes == [
+            ".env.example (mentioned in setup.js)",
+            ".env.template (mentioned in setup.js)",
+        ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        r'{"scripts":{"check":"cat \"my app/.env.example\""}}',
+        '{"files":["my app/.env.example"]}',
+    ],
+)
+def test_package_quoted_folder_is_not_a_command_prefix(repo, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "package.json", body)
+    assert published.references(repo, ["app/.env.example", "my app/.env.example"]) == [
+        "my app/.env.example (referenced by package.json)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "source,body,expected",
+    [
+        ("package.json", '{"config":{"template":"my app/.env.sample"}}', "my app/.env.sample"),
+        (
+            "composer.json",
+            '{"scripts":{"setup":["echo ok", "cat pkg/.env.example"]}}',
+            "pkg/.env.example",
+        ),
+        (
+            "package.json",
+            '{"scripts":{"setup":"tool --env-file=conf/.env.sample"}}',
+            "conf/.env.sample",
+        ),
+        ("compose.yaml", "services:\n  app:\n    env_file: [conf/.env.sample]", "conf/.env.sample"),
+        (
+            "compose.YML",
+            "env_file:\n  - path: my app/.env.sample\n    required: true",
+            "my app/.env.sample",
+        ),
+        ("compose.yaml", "command: [cat, 'my app/.env.sample']", "my app/.env.sample"),
+        ("compose.yaml", "command: [sh, -c, 'cp conf/.env.sample .env']", "conf/.env.sample"),
+        (
+            "compose.yaml",
+            "env_file: &env [conf/.env.sample]\nother: *env\n---\nother: true",
+            "conf/.env.sample",
+        ),
+        ("setup.PS1", r"Copy-Item .\conf\.env.sample .env", "conf/.env.sample"),
+        ("setup.CmD", r"copy conf\.env.sample .env", "conf/.env.sample"),
+        ("setup.BAT", r"copy conf\.env.sample .env", "conf/.env.sample"),
+    ],
+)
+def test_template_format_and_case_insensitive_discovery(repo, source, body, expected):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    paths = [expected, "app/.env.sample", "cat pkg/.env.example"]
+    refs = [f"{expected} (referenced by {source})"]
+    assert published.references(repo, paths) == refs
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "configuration")
+    sha = _git(repo, "rev-parse", "HEAD")
+    _write(repo / source, "{}")
+    assert not published.references(repo, paths)
+    assert published.references(repo, paths, sha) == refs
+    assert published.inspect_commit(repo, sha, paths)["missing_inputs"] == refs[0]
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("package.json", '{"private":"do-not-print", "file":".env.sample"'),
+        ("compose.yml", "private: do-not-print\nenv_file: [.env.sample"),
+    ],
+)
+def test_malformed_setup_blocks_inspection_without_showing_values(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "configuration")
+    sha = _git(repo, "rev-parse", "HEAD")
+    result = published.inspect_commit(repo, sha, [".env.sample"])
+    assert result["setup_check"] == "incomplete" and "do-not-print" not in str(result)
+    assert published.blocker(dict(result, commit=sha))
+
+
+def test_nested_yaml_uses_the_committed_subdirectory(repo):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "backend/compose.yml", "env_file: [.env.example]")
+    _git(repo, "add", "backend")
+    _git(repo, "commit", "-qm", "configuration")
+    sha = _git(repo, "rev-parse", "HEAD")
+    assert published.references(repo / "backend", [".env.example"], sha) == [
+        ".env.example (referenced by compose.yml)"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "summary,expected",
+    [
+        ("TAP version 13\n1..0\n# tests 0\n# pass 0", "incomplete"),
+        ("Ran 0 tests in 0.01s", "incomplete"),
+        ("# tests 0\n# tests 3\n# pass 3", "passed"),
+        ("", "passed"),
+    ],
+)
+async def test_clean_copy_empty_suite_does_not_clear_failure(repo, summary, expected):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "test_suite.py", f"print({summary!r})\n")
+    _git(repo, "add", "test_suite.py")
+    _git(repo, "commit", "-qm", "test summary")
+    sha = _git(repo, "rev-parse", "HEAD")
+    cmd = f'"{ship.Path(sys.executable).as_posix()}" test_suite.py'
+    record = dict(commit=sha)
+    published.record_check(record, sha, cmd, "failed")
+    outcome = await published.clean_check(repo, sha, cmd, lambda: True)
+    assert outcome == expected
+    published.record_check(record, sha, cmd, outcome)
+    assert bool(published.blocker(record)) == (expected == "incomplete")
+
+
+@pytest.mark.parametrize(
+    "source,body,target,decoy",
+    [
+        (
+            "devcontainer.json",
+            '{"postCreateCommand":["cp","my api/.env.example",".env"]}',
+            "my api/.env.example",
+            "api/.env.example",
+        ),
+        (
+            "devcontainer.jsonc",
+            '{"postCreateCommand":{"prepare":["cp","my api/.env.example",".env"]},}',
+            "my api/.env.example",
+            "api/.env.example",
+        ),
+        (
+            "devcontainer.json",
+            '{"postStartCommand":["bash","-ec","cat api/.env.example"]}',
+            "api/.env.example",
+            "cat api/.env.example",
+        ),
+        (
+            "composer.json",
+            '{"scripts":{"setup":["cat api/.env.example","echo done"]}}',
+            "api/.env.example",
+            "cat api/.env.example",
+        ),
+        ("setup.sh", 'sh -c "cat api/.env.example"', "api/.env.example", "cat api/.env.example"),
+        (
+            "setup.sh",
+            "bash -ec 'cat \"my api/.env.example\"'",
+            "my api/.env.example",
+            "api/.env.example",
+        ),
+        (
+            "compose.yml",
+            'command: [sh, -ec, "cat api/.env.example"]',
+            "api/.env.example",
+            "cat api/.env.example",
+        ),
+        (
+            "compose.yaml",
+            'entrypoint: [bash, -ic, "cat api/.env.example"]',
+            "api/.env.example",
+            "cat api/.env.example",
+        ),
+        (
+            "compose.yml",
+            'command: [tool, -c, "my api/.env.example"]',
+            "my api/.env.example",
+            "api/.env.example",
+        ),
+        (
+            "setup.js",
+            """execSync("sh -c 'cat api/.env.example'")""",
+            "api/.env.example",
+            "cat api/.env.example",
+        ),
+        ("setup.js", 'runTask("my api/.env.example")', "my api/.env.example", "api/.env.example"),
+        (
+            "setup.ts",
+            'executePlan("my api/.env.example")',
+            "my api/.env.example",
+            "api/.env.example",
+        ),
+        ("setup.py", 'runner("my api/.env.example")', "my api/.env.example", "api/.env.example"),
+        ("tsconfig.json", '{"file": "a,]/.env.example",}', "a,]/.env.example", "a]/.env.example"),
+        (
+            "config.JSONC",
+            '{"url":"https://example.org", /* settings */ "file":"a,}/.env.example",}',
+            "a,}/.env.example",
+            "a}/.env.example",
+        ),
+    ],
+)
+def test_setup_scan_command_boundaries(repo, source, body, target, decoy):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "configuration")
+    sha = _git(repo, "rev-parse", "HEAD")
+    for revision in (None, sha):
+        assert published.references(repo, [target, decoy], revision) == [
+            f"{target} (referenced by {source})"
+        ]
+    report = published.inspect_commit(repo, sha, [target])
+    assert report["setup_scan"] == published.SETUP_SCAN
+    assert target in published.blocker(dict(report, commit=sha, excluded=1))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"name":"private"} /* unfinished .env.example',
+        '{"file":".env.example"} /* private',
+        '{"file":".env.example","private":[,]}',
+        '{"file":".env.example","private":[1,,]}',
+    ],
+)
+def test_setup_scan_invalid_jsonc_never_clears_inspection(repo, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "settings.jsonc", body)
+    _git(repo, "add", "settings.jsonc")
+    _git(repo, "commit", "-qm", "invalid configuration")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), [".env.example"])
+    assert result["setup_check"] == "incomplete"
+    assert "private" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "source,body,found,mentioned",
+    [
+        # "#" inside a shell word is code, not a comment.
+        ("a.sh", "if [ $# -eq 0 ]; then cp api/.env.example .env; fi\n", True, False),
+        ("a.sh", "curl -o x http://h/p#part && cp api/.env.example .env\n", True, False),
+        ("a.sh", "echo ready # then copy api/.env.example\n", False, True),
+        ("a.py", "x = 1  # api/.env.example\n", False, True),
+        # A stray quote elsewhere in the block doesn't stop the inspection.
+        (
+            "ci.yml",
+            "steps:\n  - run: |\n      cp api/.env.example .env\n      cat >> .env <<EOF\n"
+            "      OWNER=Bob's\n      EOF\n",
+            True,
+            False,
+        ),
+        (
+            "ci.yml",
+            "steps:\n  - run: |\n      # don't skip\n      cp api/.env.example .env\n",
+            True,
+            False,
+        ),
+        ("ci.yml", "steps:\n  - run: cat 'api/.env.example\n", True, False),
+        # Windows separators in a command.
+        (
+            "ci.yml",
+            "steps:\n  - shell: pwsh\n    run: Copy-Item api\\.env.example .env\n",
+            True,
+            False,
+        ),
+        ("package.json", '{"scripts": {"setup": "copy api\\\\.env.example .env"}}', True, False),
+        # Dockerfile and Makefile commands, in both forms.
+        ("Dockerfile", 'RUN sh -c "cat api/.env.example"\n', True, False),
+        ("Dockerfile", 'RUN ["sh", "-c", "cat api/.env.example"]\n', True, False),
+        ("Dockerfile", "# copy api/.env.example first\nRUN echo hi\n", False, True),
+        ("Makefile", 'env:\n\t@sh -c "cat api/.env.example"\n', True, False),
+        ("Makefile", "ENV_FILE := api/.env.example\n", True, False),
+    ],
+)
+def test_setup_scan_shell_words_quotes_and_build_files(repo, source, body, found, mentioned):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "scripts")
+    sha = _git(repo, "rev-parse", "HEAD")
+    target = "api/.env.example"
+    for revision in (None, sha):
+        notes = []
+        refs = published.references(
+            repo, [target, "cat api/.env.example"], revision, advisories=notes
+        )
+        assert refs == ([f"{target} (referenced by {source})"] if found else [])
+        assert notes == ([f"{target} (mentioned in {source})"] if mentioned else [])
+    assert published.inspect_commit(repo, sha, [target])["setup_check"] == "checked"
+
+
+def test_setup_scan_jsonc_ignores_only_real_comments(repo):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "settings.jsonc",
+        r"""{
+        "quoted": "escaped \" // text /* still text",
+        // old/.env.example
+        "paths": ["new/.env.example", /* trailing */ ],
+    }""",
+    )
+    _git(repo, "add", "settings.jsonc")
+    _git(repo, "commit", "-qm", "comments")
+    for revision in (None, _git(repo, "rev-parse", "HEAD")):
+        notes = []
+        assert published.references(
+            repo, ["new/.env.example", "old/.env.example"], revision, advisories=notes
+        ) == ["new/.env.example (referenced by settings.jsonc)"]
+        assert notes == ["old/.env.example (mentioned in settings.jsonc)"]
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("Dockerfile", 'COPY ["api/.env.example", "ignored/.env.example"]'),
+        ("Dockerfile", 'ADD --chown=user \\\n  ["api/.env.example", "/srv/.env"]'),
+        ("Dockerfile", "RUN [ -f api/.env.example ] && echo ready"),
+        ("Dockerfile", 'run ["sh", "-c", "cat api/.env.example"]'),
+        (
+            "Dockerfile.dev",
+            'RUN --mount=type=cache,target=/cache ["sh", "-c", "cat api/.env.example"]',
+        ),
+        ("Dockerfile", "COPY --from=builder ignored/.env.example .env\ncopy api/.env.example .env"),
+        ("ci.yml", r"command: [powershell, -Command, Copy-Item api\.env.example .env]"),
+        (
+            "devcontainer.jsonc",
+            r'{"postCreateCommand":["powershell","-Command","Copy-Item api\\.env.example .env"]}',
+        ),
+        (
+            "devcontainer.json",
+            r'{"postCreateCommand":["cmd.exe","/c","copy api\\.env.example .env"]}',
+        ),
+        (
+            "ci.yml",
+            "run: |\n  cat <<EOF\n  Bob's notes\n  EOF\n  cp api/.env.example .env\n  cat <<EOF\n  Pat's notes\n  EOF",
+        ),
+        ("setup.sh", "cat <<'EOF'\ncp ignored/.env.example .env\nEOF\ncp api/.env.example .env"),
+        ("setup.sh", 'cat <<- "EOF"\n\tcat ignored/.env.example\n\tEOF\ncat api/.env.example'),
+        ("setup.sh", 'echo "<<EOF"; cat api/.env.example'),
+        ("setup.sh", 'cat <<< "text"; cat api/.env.example'),
+        ("ci.yml", "run: |\n  echo ready;# cp ignored/.env.example .env\n  cat api/.env.example"),
+    ],
+)
+def test_setup_scan_format_specific_paths(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "setup")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example", "ignored/.env.example", "cat api/.env.example"]
+    assert published.references(repo, targets) == [f"api/.env.example (referenced by {source})"]
+    _write(repo / source, "")
+    assert published.references(repo, targets, sha) == [
+        f"api/.env.example (referenced by {source})"
+    ]
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        # A bit shift is not a heredoc: nothing is skipped and nothing fails.
+        ("setup.sh", "SIZE=$((1 << 20))\ncp api/.env.example .env"),
+        ("setup.sh", "SIZE=$((1<<20))\ncp api/.env.example .env"),
+        ("setup.sh", "if (( flags<<2 > 8 )); then cp api/.env.example .env; fi"),
+        ("setup.sh", "x=$(( (a + 1) << b ))\ncp api/.env.example .env"),
+        # Unquoted << redirects stdin even for let. Quote the arithmetic expression to shift.
+        ("setup.sh", "let x=1<<3\ncp ignored/.env.example .env\n3\ncp api/.env.example .env"),
+        ("setup.sh", "let 'x=1<<3'\ncp api/.env.example .env"),
+        ("setup.sh", "x=$((1\n << bits))\ncp api/.env.example .env"),
+        ("setup.sh", "((flags = (1 + 2)\n << bits))\ncp api/.env.example .env"),
+        ("setup.sh", "cat <<123\nignored/.env.example\n123\ncat api/.env.example"),
+        ("setup.sh", "bash <<'EOF'\ncat api/.env.example\nEOF\n"),
+        ("setup.sh", "env bash -s <<-EOF\n\tcat api/.env.example\n\tEOF"),
+        # Wrappers before the shell, with the options of theirs that take a value.
+        ("setup.sh", "sudo -u app bash <<EOF\ncp api/.env.example .env\nEOF"),
+        (
+            "setup.sh",
+            "sudo -E -u app -g staff bash -euo pipefail <<EOF\ncp api/.env.example .env\nEOF",
+        ),
+        ("setup.sh", "time bash <<EOF\ncp api/.env.example .env\nEOF"),
+        ("setup.sh", "nice -n 10 nohup sh <<EOF\ncp api/.env.example .env\nEOF"),
+        ("setup.sh", "env -u HOME FOO=1 bash <<EOF\ncp api/.env.example .env\nEOF"),
+        ("setup.sh", "if ok; then true; else bash <<EOF\ncp api/.env.example .env\nEOF\nfi"),
+        # The word after -o names an option, not a script file.
+        ("setup.sh", "bash -euo pipefail <<'EOF'\ncp api/.env.example .env\nEOF"),
+        ("setup.sh", "bash -e -o pipefail <<EOF\ncp api/.env.example .env\nEOF"),
+        ("setup.sh", "bash --norc -O extglob +o posix <<EOF\ncp api/.env.example .env\nEOF"),
+        ("setup.sh", "bash --rcfile setup.rc <<EOF\ncp api/.env.example .env\nEOF"),
+        ("ci.yml", "run: |\n  bash -euo pipefail <<EOF\n  cp api/.env.example .env\n  EOF\n"),
+        ("setup.sh", "sh <<OUT\ncat <<IN\nignored/.env.example\nIN\ncat api/.env.example\nOUT"),
+        ("ci.yml", "run: |\n  bash <<EOF\n  cp api/.env.example .env\n  EOF\n"),
+        (
+            "Dockerfile",
+            "RUN --mount=type=bind,source=api/.env.example,target=/tmp/config cat /tmp/config",
+        ),
+        (
+            "Dockerfile",
+            'RUN --mount=src=api/.env.example,target=/tmp/config --mount=type=cache,source=ignored/.env.example,target=/cache ["cat", "/tmp/config"]',
+        ),
+        (
+            "Dockerfile",
+            "RUN --mount=from=builder,source=ignored/.env.example,target=/tmp/config --mount=source=api/.env.example,target=ignored/.env.example cat /tmp/config",
+        ),
+        ("Makefile", "ENV_FILE:=api/.env.example#default ignored/.env.example"),
+        (
+            "Makefile",
+            "ENV_FILE?=api/.env.example#default\nenv:\n\t@echo ignored/.env.example#suffix",
+        ),
+        (
+            "Makefile",
+            ".ONESHELL:\nenv:\n\tcat <<EOF\n\n\tcp ignored/.env.example .env\n\tEOF\n\tcp api/.env.example .env",
+        ),
+        ("Makefile", ".ONESHELL:\nenv:\n\tbash <<EOF\n\tcp api/.env.example .env\n\tEOF"),
+        ("setup.sh", "echo $((1<<3))\ncp api/.env.example .env\n3\n"),
+        # A real heredoc after arithmetic is still skipped.
+        (
+            "setup.sh",
+            "n=$((1<<2))\ncat <<EOF\ncp ignored/.env.example .env\nEOF\ncp api/.env.example .env",
+        ),
+        (
+            "setup.sh",
+            "out=$((ls) | wc -l)\ncat <<EOF\nignored/.env.example\nEOF\ncat api/.env.example",
+        ),
+        # Makefile assignments with no space, and a heredoc that starts on a recipe line.
+        ("Makefile", "ENV_FILE:=api/.env.example\n"),
+        ("Makefile", "ENV_FILE?=api/.env.example\n"),
+        ("Makefile", "export ENV_FILE ::= api/.env.example\n"),
+        ("Makefile", "FILES+=api/.env.example\n"),
+        ("Makefile", "env:\n\tcp api/.env.example .env && cat >> .env <<EOF\n"),
+    ],
+)
+def test_setup_scan_shell_and_build_inputs(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "setup")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example", "ignored/.env.example"]
+    for revision in (None, sha):
+        assert published.references(repo, targets, revision) == [
+            f"api/.env.example (referenced by {source})"
+        ]
+    assert published.inspect_commit(repo, sha, targets)["setup_check"] == "checked"
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("setup.sh", "echo ready;# cp api/.env.example .env"),
+        ("Makefile", "env:\n\t@echo ready;# cp api/.env.example .env"),
+        ("Dockerfile", '# copy "api/.env.example" first\nRUN echo ready'),
+    ],
+)
+def test_setup_scan_build_advisories(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "comments")
+    for revision in (None, _git(repo, "rev-parse", "HEAD")):
+        notes = []
+        assert not published.references(repo, ["api/.env.example"], revision, advisories=notes)
+        assert notes == [f"api/.env.example (mentioned in {source})"]
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("setup.sh", "cat <<EOF\nprivate api/.env.example\n"),
+        ("Dockerfile", 'RUN ["sh", "-c", "cat api/.env.example", "private"'),
+        ("Dockerfile", """RUN ["sh", "-c", "cat 'private api/.env.example"]"""),
+    ],
+)
+def test_setup_scan_incomplete_build_input_is_private(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "setup")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
+    assert result["setup_check"] == "incomplete"
+    assert "private" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("setup.sh", "cat <<42\ncp api/.env.example .env\n42\n"),
+        ("setup.sh", "bash -c 'cat' <<EOF\ncp api/.env.example .env\nEOF\n"),
+        # A wrapper that runs another program, or a shell on another machine.
+        ("setup.sh", "sudo -u app cat <<EOF\ncp api/.env.example .env\nEOF\n"),
+        ("setup.sh", "sudo tee notes.txt <<EOF\ncp api/.env.example .env\nEOF\n"),
+        ("setup.sh", "ssh host sudo bash <<EOF\ncp api/.env.example .env\nEOF\n"),
+        ("setup.sh", "time cat <<EOF\ncp api/.env.example .env\nEOF\n"),
+        # A script file, an option then a script file, and -c after -o all read stdin as data.
+        ("setup.sh", "bash run.sh <<EOF\ncp api/.env.example .env\nEOF\n"),
+        ("setup.sh", "bash -o pipefail run.sh <<EOF\ncp api/.env.example .env\nEOF\n"),
+        ("setup.sh", "bash -o pipefail -c 'cat' <<EOF\ncp api/.env.example .env\nEOF\n"),
+        ("Makefile", ".ONESHELL:\nsetup:\n\tcat <<EOF\n\tapi/.env.example\n\tEOF\n"),
+        ("Dockerfile", "RUN --mount=type=cache,target=api/.env.example echo done"),
+        (
+            "Dockerfile",
+            "RUN --mount=type=bind,from=builder,src=api/.env.example,target=/tmp/config cat /tmp/config",
+        ),
+    ],
+)
+def test_setup_scan_data_and_other_stages_do_not_block(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "non-local inputs")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example"]
+    assert not published.references(repo, targets)
+    report = published.inspect_commit(repo, sha, targets)
+    assert report["setup_check"] == "checked"
+    assert not published.blocker(dict(report, commit=sha, excluded=1))
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("setup.sh", "bash -euo pipefail > /dev/null <<'END'\ncat api/.env.example\nEND\n"),
+        ("setup.sh", "bash 2>errors.log <<'EOF' >>out\ncat api/.env.example\nEOF"),
+        ("setup.sh", "cat <<'EOF' | bash\ncat api/.env.example\nEOF"),
+        ("setup.sh", "bash <<EOF\necho '$(cat api/.env.example)'\nEOF"),
+        ("setup.sh", "cat <<'EOF' | tee /tmp/log | bash -s\ncat api/.env.example\nEOF"),
+        (
+            "ci.yml",
+            "run: |\n  cat <<EOF\n  $(cat api/.env.example)\n  cat ignored/.env.example\n  EOF",
+        ),
+        ("setup.sh", "cat <<EOF\n$(cat api/.env.example)\n\\$(cat ignored/.env.example)\nEOF"),
+        ("setup.sh", "cat <<EOF\n`cat api/.env.example`\nignored/.env.example\nEOF"),
+        ("setup.sh", "cat <<'EOF'\n$(cat ignored/.env.example)\nEOF\ncat api/.env.example"),
+        ("setup.sh", 'cat <<EOF\n$(cat "$(cat api/.env.example)")\nEOF'),
+        (
+            "setup.sh",
+            "x=$(( 1 +\n $(wc -l <<'EOF'\ncat ignored/.env.example\nEOF\n) ))\ncat api/.env.example",
+        ),
+        ("setup.sh", "x=$((1 + $(bash <<EOF\nwc -l <api/.env.example\nEOF\n)))"),
+        ("Makefile", "# disabled \\\nENV_FILE:=ignored/.env.example\nACTIVE:=api/.env.example"),
+        ("Makefile", "ACTIVE:=api/.env.example# disabled \\\nF:=ignored/.env.example"),
+        ("Makefile", "ACTIVE:=\\\n api/.env.example#default"),
+        (
+            "Dockerfile",
+            "# escape=`\nFROM alpine\nRUN `\n --mount=type=bind,source=api/.env.example,target=/cfg cat /cfg",
+        ),
+        (
+            "Dockerfile",
+            "# syntax=docker/dockerfile:1\n# Escape = `\nFROM alpine\nRUN `\n --mount=src=api/.env.example,target=/cfg `\n --mount=type=cache,source=ignored/.env.example,target=/cache cat /cfg",
+        ),
+        (
+            "Dockerfile",
+            "FROM alpine\n# escape=`\nRUN \\\n --mount=src=api/.env.example,target=/cfg cat /cfg",
+        ),
+    ],
+)
+def test_setup_scan_execution_context(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "execution contexts")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example", "ignored/.env.example"]
+    expected = f"api/.env.example (referenced by {source})"
+    assert published.references(repo, targets) == [expected]
+    _write(repo / source, "")
+    check = published.inspect_commit(repo, sha, targets)
+    assert check["setup_check"] == "checked"
+    assert check["missing_inputs"] == expected
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("Makefile", "# disabled \\\nENV_FILE:=api/.env.example\nall:\n\t@echo $(ENV_FILE)\n"),
+        ("setup.sh", "x=$(( 1 +\n $(wc -l <<'EOF'\ncat api/.env.example\nEOF\n) ))\n"),
+        ("setup.sh", "cat <<'EOF' | wc -l\n$(cat api/.env.example)\nEOF\n"),
+        ("setup.sh", "cat <<'EOF'; echo bash\ncat api/.env.example\nEOF\n"),
+    ],
+)
+def test_setup_scan_inactive_contexts_do_not_block(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "inactive contexts")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example"]
+    notes = []
+    assert not published.references(repo, targets, advisories=notes)
+    if source == "Makefile":
+        assert notes == ["api/.env.example (mentioned in Makefile)"]
+    result = published.inspect_commit(repo, sha, targets)
+    assert not published.blocker(dict(result, commit=sha, excluded=1))
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("setup.sh", "timeout 5 bash <<'EOF'\ncat api/.env.example\nEOF\n"),
+        # A shell in a container, another root or under su runs the heredoc.
+        ("setup.sh", "docker exec -i web sh <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "docker run --rm -i alpine sh -eu <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "docker compose exec -T web bash <<'EOF'\ncat api/.env.example\nEOF"),
+        ("setup.sh", "kubectl exec -i pod -- bash -euo pipefail <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "sudo chroot /mnt /bin/bash <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "busybox sh <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "cat <<EOF | podman exec -i web sh\ncat api/.env.example\nEOF"),
+        ("setup.sh", "sudo su - app <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "su app <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "bash 0<<'A' 0<<'B'\ncat ignored/.env.example\nA\ncat api/.env.example\nB"),
+        ("setup.sh", "timeout -k 2s --signal TERM 5s env bash -s <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "if bash <<'EOF'\ncat api/.env.example\nEOF\nthen echo ok; fi"),
+        ("setup.sh", "while timeout 1s sh <<EOF\ncat api/.env.example\nEOF\ndo break; done"),
+        ("setup.sh", "bash <<'A' <<'B'\ncat ignored/.env.example\nA\ncat api/.env.example\nB"),
+        ("setup.sh", "bash <<A <<'B'\n$(cat api/.env.example)\nA\necho ok\nB"),
+        (
+            "setup.sh",
+            "cat <<'A' | bash <<'B'\ncat ignored/.env.example\nA\ncat api/.env.example\nB",
+        ),
+        ("Makefile", "all: ; @echo '#'; cat api/.env.example"),
+        ("Makefile", "all: ; @echo abc#def && cat api/.env.example # ignored/.env.example"),
+        ("Makefile", ".ONESHELL:\nall: ; @bash <<EOF\n\tcat api/.env.example\n\tEOF"),
+        (
+            "Dockerfile",
+            "FROM alpine\nRUN echo ok \\\\\nRUN --mount=src=api/.env.example,target=/cfg cat /cfg",
+        ),
+        (
+            "Dockerfile",
+            "# escape=`\nFROM alpine\nRUN echo ok ``\nRUN --mount=src=api/.env.example,target=/cfg cat /cfg",
+        ),
+    ],
+)
+def test_setup_scan_active_recipe_and_stdin(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "active")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example", "ignored/.env.example"]
+    expected = f"api/.env.example (referenced by {source})"
+    assert published.references(repo, targets) == [expected]
+    _write(repo / source, "")
+    check = published.inspect_commit(repo, sha, targets)
+    assert check["setup_check"] == "checked"
+    assert check["missing_inputs"] == expected
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        ("setup.sh", "bash <<'ONE' <<'TWO'\ncat api/.env.example\nONE\necho ok\nTWO"),
+        ("setup.sh", "bash <<'EOF' </dev/null\ncat api/.env.example\nEOF"),
+        ("setup.sh", "cat <<'EOF' | wc -l | bash\ncat api/.env.example\nEOF"),
+        ("setup.sh", "cat <<'EOF' | tee /tmp/out | wc -c | bash\ncat api/.env.example\nEOF"),
+        ("setup.sh", "timeout 10 cat <<EOF\ncat api/.env.example\nEOF"),
+        # The container shell is given its command, so the heredoc is its data.
+        (
+            "setup.sh",
+            "docker exec -i web sh -c 'cat > /tmp/notes' <<EOF\ncat api/.env.example\nEOF",
+        ),
+        ("setup.sh", "docker exec -i web bash /srv/run.sh <<EOF\ncat api/.env.example\nEOF"),
+        ("setup.sh", "docker exec -i web python <<'EOF'\ncat api/.env.example\nEOF"),
+        ("Makefile", "all: ; @echo ok # cat api/.env.example"),
+        ("Makefile", "# target: ; cat api/.env.example"),
+    ],
+)
+def test_setup_scan_overridden_or_transformed_input(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "data")
+    sha = _git(repo, "rev-parse", "HEAD")
+    assert not published.references(repo, ["api/.env.example"])
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert not published.blocker(dict(result, commit=sha, excluded=1))
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "cat <<'EOF' | custom-filter | bash",
+        "unknown-launcher bash <<'EOF'",
+        "su app -c 'echo ready && bash' <<'EOF'",
+        "docker exec -i web sh -c '$INTERPRETER' <<'EOF'",
+        "docker exec -i web sh -c 'eval bash' <<'EOF'",
+        "docker exec -i --unknown-option web bash <<'EOF'",
+        "docker attach web <<'EOF'",
+        "oc rsh pod <<'EOF'",
+        "cat <<'EOF' | kubectl apply -f - | bash",
+        "docker start -ai web <<'EOF'",
+        "kubectl run tmp --rm -i --image=alpine -- sh <<'EOF'",
+        "kubectl debug -i pod --image=busybox -- sh <<'EOF'",
+        "docker --unknown-global exec -i web sh <<'EOF'",
+        "cat <<'EOF' | sed 's/a/b/' | docker exec -i web sh",
+        "bash 3<<'EOF' <&3",
+        "$INTERPRETER <<'EOF'",
+        "cat <<'EOF' | sed -e 's/x/y/' | sh",
+    ],
+)
+def test_setup_scan_ambiguous_input_is_private_and_recoverable(repo, header):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", header + "\ncat api/.env.example # private-marker\nEOF")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "ambiguous")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example"]
+    with pytest.raises(published.AmbiguousShell, match="Review its input") as exc:
+        published.references(repo, targets)
+    result = published.inspect_commit(repo, sha, targets)
+    record = dict(result, commit=sha, excluded=1)
+    assert result["setup_check"] == "incomplete" and not result["missing_inputs"]
+    assert "heredoc" in published.blocker(record)
+    assert "Review its input" in published.summary(record)
+    assert "private-marker" not in str(exc.value) + str(record) + published.summary(record)
+    record.update(published.inspect_commit(repo, sha, []))
+    assert not published.blocker(record) and not record["setup_reason"]
+
+
+@pytest.mark.parametrize(
+    "command,active",
+    [
+        ("docker exec -i bash sh", True),
+        ("docker exec -i web echo bash", False),
+        ("docker exec -i -u bash -w /srv web /bin/sh -e", True),
+        ("docker exec --interactive=true --env SHELL=bash web cat", False),
+        ("docker container exec -it -u sh web bash -s", True),
+        ("docker exec web sh", False),
+        ("docker exec --interactive=false web sh", False),
+        ("docker exec -id web bash", False),
+        ("docker run --rm alpine sh", False),
+        ("docker run --rm -i --entrypoint /bin/bash alpine -s", True),
+        ("docker run --rm -i --name bash alpine echo sh", False),
+        ("docker compose -f app.yml exec -T bash sh", True),
+        ("docker compose exec -T --interactive=false web sh", False),
+        ("docker-compose run --rm web bash", True),
+        ("docker compose run -d web sh", False),
+        ("podman exec --interactive web sh", True),
+        ("podman exec web sh", False),
+        ("nerdctl run --rm -i alpine bash", True),
+        ("kubectl exec -n sh bash -i -c sh -- /bin/bash -s", True),
+        ("kubectl exec web -- sh", False),
+        ("kubectl exec -i web -- echo bash", False),
+        ("oc -n ns exec -it pod -- sh", True),
+        ("chroot /mnt/bash /bin/sh", True),
+        ("busybox echo sh", False),
+        ("su app -c bash", True),
+        ("su app -c 'bash -s'", True),
+        ("su app --command=bash", True),
+        ("su -c 'exec bash 2>/dev/null' app", True),
+        ("su -c 'cat >/tmp/notes' app", False),
+        ("su --session-command 'echo bash' app", False),
+        ("docker exec -i web sh -c 'exec bash'", True),
+        ("docker exec -i web sh -c 'exec bash run.sh'", False),
+        ("docker exec web sh -c 'exec bash'", False),
+        ("bash -c 'exec sh -s'", True),
+        ("docker exec -i web sh -c 'cat > /tmp/notes'", False),
+        # Subcommands that read stdin themselves never run it as a shell script.
+        ("kubectl apply -f -", False),
+        ("kubectl -n prod create -f -", False),
+        ("docker build -t app -f - .", False),
+        ("docker login -u me --password-stdin registry", False),
+        ("docker compose -f - up -d", False),
+        ("docker stack deploy -c - app", False),
+        ("docker secret create env -", False),
+        ("sudo docker image load", False),
+    ],
+)
+def test_setup_scan_launcher_stdin(repo, command, active):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", command + " <<'EOF'\ncat api/.env.example\nEOF\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "launcher")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example"]
+    expected = ["api/.env.example (referenced by setup.sh)"] if active else []
+    assert published.references(repo, targets) == expected
+    _write(repo / "setup.sh", "")
+    result = published.inspect_commit(repo, sha, targets)
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == ", ".join(expected)
+    assert bool(published.blocker(dict(result, commit=sha, excluded=1))) is active
+
+
+def test_setup_scan_launcher_context_and_depth():
+    from polyglot_ai.core.review.shell_execution import Input, resolve_execution
+
+    context = resolve_execution(["docker", "exec", "-i", "-u", "sh", "bash", "/bin/sh", "-eu"])
+    assert (context.target, context.program, context.arguments, context.stdin) == (
+        "bash",
+        "sh",
+        ("-eu",),
+        Input.SCRIPT,
+    )
+    assert resolve_execution(["busybox"] * 16 + ["sh"]).stdin is Input.UNKNOWN
+    assert resolve_execution(["su", "-c", "bash", "app"]).target == "app"
+    detached = resolve_execution(["docker", "exec", "bash", "sh"])
+    assert (detached.target, detached.program, detached.stdin) == ("bash", "sh", Input.DISCARD)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "docker build api -f - -t web <<'EOF'\nFROM scratch\nCOPY .env.example /env\nEOF",
+        "su app -c 'cat api/.env.example'",
+        "su app --command='cat api/.env.example'",
+        "bash -o pipefail -c 'cat api/.env.example'",
+        "docker exec -i web bash -o pipefail -c 'cat api/.env.example'",
+        "echo ready && docker exec web sh -c 'cat api/.env.example'",
+        "echo ready\nbash -c 'cat api/.env.example'",
+        "bash -c 'exec bash # script' <<'EOF'\ncat api/.env.example\nEOF",
+        "docker build -f - . <<'EOF'\nFROM scratch\nCOPY api/.env.example /app/.env\nEOF",
+        "docker build -f - . <<'EOF'\nFROM alpine\nRUN <<SH\ncat api/.env.example\nSH\nEOF",
+        'docker buildx build --file=- api <<\'EOF\'\nFROM scratch\nCOPY [".env.example", "/etc/env"]\nEOF',
+        "cat <<'EOF' | docker build -f- .\nFROM alpine\nRUN --mount=src=api/.env.example,target=/cfg cat /cfg\nEOF",
+        "docker compose -f - up <<'EOF'\nservices:\n  app:\n    image: alpine\n    env_file: api/.env.example\nEOF",
+        "docker-compose --file=- config <<'EOF'\nservices: {app: {env_file: [api/.env.example]}}\nEOF",
+        "docker compose --project-directory api -f - up <<'EOF'\nservices: {app: {env_file: .env.example}}\nEOF",
+        "docker stack deploy -c - app <<'EOF'\nservices: {app: {env_file: api/.env.example}}\nEOF",
+        "sh -c 'docker compose -f - config' <<'EOF'\nservices: {app: {env_file: api/.env.example}}\nEOF",
+    ],
+)
+def test_setup_scan_format_aware_input(repo, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", body + "\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "stdin")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = ["api/.env.example", "cat api/.env.example", ".env.example"]
+    expected = "api/.env.example (referenced by setup.sh)"
+    assert published.references(repo, targets) == [expected]
+    _write(repo / "setup.sh", "")
+    result = published.inspect_commit(repo, sha, targets)
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "docker exec -i web echo bash -c 'cat api/.env.example'",
+        "docker build -f - . <<'EOF'\nFROM alpine\nCOPY --from=builder api/.env.example /target\nEOF",
+        "docker compose -f - up <<'EOF'\nservices: {} # api/.env.example\nEOF",
+        "docker login --password-stdin <<'EOF'\ncat api/.env.example\nEOF",
+        "bash -c 'echo ok # cat api/.env.example'",
+    ],
+)
+def test_setup_scan_input_format_ignores_decoys(repo, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", body + "\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "stdin data")
+    sha = _git(repo, "rev-parse", "HEAD")
+    assert not published.references(repo, ["api/.env.example"])
+    report = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert not published.blocker(dict(report, commit=sha, excluded=1))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "sh -c 'echo ready\nexec bash' <<'EOF'\ncat api/.env.example # private-marker\nEOF",
+        "docker compose -f - up <<'EOF'\nservices: [api/.env.example, private-marker\nEOF",
+        'docker build -f - . <<\'EOF\'\nCOPY ["api/.env.example", "private-marker"\nEOF',
+        "cat <<'EOF' | custom-filter | docker compose -f - up\napi/.env.example # private-marker\nEOF",
+    ],
+)
+def test_setup_scan_unresolved_input_is_private(repo, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "setup.sh", body + "\n")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "ambiguous stdin")
+    with pytest.raises(published.ship.ShipError) as error:
+        published.references(repo, ["api/.env.example"])
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
+    assert result["setup_check"] == "incomplete"
+    assert "private-marker" not in str(result) + str(error.value)
+
+
+@pytest.mark.parametrize(
+    "words,mode",
+    [
+        (["docker", "build", "-f", "-", "."], "DOCKERFILE"),
+        (["docker", "compose", "-f", "-", "up"], "CONFIGURATION"),
+        (["kubectl", "apply", "-f", "-"], "CONFIGURATION"),
+        (["docker", "login", "--password-stdin"], "DATA"),
+        (["sh", "-c", "exec bash # read input"], "SCRIPT"),
+        (["sh", "-c", "echo ready\nexec bash"], "UNKNOWN"),
+    ],
+)
+def test_setup_scan_shared_input_classification(words, mode):
+    from polyglot_ai.core.review.shell_execution import resolve_execution
+
+    assert resolve_execution(words).stdin.name == mode
+
+
+@pytest.mark.parametrize(
+    "body,active",
+    [
+        ("FROM alpine\nRUN <<EOF\ncp api/.env.example .env\nEOF\n", True),
+        ("FROM alpine\nRUN <<-EOF\n\tcp api/.env.example .env\n\tEOF\n", True),
+        (
+            "FROM alpine\nRUN --mount=type=cache,target=/c bash -eu <<'EOF'\ncp api/.env.example .env\nEOF\n",
+            True,
+        ),
+        ("FROM alpine\nRUN --mount=src=api/.env.example,target=/cfg <<EOF\ncat /cfg\nEOF\n", True),
+        # The block is a file written into the image, or data for another program.
+        ("FROM alpine\nCOPY <<EOF /app/README\ncp api/.env.example .env\nEOF\n", False),
+        ("FROM alpine\nRUN cat <<EOF > /notes\ncp api/.env.example .env\nEOF\n", False),
+        ("FROM alpine\nRUN python3 <<EOF\nprint('api/.env.example')\nEOF\n", False),
+        # A block line that looks like an instruction is still block text.
+        ("FROM alpine\nCOPY <<EOF /app/notes\nCOPY api/.env.example /x\nEOF\n", False),
+    ],
+)
+def test_setup_scan_dockerfile_heredoc_blocks(repo, body, active):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "Dockerfile", body)
+    _git(repo, "add", "Dockerfile")
+    _git(repo, "commit", "-qm", "block")
+    sha = _git(repo, "rev-parse", "HEAD")
+    expected = ["api/.env.example (referenced by Dockerfile)"] if active else []
+    assert published.references(repo, ["api/.env.example"]) == expected
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == ", ".join(expected)
+
+
+def test_setup_scan_unterminated_dockerfile_heredoc_is_incomplete(repo):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "Dockerfile", "FROM alpine\nRUN <<EOF\ncp api/.env.example .env\n")
+    _git(repo, "add", "Dockerfile")
+    _git(repo, "commit", "-qm", "open block")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
+    assert result["setup_check"] == "incomplete"

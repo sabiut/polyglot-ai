@@ -107,10 +107,10 @@ async def shell_exec(sandbox, args: dict) -> str:
     kwargs: dict = {"user_approved": True}
     if timeout is not None:
         kwargs["timeout"] = timeout
-    from polyglot_ai.core.sandbox import SandboxBlocked
+    from polyglot_ai.core.sandbox import CommandStartError, SandboxBlocked
 
     output, returncode = await sandbox.exec_command(command, workdir, **kwargs)
-    blocked = isinstance(output, SandboxBlocked)
+    not_started = type(output) if isinstance(output, (CommandStartError, SandboxBlocked)) else None
     # Allowlisted commands like ``cat``, ``grep -r``, ``git log -p`` and
     # ``printenv`` routinely surface secrets from file contents, env
     # vars, or history. Redact before the output reaches the LLM
@@ -135,8 +135,8 @@ async def shell_exec(sandbox, args: dict) -> str:
     result = output if output else "(no output)"
     if returncode != 0:
         result += f"\n[exit code: {returncode}]"
-    if blocked:
-        return SandboxBlocked(result, returncode)
+    if not_started:
+        return not_started(result, returncode)
     from polyglot_ai.core.ai.tool_results import ToolContent, ToolFailure
 
     return ToolFailure(result, returncode) if returncode != 0 else ToolContent(result)

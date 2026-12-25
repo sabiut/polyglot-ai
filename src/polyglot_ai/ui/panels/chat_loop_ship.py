@@ -23,8 +23,10 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable
 
+from polyglot_ai.ui.dialogs.review_prompt import style_actions, ReviewInput
 from PyQt6.QtWidgets import QDialog
 
+from polyglot_ai.core.review import published
 from polyglot_ai.core.review import loop_ship as ship
 from polyglot_ai.core.review.loop import LoopState, Stop, checks_summary
 from polyglot_ai.ui.panels.chat_ship_dialog import ShipDialog
@@ -157,6 +159,10 @@ def _current(panel: "ChatPanel", state: LoopState, conversation) -> bool:
 
 
 async def _save(panel: "ChatPanel", state: LoopState, conversation) -> None:
+    key = published.request_key(state.shipped.get("pr"), state.shipped.get("commit"))
+    if key:
+        problems = panel.__dict__.setdefault("_publication_problems", {})
+        problems[key] = published.blocker(state.shipped)
     if not panel._db or conversation is None or not conversation.id:
         return
     try:
@@ -177,6 +183,16 @@ def _approved_paths(state, included):
     return approved
 
 
+def _saved_templates(state):
+    included = json.loads(state.shipped.get("templates", "[]"))
+    if not isinstance(included, list) or any(
+        not isinstance(p, str) or (state.approved.get(p) or [])[2:] != ["template", "withheld"]
+        for p in included
+    ):
+        raise ValueError()
+    return included
+
+
 def committable(state: LoopState) -> list[str]:
     """The approved paths a commit takes: never one the reviewer couldn't read."""
     hidden = set(ship.withheld(state.approved))
@@ -192,6 +208,8 @@ def offer(panel: "ChatPanel", state: LoopState) -> None:
 
     if state.stop != Stop.APPROVED:
         return
+    if state.shipped.get("commit") and _current(panel, state, panel._current_conversation):
+        _verification_actions(panel, state)
     if state.shipped.get("pushed"):
         from .chat_merge import after_push
 
@@ -202,6 +220,304 @@ def offer(panel: "ChatPanel", state: LoopState) -> None:
     if not state.approved:
         return
     safe_task(show_card(panel, state), name="review_loop_ship_card")
+
+
+def _verification_actions(panel, state):
+    from PyQt6.QtWidgets import QMessageBox
+    from polyglot_ai.core.async_utils import safe_task
+    from .chat_review_loop import _add_actions
+
+    conversation = panel._current_conversation
+    sha = state.shipped["commit"]
+    root = Path(panel._get_project_root()).resolve()
+
+    def current():
+        return (
+            _current(panel, state, conversation)
+            and Path(panel._get_project_root()).resolve() == root
+            and state.shipped.get("commit") == sha
+            and state.shipped.get("remote_state") != "changed"
+        )
+
+    async def check_snapshot():
+        try:
+            published.validate_revision(sha)
+            approved = _approved_paths(state, _saved_templates(state))
+            await asyncio.to_thread(
+                ship.verify_commit, root, sha, state.shipped["parent"], approved
+            )
+            return await asyncio.to_thread(
+                published.inspect_commit, root, sha, published.excluded_paths(state)
+            )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            ship.ShipError,
+            subprocess.SubprocessError,
+        ):
+            return dict(
+                snapshot_sha=sha,
+                setup_check="incomplete",
+                missing_inputs="",
+                setup_advisory="",
+                setup_reason="",
+            )
+
+    def inspection_needed():
+        record = state.shipped
+        if not record.get("snapshot_sha") or record.get("setup_check") == "incomplete":
+            return True
+        return bool(
+            (record.get("excluded") or published.excluded_paths(state))
+            and (
+                record.get("setup_scan") != published.SETUP_SCAN
+                or record.get("setup_check") != "checked"
+            )
+        )
+
+    async def inspect_saved():
+        record = state.shipped
+        if not current() or not inspection_needed():
+            return
+        result = await check_snapshot()
+        if current() and inspection_needed():
+            record.update(result)
+            panel._add_system_message(published.summary(record))
+            await _save(panel, state, conversation)
+            if current():
+                await refresh_controls()
+
+    async def refresh_controls():
+        from PyQt6 import sip
+        from .chat_merge import Card
+        from .chat_review_loop import report
+
+        if not current():
+            return
+        if not sip.isdeleted(legacy_button):
+            legacy_button.setVisible(published.legacy_failure(state.shipped))
+            legacy_button.setEnabled(published.legacy_failure(state.shipped))
+        saved, widget = getattr(panel, "_publication_report", (None, None))
+        if saved is state and widget and not sip.isdeleted(widget):
+            widget.set_final_content(report(state, _names(panel, state), sections=[]))
+        for card in panel.findChildren(Card):
+            if card.current() and card.head == sha:
+                await card.refresh_publication()
+                if card.current():
+                    card.controls()
+                    card.reload()
+        if (
+            current()
+            and state.shipped.get("remote")
+            and not state.shipped.get("pushed")
+            and not panel._workflow_running
+        ):
+            await show_card(panel, state)
+        if not current():
+            return
+        for dialog in panel.findChildren(_PolicyDialog):
+            if dialog.isVisible() and hasattr(dialog, "refresh_evidence"):
+                dialog.refresh_evidence()
+        bound = getattr(panel, "_release_offer", None)
+        if bound and bound[0].state is state and bound[0].conversation is conversation:
+            op, facts, doc, button = bound
+            if button and not sip.isdeleted(button):
+                button.setEnabled(
+                    not state.shipped.get("release") and not published.eligibility(state, "release")
+                )
+            elif not published.eligibility(state, "release"):
+                _offer_release(op, facts, doc)
+
+        else:
+            await restore_release()
+
+    async def restore_release():
+        record = state.shipped
+        if (
+            not current()
+            or record.get("release")
+            or record.get("route") not in (ship.COMMIT, ship.COMMIT_PUSH)
+            or published.eligibility(state, "release")
+        ):
+            return
+        try:
+            facts = await asyncio.to_thread(ship.read_facts, root)
+            if (
+                not facts.on_default
+                or ship.ssh_problem(facts)
+                or facts.branch != record.get("branch")
+                or facts.head != sha
+                or record.get("checkout") != publication.checkout_id(facts)
+                or facts.remote_id != record.get("remote_id")
+                or facts.target_id != record.get("target_id")
+            ):
+                return
+            doc = await asyncio.to_thread(ship.release_snapshot, root)
+        except (ship.ShipError, OSError, subprocess.SubprocessError):
+            return
+        bound = getattr(panel, "_release_offer", None)
+        if (
+            doc
+            and current()
+            and not (bound and bound[0].state is state and bound[0].conversation is conversation)
+        ):
+            _offer_release(_Operation(panel, state, conversation, root, facts), facts, doc)
+
+    if inspection_needed():
+        safe_task(inspect_saved(), name="inspect_saved_commit")
+    elif not panel._shipping:
+        safe_task(restore_release(), name="restore_release")
+
+    def resolve():
+        if not current():
+            return
+        names = published.excluded_paths(state)
+        box = QMessageBox(panel)
+        from PyQt6.QtCore import Qt
+
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setWindowTitle("Resolve excluded files")
+        box.setText("\n".join(f"{p} — {published.reason(state.approved[p])}" for p in names))
+        box.setInformativeText(
+            "The commit is already recorded. Review any required templates in a follow-up "
+            "loop against the last commit. Choose Inspect templates… before committing. "
+            "Keep real credentials out of Git. Review the full request after publishing."
+        )
+        from .chat_review_loop import _open_changes
+
+        view = box.addButton("View local changes", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        style_actions(box, view)
+        view.clicked.connect(lambda: current() and _open_changes(panel))
+        box.open()
+
+    def verify(*_, revalidate=False):
+        if not current():
+            panel._add_system_message("The project or request changed. Review the latest revision.")
+            return
+        dialog = ReviewInput(
+            panel,
+            ("Revalidate earlier failure " if revalidate else "Verify commit ") + sha[:12],
+            (
+                "The earlier command was not recorded. Confirm that your replacement tests the same behavior. A pass will resolve that unidentified failure.\n"
+                if revalidate
+                else ""
+            )
+            + "Enter one trusted setup or test command to run in a temporary copy of "
+            + sha[:12]
+            + ".\nOnly tracked project files are copied. No local .env or Git metadata.\n"
+            "This runs code on your computer with your account and network access. "
+            "It can affect services and files outside the copy.\n"
+            "Do not enter secrets. Only the outcome and command fingerprint are recorded. Timeout 120 seconds.",
+            "Revalidate and run" if revalidate else "Run command",
+            "Enter a setup or test command",
+            validate=lambda text: published.command_problem(root, text),
+        )
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.textValueSelected.connect(
+            lambda command: safe_task(run_check(command, revalidate), name="verify_commit")
+        )
+        dialog.open()
+
+    async def run_check(command, revalidate):
+        if not command.strip() or not current():
+            return
+        op = _reserve(panel, state, None, conversation)
+        if not op:
+            return
+        record = state.shipped
+        db, conv_id = panel._db, conversation.id
+
+        async def save_attempt(outcome):
+            # UI identity controls where messages appear, not which commit owns
+            # a completed run. Never overwrite a replacement review or revision.
+            if state.shipped is not record or record.get("commit") != sha:
+                return
+            if current():
+                published.record_check(record, sha, command, outcome, revalidate=revalidate)
+                panel._add_system_message(published.summary(record))
+                await _save(panel, state, conversation)
+            elif db and conv_id:
+                raw = await db.get_review_loop(conv_id)
+                if raw:
+                    saved = LoopState.from_json(raw)
+                    if (
+                        saved.project_key == state.project_key
+                        and saved.shipped.get("commit") == sha
+                    ):
+                        published.record_check(
+                            saved.shipped, sha, command, outcome, revalidate=revalidate
+                        )
+                        await db.set_review_loop(conv_id, saved.to_json())
+
+        try:
+            result = await check_snapshot()
+            if not current():
+                return
+            record.update(result)
+            if result["setup_check"] != "checked":
+                panel._add_system_message(
+                    "No command ran. " + published.AmbiguousShell.guidance
+                    if result.get("setup_reason") == "ambiguous_shell"
+                    else "Cannot verify the committed snapshot. No command ran. Check the original repository and retry verification."
+                )
+                await _save(panel, state, conversation)
+                return
+            panel._add_system_message(f"Checking a clean copy of `{sha[:12]}`…")
+            outcome = await published.clean_check(root, sha, command, current)
+            if outcome == "incomplete" and current():
+                panel._add_system_message(
+                    "The command reported zero tests. Check test discovery and retry."
+                )
+            if outcome:
+                await save_attempt(outcome)
+        except published.NotRun as error:
+            # Nothing started, so there is no failure to hold against this commit.
+            if current():
+                panel._add_system_message(f"Nothing ran and nothing was recorded. {error}")
+                await _save(panel, state, conversation)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            ship.ShipError,
+            subprocess.SubprocessError,
+        ):
+            await save_attempt("incomplete")
+            if current():
+                panel._add_system_message(
+                    "The verification command did not finish. Retry the same command."
+                )
+        finally:
+            _unlock(panel)
+            if current():
+                await refresh_controls()
+
+    actions = []
+    if published.excluded_paths(state):
+        actions.append(("Resolve excluded files…", resolve))
+    actions.append(
+        (
+            "Verify published commit…" if state.shipped.get("pushed") else "Verify local commit…",
+            verify,
+        )
+    )
+    actions.append(("Revalidate earlier failure…", lambda: verify(revalidate=True)))
+    # One row per conversation: a refreshed card or a push replaces the earlier buttons.
+    from PyQt6 import sip
+
+    earlier = getattr(panel, "_verification_row", None)
+    if earlier is not None and not sip.isdeleted(earlier):
+        earlier.setEnabled(False)
+        earlier.hide()
+        earlier.deleteLater()
+    legacy_button = _add_actions(panel, actions)[-1]
+    panel._verification_row = legacy_button.parentWidget()
+    legacy_button.setVisible(published.legacy_failure(state.shipped))
+    legacy_button.setEnabled(published.legacy_failure(state.shipped))
 
 
 def _retire_preview(panel):
@@ -377,13 +693,7 @@ async def show_card(
             )
             return
         try:
-            included = json.loads(record.get("templates", "[]"))
-            if not isinstance(included, list) or any(
-                not isinstance(x, str)
-                or (state.approved.get(x) or [])[2:] != ["template", "withheld"]
-                for x in included
-            ):
-                raise ValueError()
+            included = _saved_templates(state)
             approved = _approved_paths(state, included)
             await asyncio.to_thread(
                 ship.verify_commit, root, facts.head, record["parent"], approved
@@ -546,6 +856,10 @@ async def show_card(
         keys = [ship.COMMIT]
     if preview and not preview.allows_push(facts.branch, policy(panel, mode)):
         keys = [k for k in keys if k != ship.COMMIT_PUSH]
+    if preview and any(_direct_route(k, preview, facts.branch) for k in keys):
+        if reason := _direct_problem(panel, state, preview, before=True):
+            keys = [k for k in keys if not _direct_route(k, preview, facts.branch)]
+            panel._add_system_message("Default branch publication blocked · " + reason)
     if existing:
         keys = [k for k in keys if k != ship.COMMIT]
     on_default = facts.branch == preview.default if preview else facts.on_default
@@ -600,6 +914,11 @@ async def show_card(
         )
         if hidden:
             lines.append("Excluded from this commit · " + ", ".join(hidden))
+            lines.extend(f"`{p}` — {published.reason(state.approved[p])}" for p in hidden)
+            if templates and not existing:
+                lines.append(
+                    "Choose **Inspect templates…** to include a validated template after local inspection."
+                )
         if included:
             lines.append("Templates included by you · " + ", ".join(included))
     if pr:
@@ -805,6 +1124,29 @@ class Plan:
     templates: tuple[str, ...] = ()
     preview: publication.Preview | None = None
     draft: bool = False
+
+
+def _direct_route(route, preview, branch):
+    return bool(
+        preview
+        and route == ship.COMMIT_PUSH
+        and (not preview.source_default or branch == preview.source_default)
+    )
+
+
+def _direct_problem(panel, state, preview, *, before=False):
+    local = policy(panel)
+    rules = repository_rules(panel, preview.target)[0] if preview.target else local
+    # A saved destination requirement remains in force even for a loop
+    # started with optional checks. Git-only checkouts use the loop setting.
+    return published.eligibility(
+        state,
+        "direct",
+        partial=rules.partial,
+        direct=local.direct,
+        preview=before,
+        require_checks=bool(preview.target and rules.local),
+    )
 
 
 def _notes(panel: "ChatPanel", state: LoopState, root, paths: list[str]) -> list[str]:
@@ -1071,6 +1413,50 @@ async def start(
         view = replace(facts, default=preview.default) if preview else facts
         steps = ship.steps(route, view, len(paths), branch, pr)
         notes = [] if existing else _notes(panel, state, op.root, paths)
+        if route != ship.COMMIT:
+            from polyglot_ai.core.review.loop import patch_status
+
+            coverage, limited = patch_status(state)
+            if limited:
+                notes.append("Coverage gaps · " + coverage)
+            if _direct_route(route, preview, facts.branch):
+                if reason := _direct_problem(panel, state, preview, before=True):
+                    panel._add_system_message("Default branch publication blocked · " + reason)
+                    return False
+            elif problem := published.blocker(state.shipped):
+                notes.append("Outstanding verification · " + problem)
+        hidden = sorted(set(state.approved) - set(paths))
+        if hidden:
+            advisories = []
+            try:
+                missing = await asyncio.to_thread(
+                    published.references,
+                    op.root,
+                    hidden,
+                    facts.head if existing else None,
+                    advisories=advisories,
+                )
+            except published.AmbiguousShell as error:
+                notes.append(str(error))
+            except (ship.ShipError, OSError, subprocess.SubprocessError):
+                notes.append("Setup references could not be checked.")
+            else:
+                if advisories:
+                    notes.append(
+                        "Documentation only · Confirm whether these templates are needed: "
+                        + ", ".join(advisories)
+                    )
+                if missing:
+                    notes.append(
+                        "Missing setup inputs may break a fresh checkout: "
+                        + ", ".join(missing)
+                        + (
+                            ". Cancel and choose Inspect templates… to include a validated file."
+                            if not existing
+                            else ". Review the missing files before publishing."
+                        )
+                    )
+            op.check()
         if existing:
             steps = (
                 [f"Create {branch} at commit {facts.head[:12]}.", *steps[2:]]
@@ -1124,6 +1510,7 @@ async def start(
                     )
                     + "\n".join(preview.commits)
                 )
+        evidence = published.evidence_key(state)
         plan = await confirm(
             panel,
             route,
@@ -1139,6 +1526,9 @@ async def start(
             unknown_request=bool(route == ship.COMMIT_PUSH and preview and preview.unknown),
         )
         if plan is None or not _current(panel, state, op.conversation):
+            return False
+        if evidence != published.evidence_key(state):
+            panel._add_system_message("Verification changed. Review the publication preview again.")
             return False
         if not existing and not plan.message:
             panel._add_system_message("**Not committed** · the commit message was empty.")
@@ -1257,7 +1647,14 @@ async def run(op: _Operation, route: str, pr, plan: Plan, *, existing=False) -> 
             state.shipped.update(route=route, branch=branch)
         await op.checkout(branch, sha, local_only=local_only)
         await asyncio.to_thread(ship.verify_commit, root, sha, state.shipped["parent"], approved)
+        state.shipped.update(
+            await asyncio.to_thread(
+                published.inspect_commit, root, sha, published.excluded_paths(state)
+            )
+        )
         op.check()
+        if problem := published.blocker(state.shipped):
+            panel._add_system_message("**Merge blocked** · " + problem)
         if not existing:
             panel._add_system_message(
                 f"**Committed** · `{sha[:7]}` on `{branch}`: {plan.message.splitlines()[0]}"
@@ -1273,6 +1670,9 @@ async def run(op: _Operation, route: str, pr, plan: Plan, *, existing=False) -> 
                 state.shipped.update(review_head=sha, review_base=base, earlier_commits=count)
             await op.verify_request(plan, route, branch)
             current = await op.checkout(branch, sha)
+            if _direct_route(route, plan.preview, branch):
+                if reason := _direct_problem(panel, state, plan.preview):
+                    raise ship.ShipError("Default branch publication blocked · " + reason)
             await asyncio.to_thread(
                 ship.push,
                 root,
@@ -1284,16 +1684,19 @@ async def run(op: _Operation, route: str, pr, plan: Plan, *, existing=False) -> 
                 expected=current,
             )
             state.shipped["pushed"] = True
-            if route in (ship.COMMIT_PR, ship.BRANCH_PR) and plan.preview.target:
+            if plan.preview.target:
                 state.shipped.update(
-                    pending_request=True,
-                    request_mode=plan.preview.mode,
-                    draft_request=plan.draft,
                     request_repo=plan.preview.target,
-                    request_actor=plan.preview.account,
-                    manual_request=plan.preview.manual,
                     request_provider="gitlab" if plan.preview.lab else "github",
                 )
+                if route in (ship.COMMIT_PR, ship.BRANCH_PR):
+                    state.shipped.update(
+                        pending_request=True,
+                        request_mode=plan.preview.mode,
+                        draft_request=plan.draft,
+                        request_actor=plan.preview.account,
+                        manual_request=plan.preview.manual,
+                    )
             if op.upstream:
                 state.shipped["upstream_id"] = op.upstream.target_id
             elif plan.preview.fork and not facts.fork:
@@ -1374,6 +1777,8 @@ async def run(op: _Operation, route: str, pr, plan: Plan, *, existing=False) -> 
                 _protected_recovery(op, plan, sha, current)
             if route == ship.COMMIT and facts.remote:
                 offer(panel, state)
+            else:
+                _verification_actions(panel, state)
 
 
 def _protected_recovery(op, plan, sha, confirmed_checkout=None):
@@ -1481,6 +1886,10 @@ async def _open_pr(op, branch: str, plan: Plan, *, guard=None) -> None:
 
 
 def _offer_release(op, facts, doc):
+    op.panel._release_offer = (op, facts, doc, None)
+    if problem := published.eligibility(op.state, "release"):
+        op.panel._add_system_message("Release blocked · " + problem)
+        return
     from polyglot_ai.ui.panels.chat_review_loop import _add_actions
 
     panel, state = op.panel, op.state
@@ -1489,7 +1898,10 @@ def _offer_release(op, facts, doc):
         f"{_names(panel, state).get(state.builder_id, 'the builder')} to follow it in Agent "
         "mode. The loop doesn't review the release steps."
     )
-    _add_actions(panel, [("Release…", lambda: release(panel, state, facts, doc, op.conversation))])
+    button = _add_actions(
+        panel, [("Release…", lambda: release(panel, state, facts, doc, op.conversation))]
+    )[0]
+    panel._release_offer = (op, facts, doc, button)
 
 
 def release(panel, state, facts, doc, conversation) -> bool:
@@ -1502,14 +1914,20 @@ def release(panel, state, facts, doc, conversation) -> bool:
         or state.shipped.get("commit") != facts.head
     ):
         return False
+    if problem := published.eligibility(state, "release"):
+        if _current(panel, state, conversation):
+            panel._add_system_message("Release blocked · " + problem)
+        return False
     op = _reserve(panel, state, facts, conversation)
     if not op:
         return False
-    safe_task(_release_checked(op, doc), name="review_loop_check_release")
+    safe_task(
+        _release_checked(op, doc, published.evidence_key(state)), name="review_loop_check_release"
+    )
     return True
 
 
-async def _release_checked(op, doc):
+async def _release_checked(op, doc, evidence):
     from polyglot_ai.core.ai.models import Message
     from polyglot_ai.core.async_utils import safe_task
 
@@ -1528,10 +1946,28 @@ async def _release_checked(op, doc):
             if latest:
                 _offer_release(op, current, latest)
             return
+        await asyncio.to_thread(ship.verify_release_checkout, op.root, doc[0])
+        await op.checkout(state.shipped["branch"], state.shipped["commit"])
+        if evidence != published.evidence_key(state):
+            raise ship.ShipError("Verification changed. Confirm the release again.")
+        if problem := published.eligibility(state, "release"):
+            raise ship.ShipError("Release blocked · " + problem)
         doc = doc[0]
     except (ship.ShipError, OSError, subprocess.SubprocessError) as error:
         if _current(panel, state, op.conversation):
             panel._add_system_message(f"Release stopped. {error}")
+            bound = getattr(panel, "_release_offer", None)
+            if (
+                bound
+                and bound[0].state is state
+                and bound[2] == doc
+                and bound[3]
+                and not published.eligibility(state, "release")
+            ):
+                from PyQt6 import sip
+
+                if not sip.isdeleted(bound[3]):
+                    bound[3].setEnabled(True)
         return
     finally:
         _unlock(panel)
@@ -2119,6 +2555,11 @@ def _readiness_lines(card, current, proposed, status):
         and not card.review.evidence_problems()
     ):
         lines.append("Partial AI coverage requires confirmation.")
+    if getattr(card, "state", None) and proposed.partial:
+        from polyglot_ai.core.review.loop import patch_status, valid_manifest
+
+        if valid_manifest(card.state) and patch_status(card.state)[1]:
+            lines.append("Partial AI coverage requires confirmation.")
     return lines
 
 
@@ -2175,6 +2616,7 @@ def edit_policy(panel, *, target="", card=None, _draft=None):
         trust = box.addButton("Trust for this session", QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(cancel)
+        style_actions(box, trust)
         box.exec()
         if box.clickedButton() is not trust or not current():
             return False
@@ -2208,6 +2650,7 @@ def edit_policy(panel, *, target="", card=None, _draft=None):
         actions = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        style_actions(actions, actions.button(QDialogButtonBox.StandardButton.Save))
         actions.button(QDialogButtonBox.StandardButton.Save).setEnabled(False)
         actions.rejected.connect(dialog.reject)
         layout.addWidget(actions)
@@ -2861,6 +3304,7 @@ def edit_policy(panel, *, target="", card=None, _draft=None):
         | QDialogButtonBox.StandardButton.RestoreDefaults
     )
 
+    style_actions(actions, actions.button(QDialogButtonBox.StandardButton.Save))
     local_fields = {"direct", "include_body", "cleanup"}
 
     def remote_values():
@@ -3221,6 +3665,7 @@ def edit_policy(panel, *, target="", card=None, _draft=None):
         save_preferences(panel, changes, done=saved)
 
     dialog.finished.connect(dialog.deleteLater)
+    dialog.refresh_evidence = lambda: update(clear=False)
     dialog.open()
     publication_status = getattr(panel, "_publication_status", None)
     if (

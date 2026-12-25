@@ -51,7 +51,7 @@ from PyQt6.QtWidgets import (
 )
 
 from polyglot_ai.core.ai import model_resolver, tool_results
-from polyglot_ai.core.sandbox import SandboxBlocked, env_command
+from polyglot_ai.core.sandbox import env_command
 from polyglot_ai.core.review import loop_security as security
 from polyglot_ai.core.review import loop_verification as verification
 from polyglot_ai.core.review.loop import (
@@ -1383,6 +1383,8 @@ class ReviewLoop:
         self._registry = panel._tool_registry
         self.check_trees = {}
         self._reads = set()
+        self._read_digests = {}
+        self.reviewer_prefix = RequestPrefix()
         self.rejected = False
         self.checkout_error = ""
 
@@ -1426,7 +1428,6 @@ class ReviewLoop:
         command = check_command(call)
         if self.state.verification_only and call.function_name == "shell_exec" and not command:
             return "Blocked: verification only permits recognized checks."
-        self._count_read("builder", call.function_name, arguments)
         self.check_trees.pop(call.id, None)
         before = await self.tracker.snapshot() if command else None
         self.ensure_active()
@@ -1438,6 +1439,7 @@ class ReviewLoop:
         if call.function_name not in _REVIEW_TOOLS and chat_queue.pending(self.panel):
             return tool_results.DeferredTool()
         output = await self._registry.execute(call.function_name, arguments)
+        self._count_read("builder", call.function_name, arguments, output)
         self.ensure_active()
         if before and before == await self.tracker.snapshot():
             self.check_trees[call.id] = before
@@ -1453,6 +1455,9 @@ class ReviewLoop:
         state.phase_started = False
         state.pause_tree = ""
         state.base_tree = state.last_tree = state.pending_tree = state.audit_tree = ""
+        state.patch_coverage.clear()
+        state.patch_manifest.clear()
+        state.rename_sources.clear()
         state.files = ""
         return (
             Stop.CHANGED,
@@ -2412,8 +2417,11 @@ class ReviewLoop:
 
         budget = DIFF_CHARS if model_id.lower().startswith(("claude", "gpt-5", "gemini")) else 36000
         budget = max(1000, budget - len(impact) - 3 * estimate(review_request(state, "", "")))
+        from polyglot_ai.core.review.loop import valid_manifest
+
+        previous_coverage = state.patch_coverage if valid_manifest(state) else {}
         include_cumulative = state.round > 1 and changes.patches != cumulative.patches
-        limit = budget // 2 if include_cumulative else budget
+        limit = budget * 3 // 4 if include_cumulative else budget
         delta = changes.render(limit)
         request = review_request(state, delta, changes.summary()[:3000], impact)
         if cumulative.templates:
@@ -2435,11 +2443,20 @@ class ReviewLoop:
         if include_cumulative:
             request += (
                 "\nCheck the full result against the original request before approval. Use loop_changes with scope cumulative for omitted patches.\n<changes>\n"
-                + cumulative.render_remaining(changes, delta, budget - len(delta))
+                + cumulative.render_followup(
+                    changes,
+                    delta,
+                    budget - len(delta),
+                    coverage=previous_coverage,
+                    unresolved={
+                        f.file for f in state.ledger.values() if f.status in ("open", "disputed")
+                    },
+                )
                 + "\n</changes>"
             )
-        from polyglot_ai.core.review.loop_reviewer import ReviewRound
+        from polyglot_ai.core.review.loop_reviewer import ReviewRound, PatchDelivery
 
+        delivery = PatchDelivery(cumulative, changes, previous_coverage)
         result = ReviewRound(reply=None, text="")
         recorded = False
 
@@ -2457,6 +2474,10 @@ class ReviewLoop:
                 model_id,
                 reviewer_system_prompt(state.floor, depth, related_files=related),
                 request,
+                prefix=self.reviewer_prefix,
+                on_prompt=delivery.prompt,
+                request_missing=delivery.request_missing,
+                on_delivery=delivery.tool,
                 tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
                 execute=execute,
                 loop_changes=loop_changes,
@@ -2544,6 +2565,9 @@ class ReviewLoop:
             self.state.stop_detail = problem + " Retry the review to obtain evidence."
             return "done", Stop.FAILED
         state.answers_reviewed = len(state.answers)
+        state.patch_manifest = cumulative.fingerprints()
+        state.rename_sources = [f.old_path for f in cumulative.files if f.old_path]
+        state.patch_coverage = delivery.snapshot()
         outcome = decide_after_review(state)
         if outcome == ("done", Stop.FAILED):
             self.state.stop_detail = state.stop_detail
@@ -2563,6 +2587,9 @@ class ReviewLoop:
             "stop_detail",
             "requirements",
             "answers_reviewed",
+            "patch_coverage",
+            "patch_manifest",
+            "rename_sources",
             "evidence_verified",
             "checks",
         ):
@@ -2635,7 +2662,6 @@ class ReviewLoop:
         )
 
         async def execute(name, arguments):
-            self._count_read("reviewer", name, arguments)
             self.ensure_active()
             if name == "related_files":
                 return await asyncio.to_thread(
@@ -2654,7 +2680,9 @@ class ReviewLoop:
                     return "Error: blocked history path."
                 args["path"] = relative
                 arguments = json.dumps(args)
-            return await registry.execute(name, arguments)
+            output = await registry.execute(name, arguments)
+            self._count_read("reviewer", name, arguments, output)
+            return output
 
         return execute, related, indexer
 
@@ -2818,17 +2846,28 @@ class ReviewLoop:
 
     # ── Bookkeeping ──
 
-    def _count_read(self, reader, name, arguments):
+    def _count_read(self, reader, name, arguments, output=None):
         if name != "file_read":
             return
         try:
             args = json.loads(arguments) if isinstance(arguments, str) else arguments
-            key = _scope_hash([reader, args])  # each model has to read a file once
+            key = _scope_hash([reader, json.dumps(args, sort_keys=True)])
         except (ValueError, TypeError):
             return
         if key in self._reads:
             self.state.repeated_reads += 1
         self._reads.add(key)
+        if isinstance(output, str):
+            if tool_results.failed(output):
+                self._read_digests.pop(key, None)
+                return
+            digest = _scope_hash([output])
+            previous = self._read_digests.get(key)
+            if previous == digest:
+                self.state.identical_reads += 1
+            elif previous is not None:
+                self.state.changed_reads += 1
+            self._read_digests[key] = digest
 
     def record_notes(self, request, usage):
         self._record_requests(
@@ -3761,11 +3800,12 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
                 for entry in checks:
                     entry["passed"] = False
             continue
-        if isinstance(message.content, tool_results.DeferredTool):
-            continue  # No execution, so don't replace any earlier evidence.
         output = message.content if message.content is not None else ""
+        outcome = tool_results.command_outcome(output)
+        if outcome == "deferred":
+            continue  # No execution, so don't replace any earlier evidence.
         code = tool_results.exit_code(output)
-        failed = tool_results.failed(output) or (not output and code is None)
+        failed = outcome != "passed"
         # Store only redacted labels and fingerprints in the check report.
         # Deduplicate by their full values, never by the shortened display label.
         directory = str(json.loads(call.arguments).get("workdir") or ".")
@@ -3804,33 +3844,12 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
                 "exit": code if code is not None else "unknown" if failed else 0,
                 "passed": passed and (trees is None or call.id in trees),
                 "changed_files": not failed and trees is not None and call.id not in trees,
-                "sandbox_blocked": isinstance(output, SandboxBlocked),
-                "runner_missing": failed and _runner_missing(command, output),
+                "sandbox_blocked": outcome == "blocked",
+                "runner_missing": outcome == "start_error",
+                "start_error": outcome == "start_error",
             }
         )
     return combine_checks(checks)
-
-
-def _runner_missing(command: str, output: str) -> bool:
-    """Recognize a check that never ran, never errors inside a running suite."""
-    import shlex
-
-    args = shlex.split(command)
-    diagnostic = re.sub(r"\n\[exit code: -?\d+\]\s*$", "", output).strip()
-    if re.fullmatch(
-        r"Error executing command: (?:\[Errno 2\] )?No such file(?: or directory)?"
-        r"""(?:: ['"]""" + re.escape(args[0]) + r"""['"])?""",
-        diagnostic,
-    ):
-        return True
-    if len(args) >= 3 and args[1] == "-m":
-        return bool(
-            re.fullmatch(
-                r"(?:[^\n]*python[\d.]*: )?No module named " + re.escape(args[2]),
-                diagnostic,
-            )
-        )
-    return False
 
 
 def audit_card(state: LoopState, result) -> str:
@@ -4288,6 +4307,11 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
     names = {i: model_name(panel, i) for i in (state.builder_id, state.reviewer_id) if i}
     sections = []
     panel._add_system_message(report(state, names, sections=sections))
+    if state.converged:
+        panel._publication_report = (
+            state,
+            panel._message_layout.itemAt(panel._message_layout.count() - 1).widget(),
+        )
     for label, text in sections:
         _report_section(panel, label, text)
     actions = []
@@ -4425,7 +4449,7 @@ _SIDE_ACTIONS = (
 )
 
 
-def _add_actions(panel: "ChatPanel", actions) -> list[QPushButton]:
+def _add_actions(panel: "ChatPanel", actions, *, primary_label=None) -> list[QPushButton]:
     """A row of buttons under the report. The first is the next step, if it is one."""
     row = QWidget()
     row.setObjectName("reviewLoopActions")
@@ -4439,7 +4463,9 @@ def _add_actions(panel: "ChatPanel", actions) -> list[QPushButton]:
         button = QPushButton(label)
         button.setObjectName("reviewLoopAction")
         button.setCursor(Qt.CursorShape.PointingHandCursor)
-        primary = index == 0 and label not in _SIDE_ACTIONS
+        primary = (
+            label == primary_label if primary_label else index == 0
+        ) and label not in _SIDE_ACTIONS
         button.setStyleSheet(f"""
             QPushButton {{
                 font-size: {tc.FONT_MD}px; padding: 5px 14px;

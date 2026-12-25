@@ -6,7 +6,7 @@ import pytest
 @pytest.mark.asyncio
 async def test_schema_created(db):
     row = await db.fetchone("SELECT MAX(version) as v FROM schema_version")
-    assert row["v"] == 11
+    assert row["v"] == 21
 
 
 @pytest.mark.asyncio
@@ -166,13 +166,14 @@ async def test_v7_upgrade_preserves_messages_and_only_unambiguous_notes(tmp_path
 @pytest.mark.asyncio
 async def test_tool_status_survives_storage_and_fork_without_guessing_from_text(db):
     from polyglot_ai.core.ai.tool_results import DeferredTool, ToolContent, ToolFailure, exit_code
-    from polyglot_ai.core.sandbox import SandboxBlocked
+    from polyglot_ai.core.sandbox import CommandStartError, SandboxBlocked
 
     conv = await db.create_conversation("Check", "m")
     outputs = [
         ToolContent("Error handling tests"),
         ToolFailure("", 7),
         SandboxBlocked("Denied", 1),
+        CommandStartError("Missing executable", 1),
         DeferredTool(),
         "Command blocked: ordinary text",
     ]
@@ -183,4 +184,164 @@ async def test_tool_status_survives_storage_and_fork_without_guessing_from_text(
         restored = [m["content"] for m in await db.get_messages(key)]
         assert restored == outputs
         assert list(map(type, restored)) == list(map(type, outputs))
-        assert list(map(exit_code, restored)) == [0, 7, 1, None, None]
+        assert list(map(exit_code, restored)) == [0, 7, 1, 1, None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    ["https://github.com/me/app/pull/2", "https://gitlab.com/me/group/app/-/merge_requests/2"],
+)
+async def test_publication_problem_survives_chat_and_database_restart(tmp_path, url):
+    import json
+    from polyglot_ai.core.database import Database
+
+    db = Database(tmp_path / "loop.db")
+    await db.init()
+    failure = {"pr": url, "commit": "abc", "install_sha": "abc", "install_result": "failed"}
+    try:
+        conv = await db.create_conversation("loop", "model")
+        await db.set_review_loop(conv, json.dumps({"shipped": failure}))
+        await db.set_review_loop(conv, "{}")
+    finally:
+        await db.close()
+    await db.init()
+    try:
+        assert "failed" in await db.publication_problem(url + "/", "abc")
+        assert not await db.publication_problem(url, "def")
+        assert not await db.publication_problem(url.replace("/me/", "/other/"), "abc")
+        assert not await db.publication_problem(url[:-1] + "3", "abc")
+        other = await db.create_conversation("new", "model")
+        success = json.dumps({"shipped": dict(failure, install_result="passed")})
+        await db.set_review_loop(other, success)
+        assert await db.publication_problem(url, "abc")
+        await db.set_review_loop(conv, success)
+        assert not await db.publication_problem(url, "abc")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_indexes_existing_publication_problems(db):
+    import json
+
+    url = "https://github.com/me/app/pull/12"
+    conv = await db.create_conversation("loop", "model")
+    record = dict(
+        pr=url,
+        commit="aaa",
+        snapshot_sha="aaa",
+        setup_check="checked",
+        missing_inputs=".env.example",
+    )
+    await db.execute(
+        "INSERT INTO review_loops(conversation_id,state) VALUES (?,?)",
+        (conv, json.dumps({"shipped": record})),
+    )
+    await db.execute("DROP TABLE publication_blockers")
+    await db.execute("DELETE FROM schema_version WHERE version>=12")
+    await db._run_migrations()
+    assert ".env.example" in await db.publication_problem(url, "aaa")
+
+
+@pytest.mark.asyncio
+async def test_upgrade_blocks_uninspected_exclusions(db):
+    import json
+
+    url = "https://github.com/me/app/pull/12"
+    conv = await db.create_conversation("legacy", "model")
+    record = dict(pr=url, commit="aaa", excluded=1)
+    await db.execute(
+        "INSERT INTO review_loops(conversation_id,state) VALUES (?,?)",
+        (conv, json.dumps({"shipped": record})),
+    )
+    await db.execute("DELETE FROM schema_version WHERE version>=13")
+    await db._run_migrations()
+    assert "pending" in await db.publication_problem(url, "aaa")
+    record.update(snapshot_sha="aaa", setup_check="incomplete")
+    await db.set_review_loop(conv, json.dumps({"shipped": record}))
+    assert "incomplete" in await db.publication_problem(url, "aaa")
+    from polyglot_ai.core.review import published
+
+    record.update(setup_check="checked", setup_advisory="", setup_scan=2)
+    await db.set_review_loop(conv, json.dumps({"shipped": record}))
+    assert "pending" in await db.publication_problem(url, "aaa")
+    record.update(setup_scan=published.SETUP_SCAN)
+    await db.set_review_loop(conv, json.dumps({"shipped": record}))
+    assert not await db.publication_problem(url, "aaa")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,host,suffix",
+    [("github", "github.com", "pull/7"), ("gitlab", "gitlab.com", "-/merge_requests/7")],
+)
+@pytest.mark.parametrize("fork", [False, True])
+async def test_pending_publication_matches_verified_source_and_recovers_replaced_loop(
+    db, provider, host, suffix, fork
+):
+    from types import SimpleNamespace as NS
+    import json
+    from polyglot_ai.core.review import published
+
+    target = host + "/org/app"
+    source = host + "/alice/app" if fork else target
+    url = "https://" + target + "/" + suffix
+    head = "a" * 40
+    status = NS(url=url, head=head, source="topic", source_repo=source)
+    origin = await db.create_conversation("original", "m")
+    record = dict(
+        commit=head,
+        pushed=True,
+        request_repo=target,
+        source=source,
+        branch="topic",
+        fork=fork,
+        request_provider=provider,
+        snapshot_sha=head,
+        setup_check="checked",
+    )
+    published.record_check(record, head, "setup", "failed")
+    await db.set_review_loop(origin, json.dumps(dict(project_key="project", shipped=record)))
+    assert "failed" in await db.publication_problem(url, head, status)
+    assert not await db.publication_problem(url, "b" * 40, status)
+    status.source_repo = host + "/bob/app"
+    assert not await db.publication_problem(url, head, status)
+    status.source_repo = ""
+    assert "unverified" in await db.publication_problem(url, head, status)
+    status.source_repo = source
+    status.source = "Topic"
+    assert not await db.publication_problem(url, head, status)
+    status.source = "topic"
+    assert not await db.orphan_checks(url, head, "project", status)
+    await db.set_review_loop(origin, json.dumps(dict(shipped=dict(pr=url, commit="b" * 40))))
+    assert await db.orphan_checks(url, head, "project", status)
+    await db.resolve_orphan_check(url, head, "project", published.command_key("setup"), status)
+    assert not await db.publication_problem(url, head, status)
+    assert "bbbb" in await db.get_review_loop(origin)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scan,upgrade", [(5, 15), (6, 16), (7, 17), (8, 18), (9, 19), (10, 20), (11, 21)]
+)
+async def test_setup_scan_upgrade_reindexes_old_success_before_chat_reopens(db, scan, upgrade):
+    import json
+    from polyglot_ai.core.review import published
+
+    url = "https://github.com/me/app/pull/24"
+    conv = await db.create_conversation("review", "model")
+    record = dict(
+        commit="aaa", snapshot_sha="aaa", excluded=1, setup_check="checked", setup_scan=scan, pr=url
+    )
+    await db.execute(
+        "INSERT INTO review_loops(conversation_id,state) VALUES (?,?)",
+        (conv, json.dumps({"shipped": record})),
+    )
+    await db.execute("DELETE FROM schema_version WHERE version >= ?", (upgrade,))
+    assert not await db.publication_problem(url, "aaa")
+    await db._run_migrations()
+    assert "pending" in await db.publication_problem(url, "aaa")
+    record.update(setup_scan=published.SETUP_SCAN)
+    await db.set_review_loop(conv, json.dumps({"shipped": record}))
+    assert not await db.publication_problem(url, "aaa")

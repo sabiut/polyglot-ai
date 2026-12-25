@@ -208,6 +208,8 @@ class Changes:
     patches: dict[str, str] = field(default_factory=dict)
     # Local summaries and keyed identities, never file contents.
     templates: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # Private keyed identities for changes that cannot be reviewed as text.
+    non_text: dict[str, str] = field(default_factory=dict)
 
     @property
     def empty(self) -> bool:
@@ -256,7 +258,14 @@ class Changes:
             )
         return (header + "\n".join(shown) + note)[:max_chars]
 
-    def render_remaining(self, recent: Changes, delivered: str, budget: int) -> str:
+    def render_remaining(
+        self,
+        recent: Changes,
+        delivered: str,
+        budget: int,
+        *,
+        empty="(All cumulative patches already shown above.)",
+    ) -> str:
         """Don't send identical patches twice. Keep omitted and differing versions."""
         remaining = Changes()
         for change in self.files:
@@ -266,7 +275,48 @@ class Changes:
             remaining.files.append(change)
             if patch:
                 remaining.patches[change.path] = patch
-        return remaining.render(budget) or "(All cumulative patches already shown above.)"
+        return remaining.render(budget) or empty
+
+    def fingerprints(self):
+        return {
+            path: self.non_text.get(path)
+            or hashlib.sha256(patch.encode("utf-8", "surrogatepass")).hexdigest()
+            for path, patch in self.patches.items()
+            if patch
+        }
+
+    def render_followup(self, recent, delivered, budget, *, unresolved=(), coverage=None):
+        """Prioritize changed paths and keep older patches available on demand."""
+        if budget <= 0:
+            return ""
+        # Local summaries and withholding notices do not imply delivery.
+        needed = recent.paths.union(unresolved, self.non_text)
+        covered = coverage or {}
+        needed.update(
+            self.paths
+            - {path for path, digest in self.fingerprints().items() if covered.get(path) == digest}
+        )
+        unchanged = sorted(self.paths - needed)
+        if not unchanged:
+            return self.render_remaining(recent, delivered, budget)
+        note = (
+            "Previously delivered, unchanged this round. Read with loop_changes "
+            "scope cumulative as needed: " + ", ".join(unchanged)
+        )
+        limit = min(2000, budget // 3)
+        if len(note) > limit:
+            note = (
+                "Partial list. Request loop_changes without a path for the cumulative list. " + note
+            )[:limit]
+        relevant = Changes(
+            [f for f in self.files if f.path in needed],
+            {p: patch for p, patch in self.patches.items() if p in needed},
+        )
+        return (
+            note
+            + "\n"
+            + relevant.render_remaining(recent, delivered, budget - len(note) - 1, empty="")
+        )[:budget]
 
     def for_path(self, path: str) -> str | None:
         path = (path or "").strip().removeprefix("./")
@@ -781,6 +831,22 @@ class ChangeTracker:
                         for line in diff
                     )
                     or f"[{status}, no visible text diff]"
+                )
+            # A placeholder or local summary is never evidence of reading the bytes.
+            entries = [before.get(source) if source else left, right]
+            kinds = {entry[1] for entry in entries if entry}
+            if kinds - {"text"}:
+                if name in result.templates and env_template.clean(result.templates[name][1]):
+                    category = "local"
+                elif "unreadable" in kinds:
+                    category = "unreadable"
+                elif "binary or large" in kinds:
+                    category = "binary"
+                else:
+                    category = "withheld"
+                identity = json.dumps([name, source, entries], separators=(",", ":")).encode()
+                result.non_text[name] = (
+                    category + ":" + hmac.new(self._key, identity, "sha256").hexdigest()
                 )
             result.patches[name] = patch
         return result

@@ -165,6 +165,8 @@ def _outcome(name: str, result: str | None) -> str:
     if not isinstance(result, str):
         return "unknown"
     status, _code = tool_results.stored_status(result)
+    if status == "start_error":
+        return "failed"
     if status:
         return "succeeded" if status == "success" else status
     # Older conversations, and tools that only write a message.

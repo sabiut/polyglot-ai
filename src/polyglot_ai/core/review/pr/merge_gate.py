@@ -43,6 +43,7 @@ class Status:
     approved_by: tuple[str, ...] = ()
     current_by: tuple[str, ...] = ()
     squash_setting: bool | None = None
+    source_repo: str = ""
 
     def method_description(self, method):
         if method != "project default":
@@ -75,6 +76,7 @@ _QUERY = """query($owner:String!, $name:String!, $number:Int!){
  reviewRequests(first:100){nodes{requestedReviewer{... on User{login} ... on Team{slug}}} pageInfo{hasNextPage}}
  timelineItems(last:10,itemTypes:[REVIEW_DISMISSED_EVENT]){nodes{... on ReviewDismissedEvent{dismissalMessage review{author{login}}}}}
  latestReviews:latestOpinionatedReviews(first:100,writersOnly:true){pageInfo{hasNextPage endCursor} nodes{state commit{oid} author{login __typename}}}
+ headRepository{nameWithOwner}
  id url state isDraft headRefOid baseRefOid headRefName baseRefName mergeable mergeStateStatus
  reviewDecision viewerCanEnableAutoMerge autoMergeRequest{enabledAt}
  reviewThreads(first:100){nodes{isResolved} pageInfo{hasNextPage}}
@@ -255,6 +257,11 @@ def _github(url, link, token):
         tuple(reasons),
         pr["autoMergeRequest"] is not None,
         waiting and pr["viewerCanEnableAutoMerge"] is True,
+        source_repo=(
+            host + "/" + path
+            if (path := (pr.get("headRepository") or {}).get("nameWithOwner"))
+            else ""
+        ),
         approvals=len(approvals),
         approved_by=tuple(sorted(approvals)),
         current_by=tuple(sorted(current)),
@@ -389,6 +396,17 @@ def _gitlab(url, link, token):
         "default_on": ("project default", "squash", "preserve commits"),
         "default_off": ("project default", "squash", "preserve commits"),
     }.get(project["squash_option"], ())
+    source_repo = ""
+    source_id = mr.get("source_project_id")
+    if source_id and source_id == project["id"]:
+        source_repo = f"{host}/{owner}/{name}"
+    elif type(source_id) is int and source_id > 0:
+        try:
+            source_project = get(f"projects/{source_id}")
+            if source_project.get("id") == source_id and source_project.get("path_with_namespace"):
+                source_repo = host + "/" + source_project["path_with_namespace"]
+        except GitHubError:
+            pass
     reviewers, names = reviewer_list(mr)
     people = _approvers(mr, approvals, get)
     return Status(
@@ -414,6 +432,7 @@ def _gitlab(url, link, token):
         author=(mr.get("author") or {}).get("username", ""),
         draft=mr["draft"],
         title=mr.get("title", ""),
+        source_repo=source_repo,
         reviewer_ids=reviewers,
         reviewer_names=names,
         details=(
@@ -519,7 +538,11 @@ def submit(snapshot: Status, method: str, *, auto=False):
 
 
 def reviewer_names(text, author):
-    names = tuple(dict.fromkeys(part.strip().removeprefix("@") for part in text.split(",")))
+    unique = {}
+    for part in text.split(","):
+        name = part.strip().removeprefix("@")
+        unique.setdefault(name.casefold(), name)
+    names = tuple(unique.values())
     if not 1 <= len(names) <= 15 or any(
         not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", n)
         or n.casefold() == author.casefold()
@@ -573,8 +596,8 @@ def manage(snapshot, names=()):
                     token=token,
                 )
             )
-            if result["head"]["sha"] == snapshot.head and set(names) <= {
-                r["login"] for r in result["requested_reviewers"]
+            if result["head"]["sha"] == snapshot.head and {n.casefold() for n in names} <= {
+                r["login"].casefold() for r in result["requested_reviewers"]
             }:
                 return
         elif gh:

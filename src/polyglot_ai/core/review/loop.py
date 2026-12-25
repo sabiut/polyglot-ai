@@ -398,7 +398,12 @@ class LoopState:
     verification_plan: list[str] = field(default_factory=list)
     verification_only: bool = False
     evidence_verified: bool = False
+    patch_coverage: dict[str, str] = field(default_factory=dict)
+    patch_manifest: dict[str, str] = field(default_factory=dict)
+    rename_sources: list[str] = field(default_factory=list)
     repeated_reads: int = 0
+    identical_reads: int = 0
+    changed_reads: int = 0
     #: The last security check: tree, files, unscanned, scan_error, areas,
     #: needed, reviewed. Empty before one, or when it is turned off.
     security: dict = field(default_factory=dict)
@@ -734,7 +739,12 @@ class LoopState:
             "verification_plan",
             "verification_only",
             "evidence_verified",
+            "patch_coverage",
+            "patch_manifest",
+            "rename_sources",
             "repeated_reads",
+            "identical_reads",
+            "changed_reads",
             "security",
         ):
             if name in data:
@@ -743,12 +753,9 @@ class LoopState:
             raise ValueError("A saved review loop has a damaged checklist.")
         if any(not -1 <= image["answer"] < len(state.answers) for image in state.images):
             raise ValueError("A saved review loop has invalid images.")
-        # Some older builds inferred "never ran" from an untrusted output line.
-        # Only a verified historical refusal can restore that classification.
+        # Legacy runner_missing flags came from printed diagnostics alone.
         for check in state.checks:
-            if "sandbox_blocked" not in check and check.get("output", "").lstrip().startswith(
-                "Command blocked:"
-            ):
+            if check.get("runner_missing") and not check.get("start_error"):
                 check["runner_missing"] = False
         # Older reports saved the reviewer's empty-diff placeholder as a file list.
         if state.files == "(no changes)":
@@ -839,6 +846,7 @@ def _valid_check(item):
             for k in (
                 "passed",
                 "runner_missing",
+                "start_error",
                 "changed_files",
                 "earlier",
                 "empty_suite",
@@ -974,8 +982,19 @@ def _checked(name: str, value, default):
         "deferred_blockers",
         "deferred_rulings",
         "template_checks",
+        "rename_sources",
     ):
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return value
+    elif name in ("patch_coverage", "patch_manifest"):
+        if isinstance(value, dict) and all(
+            isinstance(path, str)
+            and isinstance(digest, str)
+            and re.fullmatch(
+                r"omitted|(?:(?:partial|binary|unreadable|withheld|local):)?[a-f0-9]{64}", digest
+            )
+            for path, digest in value.items()
+        ):
             return value
     elif name == "approved":
         if isinstance(value, dict) and all(
@@ -1017,7 +1036,9 @@ def _checked(name: str, value, default):
         if isinstance(value, bool):
             return value
     elif isinstance(default, int):
-        if type(value) is int and (name != "repeated_reads" or value >= 0):
+        if type(value) is int and (
+            name not in ("repeated_reads", "identical_reads", "changed_reads") or value >= 0
+        ):
             return value
     elif isinstance(default, str):
         if isinstance(value, str):
@@ -2774,6 +2795,72 @@ def publication_gap(record, base=None):
     return ""
 
 
+def _legacy_placeholder(path, digest):
+    # Older snapshots hashed the literal notice as though it were a text patch.
+    return any(
+        hashlib.sha256(
+            f"diff --git a/{path} b/{path}\n[Contents withheld: {reason}]".encode(
+                "utf-8", "surrogatepass"
+            )
+        ).hexdigest()
+        == digest
+        for reason in ("binary or large", "withheld", "unreadable", "not a file", "template")
+    )
+
+
+def valid_manifest(state):
+    """Compare the independent cumulative diff with the verdict and commit scope."""
+    manifest = getattr(state, "patch_manifest", {})
+    coverage = getattr(state, "patch_coverage", {})
+    approved = getattr(state, "approved", {})
+    sources = set(getattr(state, "rename_sources", ()))
+    if not manifest or manifest.keys() != coverage.keys() or sources.intersection(manifest):
+        return False
+    if approved and (
+        set(manifest) | sources != set(approved) or any(approved[s] is not None for s in sources)
+    ):
+        return False
+    return all(
+        (
+            coverage[p] == digest
+            if re.fullmatch(r"(?:binary|unreadable|withheld|local):[a-f0-9]{64}", digest)
+            else re.fullmatch("[a-f0-9]{64}", digest)
+            and not _legacy_placeholder(p, digest)
+            and coverage[p] in (digest, "partial:" + digest, "omitted")
+        )
+        for p, digest in manifest.items()
+    )
+
+
+def patch_status(state):
+    """Describe delivery of cumulative patches, separate from the model verdict."""
+    coverage = getattr(state, "patch_coverage", {})
+    manifest = getattr(state, "patch_manifest", {})
+    approved = getattr(state, "approved", {})
+    if not manifest and not coverage and not approved:
+        return "", False
+    if not valid_manifest(state):
+        return "Unknown · review the full request", True
+    partial = sum(v.startswith("partial:") for v in coverage.values())
+    omitted = sum(v == "omitted" for v in coverage.values())
+    total = len(coverage)
+    counts = {
+        kind: sum(v.startswith(kind + ":") for v in coverage.values())
+        for kind in ("binary", "unreadable", "withheld", "local")
+    }
+    complete = total - partial - omitted - sum(counts.values())
+    detail = f"{complete}/{total} complete · {partial} partial · {omitted} omitted"
+    for kind, label in (
+        ("binary", "binary or oversized"),
+        ("unreadable", "unreadable"),
+        ("withheld", "withheld"),
+        ("local", "locally validated templates"),
+    ):
+        if counts[kind]:
+            detail += f" · {counts[kind]} {label}"
+    return detail, complete + counts["local"] != total
+
+
 def approval_checks(state, *, require_checks=True):
     """Named checks shared by the loop report, policy preview and merge gate."""
     checks = [
@@ -2812,6 +2899,10 @@ def report(
         title = "Approved by " + (names.get(state.reviewer_id) or "the reviewer")
     if state.converged and state.scoped_approval:
         title = "Approved for selected scope"
+    from . import published
+
+    if state.converged and published.blocker(state.shipped):
+        title += " · merge blocked"
     if state.paused_for_checks:
         title = CHECKS_LEFT_TEXT
     lines = [
@@ -2863,6 +2954,13 @@ def report(
             or verification.runtime_unconfirmed(state)
         )
         lines.append(verification.summary(state, show_count=show_count))
+        if state.shipped.get("commit"):
+            lines.append(
+                "Verification scope · Local workspace before commit. "
+                "Clean-copy results are recorded separately."
+            )
+            if not state.round or state.verification_only:
+                lines.append(published.summary(state.shipped))
         if state.round and not state.verification_only:
             security_status = security_summary(state)
             assessment = (
@@ -2919,22 +3017,45 @@ def report(
                     )
                 )
             remote = "Pushed" if state.shipped.get("pushed") else "Not pushed"
-            if state.shipped.get("excluded"):
-                remote += f" · {state.shipped['excluded']} reviewed paths left out"
+            excluded = published.excluded_paths(state)
+            count = state.shipped.get("excluded", len(excluded))
+            if type(count) is not int or not 0 <= count <= len(state.approved):
+                count = len(excluded)
+            if state.shipped.get("commit") and count:
+                local += f" · {len(state.approved) - count}/{len(state.approved)} reviewed paths included"
+                local += f" · {count} reviewed path{'s' if count != 1 else ''} left out"
                 readiness = "Manual review needed"
+            if excluded and count:
+                details = [
+                    f"- `{name}` — {published.reason(state.approved[name])}" for name in excluded
+                ]
+                lines.append("Excluded files\n\n" + "\n".join(details))
             if state.shipped.get("pr") and (
                 gap := publication_gap(state.shipped, state.shipped.get("checked_base"))
             ):
                 readiness = f"Manual review needed · {gap} · review the full request"
+            coverage, limited = patch_status(state)
+            if limited and state.converged:
+                readiness = (
+                    "Manual review needed · partial coverage · " + readiness
+                    if valid_manifest(state)
+                    else "Full review required · unknown patch coverage · " + readiness
+                )
+            if problem := published.blocker(state.shipped):
+                readiness = (
+                    "Blocked · "
+                    + problem
+                    + (" · " + readiness if "review the full request" in readiness else "")
+                )
             if state.shipped.get("merged"):
                 readiness = "Merged"
             elif state.shipped.get("remote_state") == "changed":
                 readiness = "Head changed · review again"
             elif state.shipped.get("remote_state") == "closed":
                 readiness = "Closed without merging"
-            elif state.shipped.get("auto_merge"):
+            elif not problem and state.shipped.get("auto_merge"):
                 readiness = "Auto-merge requested · check live status"
-            elif state.shipped.get("pushed") and not state.shipped.get("pr"):
+            elif not problem and state.shipped.get("pushed") and not state.shipped.get("pr"):
                 readiness = "No linked request"
             remote_ci = "No linked request"
             if state.shipped.get("pr") and state.shipped.get("pushed"):
@@ -2942,7 +3063,16 @@ def report(
                 if state.shipped.get("checked_at"):
                     remote_ci += f" · last checked {state.shipped['checked_at']}"
             lines.append(
-                f"Security verification · {security_status}  \n"
+                "**Publication readiness**\n\n"
+                + (f"Patch coverage · {coverage}  \n" if coverage else "")
+                + (published.summary(state.shipped) + "  \n" if state.shipped.get("commit") else "")
+                + (
+                    f"Environment templates · {len(state.template_checks)} inspected · see details below  \n"
+                    if state.template_checks
+                    else ""
+                )
+                + f"Local verification · {'Passed' if state.checks_ok() else 'Not confirmed'}  \n"
+                + f"Security verification · {security_status}  \n"
                 f"Secret scan · {scan}  \nSecurity review · {review}  \n"
                 f"Independent review · {assessment}  \n"
                 f"Local commit · {local}  \nRemote branch · {remote}  \n"
@@ -3058,7 +3188,8 @@ def report(
     elif state.files is None:
         lines.append("File changes could not be verified.")
     elif state.files:
-        lines.append(f"Changes {scope}\n\n```\n" + state.files + "\n```")
+        heading = "Reviewed changes" if state.shipped.get("commit") else f"Changes {scope}"
+        lines.append(f"{heading}\n\n```\n" + state.files + "\n```")
     elif state.config.from_commit:
         lines.append("No changes since the last commit.")
     elif state.round:

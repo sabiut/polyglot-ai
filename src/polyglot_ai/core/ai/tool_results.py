@@ -82,10 +82,12 @@ def failed(result: str) -> bool:
 
 def stored_status(result: str | None) -> tuple[str | None, int | None]:
     """Keep legacy text unclassified. Never infer a sandbox refusal from output."""
-    from polyglot_ai.core.sandbox import SandboxBlocked
+    from polyglot_ai.core.sandbox import CommandStartError, SandboxBlocked
 
     if isinstance(result, DeferredTool):
         return "deferred", None
+    if isinstance(result, CommandStartError):
+        return "start_error", result.exit_code
     if isinstance(result, SandboxBlocked):
         return "blocked", result.exit_code
     if isinstance(result, ToolFailure):
@@ -96,9 +98,30 @@ def stored_status(result: str | None) -> tuple[str | None, int | None]:
 
 
 def restore(text: str, status: str, code: int | None) -> str:
-    from polyglot_ai.core.sandbox import SandboxBlocked
+    from polyglot_ai.core.sandbox import CommandStartError, SandboxBlocked
 
     if status == "success":
         return ToolContent(text)
-    kind = {"failed": ToolFailure, "blocked": SandboxBlocked, "deferred": DeferredTool}.get(status)
+    kind = {
+        "start_error": CommandStartError,
+        "failed": ToolFailure,
+        "blocked": SandboxBlocked,
+        "deferred": DeferredTool,
+    }.get(status)
     return kind(text, code) if kind else text
+
+
+def command_outcome(result: str, returncode: int | None = None) -> str:
+    """Classify raw runner output or a saved shell tool result.
+
+    Only the runner can attest that no child started. Unclassified legacy
+    messages may establish failure but cannot prove a missing executable.
+    """
+    status, _ = stored_status(result)
+    if status in ("blocked", "start_error", "deferred"):
+        return status
+    if returncode is not None:
+        return "passed" if returncode == 0 else "failed"
+    if failed(result) or (not result and exit_code(result) is None):
+        return "failed"
+    return "passed"

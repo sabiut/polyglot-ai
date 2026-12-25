@@ -440,3 +440,76 @@ async def test_correction_withdrawal_of_prior_finding_needs_reason(note):
     provider = _Reviewer([message("open", "Still broken"), message("withdrawn", note)])
     result = await _review(provider, follow_up=lambda _: "Correct citation")
     assert result.reply.previous[0]["status"] == ("withdrawn" if note.strip() else "open")
+
+
+@pytest.mark.asyncio
+async def test_fitted_request_and_delivered_pages_are_credited():
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery
+
+    changes = Changes(
+        [FileChange("added", path) for path in ("a", "b", "c")],
+        {"a": "REQUEST", "b": "retrieved patch", "c": "unseen"},
+    )
+    delivery = PatchDelivery(changes, Changes(), {})
+    reviewer = _Reviewer([[_call(1, "loop_changes", path="b", scope="cumulative")]])
+    await _review(
+        reviewer,
+        changes=lambda path, scope: changes.for_path(path),
+        on_prompt=delivery.prompt,
+        on_delivery=delivery.tool,
+    )
+    assert set(delivery.coverage) == {"a", "b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget", [0, 2])
+async def test_retry_omitted_patches_once_within_tool_budget(budget):
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery
+
+    changes = Changes([FileChange("added", "a")], {"a": "omitted patch"})
+    delivery = PatchDelivery(changes, Changes(), {})
+    provider = _Reviewer(
+        [
+            [StreamChunk(delta_content=VERDICT, finish_reason="stop")],
+            [_call(1, "loop_changes", path="a", scope="cumulative")],
+        ]
+    )
+    await _review(
+        provider,
+        max_tool_rounds=budget,
+        changes=lambda path, scope: changes.for_path(path),
+        request_missing=delivery.request_missing,
+        on_delivery=delivery.tool,
+    )
+    assert len(provider.requests) == (3 if budget else 1)
+    assert delivery.snapshot() == (changes.fingerprints() if budget else {"a": "omitted"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ["", "unreadable verdict", None])
+async def test_coverage_retry_requires_fresh_verdict(last):
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery
+
+    changes = Changes([FileChange("added", "a")], {"a": "new evidence"})
+    delivery = PatchDelivery(changes, Changes(), {})
+    provider = _Reviewer(
+        [
+            [StreamChunk(delta_content=VERDICT, finish_reason="stop")],
+            [_call(1, "loop_changes", path="a", scope="cumulative")],
+            [_call(2, "loop_changes", path="a")]
+            if last is None
+            else [StreamChunk(delta_content=last, finish_reason="stop")],
+        ]
+    )
+    result = await _review(
+        provider,
+        max_tool_rounds=1,
+        changes=lambda path, scope: changes.for_path(path),
+        request_missing=delivery.request_missing,
+        on_delivery=delivery.tool,
+    )
+    assert delivery.snapshot() == changes.fingerprints()
+    assert result.reply is None and result.text != VERDICT

@@ -673,3 +673,26 @@ def test_auto_merge_also_uses_the_name_older_gitlab_knows(monkeypatch):
     assert writes == [
         dict(sha=HEAD, auto_merge=True, merge_when_pipeline_succeeds=True, squash=True)
     ]
+
+
+def test_verified_github_fork_identity(gh):
+    _, pr, _ = gh
+    pr["headRepository"] = {"nameWithOwner": "alice/demo"}
+    assert gate.read(URL, HEAD).source_repo == "github.com/alice/demo"
+    pr["headRepository"] = None
+    assert gate.read(URL, HEAD).source_repo == ""
+
+
+def test_verified_gitlab_fork_identity(monkeypatch):
+    _gitlab(
+        monkeypatch, dict(approved=True, approvals_left=0, approved_by=[]), source_project_id=71
+    )
+    original = gate.gitlab._api
+
+    def api(host, path, **kw):
+        if path == "projects/71":
+            return dict(id=71, path_with_namespace="alice/demo")
+        return original(host, path, **kw)
+
+    monkeypatch.setattr(gate.gitlab, "_api", api)
+    assert gate.read(MR, HEAD).source_repo == "gitlab.com/alice/demo"

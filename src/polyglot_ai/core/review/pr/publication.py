@@ -747,7 +747,12 @@ class Policy:
     def for_mode(cls, mode, stored):
         from dataclasses import asdict
 
-        defaults = cls(direct=mode == ship.SOLO, ci=mode == ship.TEAM, latest=mode == ship.TEAM)
+        defaults = cls(
+            direct=mode == ship.SOLO,
+            partial=mode == ship.SOLO,
+            ci=mode == ship.TEAM,
+            latest=mode == ship.TEAM,
+        )
         if not isinstance(stored, dict):
             return defaults
         values = asdict(defaults)

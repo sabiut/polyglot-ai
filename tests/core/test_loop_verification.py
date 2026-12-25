@@ -698,6 +698,10 @@ def test_report_separates_scope_security_push_and_merge():
     state.shipped.update(earlier_commits=0, checked_base="new")
     assert "Request target revision changed" in report(state, {})
     state.shipped.update(checked_base="base")
+    assert "Patch coverage · Unknown" in report(state, {})
+    assert "Merge readiness · Full review required" in report(state, {})
+    state.patch_coverage = {path: "a" * 64 for path in state.approved}
+    state.patch_manifest = state.patch_coverage.copy()
     assert "Merge readiness · Check live request status" in report(state, {})
     state.shipped.update(excluded=0, auto_merge=True)
     assert "Auto-merge requested" in report(state, {})
@@ -720,3 +724,312 @@ def test_compact_repeated_medium_source_preserves_recent_and_original():
     compact = v.compact_history(history)
     assert "Identical" in compact[1]["content"]
     assert history[1]["content"] == output and compact[-4:] == history[-4:]
+
+
+def test_publication_blocker_and_exclusions_survive_reopening():
+    state = _state()
+    state.approved = {"app.py": [0, "x"], ".env.example": [0, "key", "template", "withheld"]}
+    state.files = "modified app.py\nadded .env.example"
+    state.shipped = dict(
+        commit="abc",
+        pushed=True,
+        pr="https://github.com/acme/demo/pull/1",
+        excluded=1,
+        review_head="abc",
+        review_base="base",
+        earlier_commits=4,
+        snapshot_sha="abc",
+        setup_check="checked",
+        missing_inputs=".env.example (referenced by setup.py)",
+    )
+    shown = report(LoopState.from_json(state.to_json()), {})
+    for part in (
+        "merge blocked",
+        "1/2 reviewed paths included",
+        "1 reviewed path left out",
+        "Reviewed changes",
+        "Local workspace before commit",
+        "Clean-copy command · not run",
+        "validated template",
+        "Merge readiness · Blocked",
+        "4 earlier commits",
+        "setup.py",
+    ):
+        assert part in shown
+    assert "Changes since" not in shown
+    state.shipped.update(
+        templates='[".env.example"]',
+        excluded=0,
+        missing_inputs="",
+        earlier_commits=0,
+        install_sha="abc",
+        install_result="failed",
+    )
+    assert "Merge readiness · Blocked" in report(state, {})
+    state.shipped.update(install_result="passed")
+    shown = report(state, {})
+    assert "Clean-copy command · passed" in shown and "Excluded files" not in shown
+    state.shipped.update(install_sha="old")
+    assert "Clean-copy command · not run" in report(state, {})
+
+
+def test_compact_matching_file_reads_uses_surviving_prefix():
+    history = []
+
+    def read(name, result):
+        history.extend(
+            [
+                dict(
+                    role="assistant",
+                    tool_calls=[
+                        dict(
+                            id="id",
+                            function=dict(name="file_read", arguments=json.dumps({"path": name})),
+                        )
+                    ],
+                ),
+                dict(role="tool", tool_call_id="id", content=result),
+            ]
+        )
+
+    content = "source" * 200
+    read("a", content)
+    read("b", content)
+    read("a", content)
+    read("a", "changed" * 200)
+    read("a", content)
+    result = v.compact_history(history)
+    assert result[1]["content"] == result[3]["content"] == content
+    assert "Identical" in result[5]["content"]
+    assert result[7:] == history[7:]
+    assert v.compact_history(history[4:])[1]["content"] == content
+    assert history[5]["content"] == content
+
+
+def test_incremental_review_prioritizes_current_changes():
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+
+    files = [FileChange("modified", path) for path in ("a.py", "b.py")]
+    recent = Changes(files[:1], {"a.py": "latest delta"})
+    cumulative = Changes(files, {"a.py": "full new patch", "b.py": "old patch" * 500})
+    text = cumulative.render_followup(
+        recent, "latest delta", 1000, coverage=cumulative.fingerprints()
+    )
+    assert "full new patch" in text and "b.py" in text and "old patch" not in text
+    assert "scope cumulative" in text and cumulative.for_path("b.py") == "old patch" * 500
+    identical = Changes(files[:1], {"a.py": "full new patch"})
+    note = cumulative.render_followup(
+        identical, "full new patch", 1000, coverage=cumulative.fingerprints()
+    )
+    assert "b.py" in note and "All cumulative patches" not in note
+    disputed = cumulative.render_followup(
+        recent, "latest delta", 8000, unresolved={"b.py"}, coverage=cumulative.fingerprints()
+    )
+    assert "old patch" in disputed and "full new patch" in disputed
+
+
+def test_clean_copy_failure_requires_same_command_on_same_commit():
+    from polyglot_ai.core.review import published
+
+    record = {"commit": "abc"}
+    published.record_check(record, "abc", "python setup.py", "failed")
+    published.record_check(record, "abc", "python lint.py", "passed")
+    assert "setup.py" not in str(record) and "failed" in published.blocker(record)
+    published.record_check(record, "abc", "python setup.py", "passed")
+    assert not published.blocker(record)
+
+
+def test_report_aggregate_clean_copy_after_unrelated_success():
+    from polyglot_ai.core.review import published
+
+    state = _state()
+    state.shipped = dict(commit="abc")
+    for command, result in [("setup", "failed"), ("lint", "passed"), ("lint", "passed")]:
+        published.record_check(state.shipped, "abc", command, result)
+    text = report(LoopState.from_json(state.to_json()), {})
+    assert "Clean-copy verification · failed · 2 distinct checks · 1 passed · 1 outstanding" in text
+    assert "Latest attempt · passed" in text and "Merge readiness · Blocked" in text
+    published.record_check(state.shipped, "abc", "setup", "passed")
+    assert "2 passed · 0 outstanding" in report(state, {})
+    assert not published.blocker(state.shipped)
+
+
+def test_patch_delivery_tracks_complete_fitted_pages_and_changed_content():
+    from types import SimpleNamespace
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery, CHANGES_PAGE
+
+    patch = "X" * CHANGES_PAGE + "tail"
+    changes = Changes([FileChange("modified", "old.py")], {"old.py": patch})
+    recent = Changes()
+    delivery = PatchDelivery(changes, recent, {})
+    delivery.prompt(changes.render(500))
+    assert not delivery.coverage
+    assert patch in changes.render_followup(recent, "", 20000, coverage=delivery.coverage)
+
+    def page(start, original, sent):
+        call = SimpleNamespace(
+            function_name="loop_changes",
+            arguments=json.dumps(dict(path="old.py", scope="cumulative", offset=start)),
+        )
+        delivery.tool(call, original, sent)
+
+    page(CHANGES_PAGE, "tail", "tail")
+    page(0, patch[:CHANGES_PAGE], "trimmed")
+    assert delivery.coverage["old.py"].startswith("partial:")
+    assert patch in changes.render_followup(recent, "", 20000, coverage=delivery.coverage)
+    page(0, patch[:CHANGES_PAGE], patch[:CHANGES_PAGE])
+    state = _state()
+    state.patch_coverage = delivery.coverage
+    saved = LoopState.from_json(state.to_json()).patch_coverage
+    assert patch not in changes.render_followup(recent, "", 20000, coverage=saved)
+    changes.patches["old.py"] += "edited"
+    assert patch in changes.render_followup(recent, "", 20000, coverage=saved)
+    delivery = PatchDelivery(changes, recent, saved)
+    delivery.prompt(changes.render(20000))
+    assert delivery.coverage == changes.fingerprints()
+
+
+@pytest.mark.parametrize("status", ["blocked", "incomplete", "failed"])
+def test_clean_copy_outstanding_outcomes(status):
+    from polyglot_ai.core.review import published
+
+    record = dict(commit="abc")
+    for cmd, result in [("lint", "passed"), ("setup", status), ("lint", "passed")]:
+        published.record_check(record, "abc", cmd, result)
+    assert status in published.blocker(record)
+    assert "1 passed · 1 outstanding" in published.summary(record)
+    published.record_check(record, "abc", "setup", "passed")
+    assert not published.blocker(record)
+    assert "2 passed · 0 outstanding" in published.summary(record)
+
+
+def test_patch_readiness_and_merge_presets():
+    from types import SimpleNamespace
+    from polyglot_ai.core.review.pr.publication import Policy
+    from polyglot_ai.ui.panels.chat_merge import Card
+
+    state = _state()
+    state.patch_coverage = {"a": "a" * 64, "b": "partial:" + "b" * 64, "c": "omitted"}
+    state.patch_manifest = {p: p * 64 for p in "abc"}
+    state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+    state = LoopState.from_json(state.to_json())
+    text = report(state, {})
+    assert "Publication readiness" in text and "1/3 complete · 1 partial · 1 omitted" in text
+    assert "Manual review needed" in text
+    card = SimpleNamespace(state=state, snapshot=None, review=None)
+    assert Card.coverage_gaps(card)
+    for mode in ("solo", "team", "fork"):
+        policy = Policy.for_mode(mode, None)
+        assert ("Patch coverage" in dict(Card.readiness(card, policy))) == (mode != "solo")
+        assert "Patch coverage" not in dict(
+            Card.readiness(card, Policy.for_mode(mode, dict(partial=True)))
+        )
+    state.patch_coverage = {"a": "a" * 64}
+    state.patch_manifest = state.patch_coverage.copy()
+    assert not Card.coverage_gaps(card)
+
+
+@pytest.mark.parametrize(
+    "change", ["missing", "extra", "stale", "missing_manifest", "wrong_paths", "unknown"]
+)
+def test_unknown_patch_evidence_blocks_every_preset(change):
+    from polyglot_ai.core.review import published
+    from polyglot_ai.core.review.loop import valid_manifest
+
+    state = _state()
+    state.approved = {
+        "old": None,
+        "new": [0, "blob"],
+        "removed": None,
+        ".env.example": [0, "private", "template", "withheld"],
+    }
+    state.rename_sources = ["old"]
+    state.patch_manifest = {p: "a" * 64 for p in ("new", "removed", ".env.example")}
+    state.patch_coverage = state.patch_manifest.copy()
+    state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+    assert valid_manifest(LoopState.from_json(state.to_json()))
+    if change == "missing":
+        state.patch_coverage.pop("new")
+    if change == "extra":
+        state.patch_coverage["extra"] = "b" * 64
+    if change == "stale":
+        state.patch_coverage["new"] = "partial:" + "b" * 64
+    if change == "missing_manifest":
+        state.patch_manifest.clear()
+    if change == "wrong_paths":
+        state.patch_manifest.pop("new")
+        state.patch_coverage.pop("new")
+    if change == "unknown":
+        state.patch_coverage.clear()
+    saved = LoopState.from_json(state.to_json())
+    for action in ("merge", "direct", "release"):
+        for partial in (False, True):
+            assert "Unknown" in published.eligibility(saved, action, partial=partial, direct=True)
+
+
+def test_outstanding_checks_block_all_publication_actions():
+    from polyglot_ai.core.review import published
+
+    state = _verified_stack()
+    state.security = dict(tree=state.last_tree, needed=False)
+    state.patch_manifest = {"file": "a" * 64}
+    state.patch_coverage = state.patch_manifest.copy()
+    state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+    assert published.eligibility(state, "direct")
+    for action in ("merge", "direct", "release"):
+        assert not published.eligibility(state, action, direct=True)
+        published.record_check(state.shipped, "head", "setup", "failed")
+        assert "failed" in published.eligibility(state, action, direct=True, partial=True)
+        published.record_check(state.shipped, "head", "setup", "passed")
+    state.patch_coverage["file"] = "omitted"
+    assert published.eligibility(state, "release", partial=True)
+    assert not published.eligibility(state, "direct", partial=True, direct=True)
+
+
+@pytest.mark.parametrize("problem", ["waived", "security", "requirements", "failed"])
+def test_prevent_publication_with_incomplete_verification(problem):
+    from polyglot_ai.core.review import published
+
+    state = _verified_stack()
+    state.security = dict(tree=state.last_tree, needed=False)
+    state.patch_manifest = state.patch_coverage = {"file": "a" * 64}
+    state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+    if problem == "waived":
+        state.checks_waived = state.last_tree
+    elif problem == "security":
+        state.security.clear()
+    elif problem == "requirements":
+        state.requirements = [dict(status="met", prior=True)]
+    else:
+        state.checks[0]["passed"] = False
+    for action in ("direct", "release"):
+        assert "incomplete" in published.eligibility(state, action, direct=True, partial=True)
+
+
+@pytest.mark.parametrize("result", ["failed", "blocked", "incomplete"])
+def test_legacy_failure_requires_explicit_revalidation(result):
+    from polyglot_ai.core.review import published
+
+    state = _verified_stack()
+    state.shipped = dict(commit="head", install_sha="head", install_result=result)
+    published.record_check(state.shipped, "head", "lint", "passed")
+    record = LoopState.from_json(state.to_json()).shipped
+    assert "revalidate" in published.blocker(record)
+    published.record_check(record, "head", "setup", "failed", revalidate=True)
+    assert "revalidate" in published.blocker(record)
+    published.record_check(record, "head", "lint", "passed", revalidate=True)
+    assert "rerun" in published.blocker(record)
+    published.record_check(record, "head", "setup", "passed")
+    assert not published.blocker(record)
+
+
+def test_legacy_binary_notice_never_proves_full_coverage():
+    from polyglot_ai.core.review.loop import valid_manifest
+    from polyglot_ai.core.review.loop_changes import Changes
+
+    state = _state()
+    changes = Changes()
+    changes.patches["data"] = "diff --git a/data b/data\n[Contents withheld: binary or large]"
+    state.patch_manifest = state.patch_coverage = changes.fingerprints()
+    assert not valid_manifest(state)

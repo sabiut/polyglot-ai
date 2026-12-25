@@ -897,6 +897,46 @@ def compact_history(messages, system=""):
         for call in msg.get("tool_calls") or []
         if isinstance(call, dict) and call.get("id")
     }
+    # Reuse only an actual surviving result from this fitted request. Never
+    # cache a path across requests: edits, redaction and permissions can change.
+    from polyglot_ai.core.ai import tool_results
+
+    reads = {}
+    source_indices = set()
+    pending = {}
+    for index, message in enumerate(messages):
+        if message.get("role") == "assistant":
+            pending = {
+                call.get("id"): call.get("function") or {}
+                for call in message.get("tool_calls") or []
+                if call.get("id")
+            }
+        if message.get("role") != "tool":
+            continue
+        fn = pending.pop(message.get("tool_call_id"), {})
+        if fn.get("name") != "file_read":
+            continue
+        args = fn.get("arguments")
+        try:
+            args = json.loads(args) if isinstance(args, str) else args
+            if not isinstance(args, dict) or not args.get("path"):
+                continue
+            key = json.dumps(args, sort_keys=True)
+        except (TypeError, ValueError):
+            continue
+        text = message.get("content")
+        if not isinstance(text, str) or len(text) < 256 or tool_results.failed(text):
+            reads.pop(key, None)
+            continue
+        source_indices.add(index)
+        if reads.get(key) == text:
+            result[index] = dict(
+                message,
+                content="[Identical to the earlier file_read for this path and range in this request.]",
+            )
+        else:
+            reads[key] = text
+
     # Compact in batches. Appending a tool exchange between boundaries
     # leaves the previous request's prefix byte-for-byte intact.
     cutoff = max(0, len(messages) - 4)
@@ -911,6 +951,12 @@ def compact_history(messages, system=""):
         name = functions.get(message.get("tool_call_id"), {}).get("name")
         # Repeated source excerpts are often shorter than full tool logs.
         if len(text) < (480 if name == "file_read" else 1200):
+            continue
+        if index in source_indices:
+            if index < cutoff and system and text in system and result[index] is message:
+                result[index] = dict(
+                    message, content="[Identical content included in project context.]"
+                )
             continue
         if index < cutoff:
             if name == "file_read" and system and text in system:
@@ -992,6 +1038,11 @@ def efficiency(state):
             f"Requests with compacted history · {sum(bool(u.get('compacted')) for u in state.usage)}"
         )
         lines.append(f"Repeated file reads · {state.repeated_reads}")
+        if state.identical_reads or state.changed_reads:
+            lines.append(
+                f"Compared read results · {state.identical_reads} identical · {state.changed_reads} changed"
+            )
+
     return "\n\n".join(lines) if len(lines) > 1 else "Request metrics unavailable."
 
 

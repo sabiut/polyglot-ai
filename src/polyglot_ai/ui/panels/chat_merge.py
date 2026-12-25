@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from datetime import datetime, timezone
 import subprocess
 
+from polyglot_ai.ui.dialogs.review_prompt import style_actions, ReviewInput
 from PyQt6 import sip
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QComboBox, QLabel, QMessageBox, QVBoxLayout, QWidget
@@ -13,7 +15,13 @@ from PyQt6.QtWidgets import QComboBox, QLabel, QMessageBox, QVBoxLayout, QWidget
 from polyglot_ai.core.async_utils import safe_task
 from polyglot_ai.core.review.pr import github, gitlab, merge_gate, post_merge
 
-from polyglot_ai.core.review.loop import approval_checks, publication_gap
+from polyglot_ai.core.review.loop import (
+    approval_checks,
+    publication_gap,
+    patch_status,
+    valid_manifest,
+)
+from polyglot_ai.core.review import published
 
 from . import chat_loop_ship as shipping
 from .chat_review_loop import _add_actions
@@ -37,6 +45,8 @@ class Card(QWidget):
         self.project = panel._get_project_root()
         self.local_repo = ""
         self.snapshot = None
+        self.publication_problem = ""
+        self.recoverable = []
         self.status_checked_at = None
         self.connection_generation = 0
         self.pending_actor = ""
@@ -72,6 +82,7 @@ class Card(QWidget):
             self.reviewers,
             self.owners,
             self.policy_button,
+            self.recover,
         ) = _add_actions(
             panel,
             [
@@ -92,7 +103,11 @@ class Card(QWidget):
                     self.open_ownership,
                 ),
                 ("Repository policy…", self.edit_policy),
+                ("Resolve verification blockers…", self.retry_check),
             ],
+            primary_label=f"Review full {kind}"
+            if state and publication_gap(state.shipped, state.shipped.get("checked_base"))
+            else None,
         )
         self.controls()
         self.timer.start(100)
@@ -220,6 +235,110 @@ class Card(QWidget):
             )
         return shipping.remote_policy(self.panel, self.url, self.local_repo)[0]
 
+    async def refresh_publication(self, status=None):
+        status = status or self.snapshot
+        db = getattr(self.panel, "_db", None)
+        if db and hasattr(db, "publication_problem"):
+            try:
+                self.recoverable = []
+                self.publication_problem = await db.publication_problem(self.url, self.head, status)
+                if (
+                    self.publication_problem
+                    and hasattr(db, "orphan_checks")
+                    and getattr(self, "project", None)
+                ):
+                    self.recoverable = await db.orphan_checks(
+                        self.url, self.head, self.panel._context_key(self.project), status
+                    )
+            except Exception:
+                self.publication_problem = (
+                    "Publication evidence unavailable. Refresh before merging."
+                )
+
+    def retry_check(self):
+        if (
+            not self.current()
+            or not self.recoverable
+            or not self.snapshot
+            or self.snapshot.head != self.head
+        ):
+            return
+        dialog = ReviewInput(
+            self,
+            "Retry verification · " + self.head[:12],
+            "Enter the original trusted command for this commit. Only a matching command can run. "
+            "The temporary copy runs with your account and network access and can affect external services. "
+            "Do not enter secrets. Timeout 120 seconds.",
+            "Run command",
+            "Original verification command",
+        )
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.textValueSelected.connect(
+            lambda text: safe_task(self.retry_orphan(text), name="retry_orphan_check")
+        )
+        dialog.open()
+
+    async def retry_orphan(self, command):
+        panel = self.panel
+        snapshot = self.snapshot
+        if (
+            not self.current()
+            or not snapshot
+            or self.head != snapshot.head
+            or self.busy
+            or panel._workflow_running
+            or panel._shipping
+            or panel._streaming
+            or getattr(panel, "_policy_saving", False)
+        ):
+            return
+        db = panel._db
+        project = panel._context_key(self.project)
+        key = published.command_key(command)
+        self.busy = panel._workflow_running = panel._shipping = True
+        self.controls()
+
+        def current():
+            return (
+                self.current()
+                and self.snapshot is snapshot
+                and panel._context_key(self.project) == project
+            )
+
+        try:
+            rows = await db.orphan_checks(self.url, self.head, project, snapshot)
+            if not current():
+                return
+            if key not in rows:
+                panel._add_system_message(
+                    "No matching outstanding command for this project and commit. Nothing ran."
+                )
+                return
+            outcome = await published.clean_check(Path(self.project), self.head, command, current)
+            if not current():
+                return
+            if outcome == "passed":
+                await db.resolve_orphan_check(self.url, self.head, project, key, snapshot)
+                getattr(panel, "_publication_problems", {}).pop(
+                    published.request_key(self.url, self.head), None
+                )
+                panel._add_system_message("Retry passed. Refreshing publication readiness.")
+            else:
+                panel._add_system_message("Retry did not pass. Verification remains outstanding.")
+        except published.NotRun as error:
+            if self.current():
+                panel._add_system_message(f"Nothing ran. {error}")
+        except Exception:
+            if self.current():
+                panel._add_system_message(
+                    "Could not verify the original commit. Check the local repository and try again."
+                )
+        finally:
+            shipping._unlock(panel)
+            self.busy = False
+            if self.current():
+                self.reload()
+
     def readiness(self, policy):
         """Evaluate all applicable rules, including those hidden by an earlier blocker."""
         s, status = self.state, self.snapshot
@@ -230,6 +349,17 @@ class Card(QWidget):
             excluded = s.shipped.get("excluded") or (
                 "excluded" not in s.shipped and shipping.ship.withheld(s.approved)
             )
+            if problem := published.eligibility(
+                s, "merge", partial=getattr(policy, "partial", False)
+            ):
+                checks.append(
+                    (
+                        "Patch coverage"
+                        if "coverage" in problem or "omitted" in problem
+                        else "Published commit",
+                        problem,
+                    )
+                )
             gap = publication_gap(s.shipped, status.base if status else None)
             checks.append(
                 (
@@ -300,6 +430,21 @@ class Card(QWidget):
                     else "",
                 )
             )
+        panel = getattr(self, "panel", None)
+        key = published.request_key(getattr(self, "url", ""), getattr(self, "head", ""))
+        persisted = getattr(self, "publication_problem", "")
+        cached = getattr(panel, "_publication_problems", {}).get(key, "")
+        saved = getattr(getattr(panel, "_saved_loop", None), "shipped", {})
+        active = (
+            published.blocker(saved)
+            if key
+            and published.publication_key(saved)
+            in {key, published.status_key(self.url, self.head, status) or ()}
+            else ""
+        )
+        if problem := persisted or cached or active:
+            if ("Published commit", problem) not in checks:
+                checks.append(("Published commit", problem))
         return checks
 
     def local_problem(self, policy=None):
@@ -307,9 +452,12 @@ class Card(QWidget):
         return next((error for _, error in rows if error), "")
 
     def controls(self):
+        prompt = getattr(self, "_reviewer_prompt", None)
+        if prompt and not sip.isdeleted(prompt) and prompt.isVisible():
+            prompt.revalidate()
         s = self.snapshot
         saving = getattr(self.panel, "_policy_saving", False)
-        available = not saving and not self.busy
+        available = not saving and not self.busy and not self.panel._shipping
         merge_ok, queue_ok = merge_gate.eligibility(
             s, not available or (s and self.local_problem())
         )
@@ -338,6 +486,8 @@ class Card(QWidget):
         )
         self.owners.setEnabled(bool(s and not self.busy))
         self.policy_button.setEnabled(not saving and not self.busy)
+        self.recover.setVisible(bool(self.recoverable))
+        self.recover.setEnabled(bool(available and s and s.head == self.head))
         self.refresh.setEnabled(not self.busy)
         self.again.setEnabled(not self.busy)
         self.merge.setEnabled(merge_ok)
@@ -359,6 +509,7 @@ class Card(QWidget):
                 if not self.current() or generation != self.connection_generation:
                     return
             s = await asyncio.to_thread(merge_gate.read, self.url, self.head)
+            await self.refresh_publication(s)
         except github.GitHubError as error:
             if self.current() and generation == self.connection_generation:
                 self.label.setText(str(error))
@@ -403,7 +554,16 @@ class Card(QWidget):
             verdict = "approved" if self.state.converged else "limited"
             if gap := publication_gap(self.state.shipped, s.base):
                 verdict = f"loop changes only · {gap}"
-            local = f"Local checks · {passed}/{len(checks)} passed on this revision · AI review · {verdict}\n"
+            local = f"Local checks · {passed}/{len(checks)} passed before commit · AI review · {verdict}\n"
+            coverage, limited = patch_status(self.state)
+            if coverage:
+                local += "Patch coverage · " + coverage + "\n"
+            if limited and valid_manifest(self.state) and self.preferences().partial:
+                reasons.append("Partial review requires your explicit confirmation.")
+            if gap or (
+                limited and (not valid_manifest(self.state) or not self.preferences().partial)
+            ):
+                local += "Next step · " + self.again.text() + "\n"
         elif self.review:
             recorded = not self.review.evidence_problems()
             gaps = self.review.gaps()
@@ -543,8 +703,6 @@ class Card(QWidget):
             self.label.setText(f"Merged into {s.target} · {s.url}\n{message}")
 
     def manage(self, request):
-        from PyQt6.QtWidgets import QInputDialog
-
         if (
             not self.current()
             or self.busy
@@ -555,18 +713,62 @@ class Card(QWidget):
         ):
             return
         s = self.snapshot
-        names = ()
-        if request:
-            text, ok = QInputDialog.getText(
-                self, "Request reviewers", "Usernames separated by commas"
-            )
-            if not ok:
-                return
+        if not request:
+            self._continue_manage(s, ())
+            return
+
+        def validate(text):
+            fresh = self.snapshot
+            if self.busy:
+                return "Refreshing request status. Your usernames will be kept."
+            if not self.current() or fresh is None:
+                return "Status unavailable. Copy your usernames and refresh the request."
+            if any(
+                getattr(fresh, k, None) != getattr(s, k, None)
+                for k in (
+                    "head",
+                    "base",
+                    "source",
+                    "target",
+                    "account",
+                    "author",
+                    "identity",
+                    "state",
+                    "url",
+                )
+            ):
+                return "Revision or account changed. Review the new revision before requesting reviewers."
+            if getattr(fresh, "reviewer_ids", ()) is None and gitlab.parse_link(fresh.url):
+                return "Existing reviewers are unavailable. Refresh the request."
+            if (
+                getattr(self.panel, "_policy_saving", False)
+                or self.panel._workflow_running
+                or self.panel._streaming
+            ):
+                return "Wait for the current operation to finish."
             try:
-                names = merge_gate.reviewer_names(text, s.author)
+                merge_gate.reviewer_names(text, fresh.author)
             except github.GitHubError as error:
-                self.label.setText(str(error))
-                return
+                return str(error)
+            return ""
+
+        def preview(text):
+            self._continue_manage(self.snapshot, merge_gate.reviewer_names(text, s.author))
+
+        dialog = ReviewInput(
+            self,
+            "Request reviewers",
+            "Enter usernames separated by commas.",
+            "Preview request",
+            "alex, sam",
+            validate=validate,
+        )
+        self._reviewer_prompt = dialog
+        dialog.textValueSelected.connect(preview)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def _continue_manage(self, s, names):
         if (
             not self.current()
             or self.snapshot != s
@@ -624,6 +826,12 @@ class Card(QWidget):
         if self.current():
             self.reload()
 
+    def coverage_gaps(self):
+        if self.review:
+            return self.review.gaps()
+        coverage, limited = patch_status(self.state)
+        return [coverage] if limited else []
+
     def confirm(self, auto):
         if self.status_checked_at and shipping.expired(self.status_checked_at):
             self.expire_status()
@@ -644,7 +852,8 @@ class Card(QWidget):
         self.controls()
         method = self.method.currentText()
         chosen_policy = self.preferences()
-        gaps = self.review.gaps() if self.review else []
+        evidence = published.evidence_key(self.state)
+        gaps = self.coverage_gaps()
         title = "Enable auto-merge" if auto else "Merge now"
         if gaps:
             title += " with partial review"
@@ -660,6 +869,7 @@ class Card(QWidget):
         )
         accept = box.addButton(title, QMessageBox.ButtonRole.AcceptRole)
         box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
+        style_actions(box, accept)
 
         def finish(_):
             confirmed = box.clickedButton() is accept
@@ -671,7 +881,8 @@ class Card(QWidget):
                 or self.snapshot is not s
                 or (self.status_checked_at and shipping.expired(self.status_checked_at))
                 or self.preferences() != chosen_policy
-                or (self.review and self.review.gaps() != gaps)
+                or published.evidence_key(self.state) != evidence
+                or self.coverage_gaps() != gaps
                 or getattr(self.panel, "_policy_saving", False)
                 or self.panel._workflow_running
                 or self.panel._streaming
@@ -683,14 +894,25 @@ class Card(QWidget):
                     self.timer.start(20000)
                 return
             self.panel._shipping = self.panel._workflow_running = True
-            safe_task(self.submit(s, method, auto), name="confirmed_remote_merge")
+            safe_task(
+                self.submit(s, method, auto, evidence=evidence), name="confirmed_remote_merge"
+            )
 
         box.finished.connect(finish)
         box.open()
 
-    async def submit(self, s, method, auto):
+    async def submit(self, s, method, auto, *, evidence=None):
         try:
             if not self.current():
+                return
+            await self.refresh_publication()
+            if not self.current() or self.snapshot is not s:
+                return
+            if evidence is not None and published.evidence_key(self.state) != evidence:
+                self.label.setText("Verification changed. Refresh and confirm again.")
+                return
+            if problem := self.local_problem():
+                self.label.setText(problem)
                 return
             result = await asyncio.to_thread(merge_gate.submit, s, method, auto=auto)
             if self.state:

@@ -22,6 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from polyglot_ai.ui.dialogs.review_prompt import style_actions
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtWidgets import (
     QApplication,
@@ -354,6 +355,7 @@ async def ask(panel: "ChatPanel", title: str, text: str, details: str) -> bool:
     box.setInformativeText(details)
     box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
     box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+    style_actions(box, box.button(QMessageBox.StandardButton.Yes))
     answer = asyncio.get_running_loop().create_future()
 
     def finished(result: int) -> None:
@@ -782,7 +784,8 @@ async def confirm_copy(panel: "ChatPanel", warnings: list[str], text: str) -> bo
     preview.setReadOnly(True)
     layout.addWidget(preview)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-    buttons.addButton("Copy Markdown", QDialogButtonBox.ButtonRole.AcceptRole)
+    copy = buttons.addButton("Copy Markdown", QDialogButtonBox.ButtonRole.AcceptRole)
+    style_actions(buttons, copy)
     buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
@@ -959,6 +962,7 @@ def _edit(panel: "ChatPanel", finding, saved) -> QDialog:
     buttons = QDialogButtonBox(
         QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
     )
+    style_actions(buttons, buttons.button(QDialogButtonBox.StandardButton.Save))
     layout.addWidget(buttons)
     buttons.rejected.connect(dialog.reject)
 

@@ -118,7 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_pr_reviews_conversation ON pr_reviews(conversatio
 """
 
 # Latest schema version
-LATEST_VERSION = 11
+LATEST_VERSION = 21
 
 
 class Database:
@@ -154,6 +154,16 @@ class Database:
             9: self._migrate_v9,
             10: self._migrate_v10,
             11: self._migrate_v11,
+            12: self._migrate_v12,
+            13: self._migrate_v13,
+            14: self._reindex_publications,
+            15: self._reindex_publications,
+            16: self._reindex_publications,
+            17: self._reindex_publications,
+            18: self._reindex_publications,
+            19: self._reindex_publications,
+            20: self._reindex_publications,
+            21: self._reindex_publications,
         }
         assert max(migration_steps) == LATEST_VERSION, (
             f"LATEST_VERSION ({LATEST_VERSION}) != max migration ({max(migration_steps)})"
@@ -162,7 +172,9 @@ class Database:
         for version in sorted(migration_steps):
             if version > current:
                 logger.info("Running migration v%d", version)
-                await migration_steps[version]()
+                # Consecutive scanner upgrades need just one rebuild with current rules.
+                if migration_steps[version] != migration_steps.get(version + 1):
+                    await migration_steps[version]()
                 await self._conn.execute(
                     "INSERT OR REPLACE INTO schema_version (version) VALUES (?)",
                     (version,),
@@ -286,6 +298,24 @@ class Database:
         """Add pr_reviews: reviews of pull requests."""
         await self._conn.executescript(SCHEMA_V11_SQL)
 
+    async def _migrate_v12(self):
+        """Keep outstanding publication checks independent of the active chat."""
+        await self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS publication_blockers ("
+            "request_key TEXT NOT NULL, head TEXT NOT NULL, origin INTEGER NOT NULL, "
+            "problem TEXT NOT NULL, PRIMARY KEY(request_key, head, origin))"
+        )
+
+    async def _migrate_v13(self):
+        """Keep only the evidence needed to retry a check after removing its chat."""
+        if not await self._column_exists("publication_blockers", "recovery"):
+            await self._conn.execute("ALTER TABLE publication_blockers ADD COLUMN recovery TEXT")
+
+    async def _reindex_publications(self):
+        """Rebuild the publication index, including unlinked branch pushes."""
+        for row in await self.fetchall("SELECT conversation_id, state FROM review_loops"):
+            await self._index_publication(row["conversation_id"], row["state"])
+
     async def _migrate_v8(self) -> None:
         """Message provenance and stable task identity. Never infer origin from a prefix."""
         if not await self._column_exists("messages", "origin"):
@@ -328,6 +358,7 @@ class Database:
             "prompt_templates",
             "settings",
             "audit_log",
+            "publication_blockers",
             "schema_version",
         }
     )
@@ -344,6 +375,7 @@ class Database:
             "task_id",
             "tool_status",
             "tool_exit",
+            "recovery",
         }
     )
 
@@ -536,7 +568,133 @@ class Database:
         )
         return row["state"] if row else None
 
+    async def _index_publication(self, conv_id, state):
+        from .review import published
+
+        try:
+            data = json.loads(state)
+        except (ValueError, TypeError):
+            return
+        record = data.get("shipped") if isinstance(data, dict) else None
+        if not isinstance(record, dict):
+            return
+        key = published.publication_key(record)
+        if key and record.get("pr"):
+            pending = published.publication_key(dict(record, pr=""))
+            if pending and pending != key:
+                await self._conn.execute(
+                    "DELETE FROM publication_blockers WHERE request_key=? AND head=? AND origin=?",
+                    (*pending, conv_id),
+                )
+        if not key:
+            return
+        if "excluded" not in record and isinstance(data.get("approved"), dict):
+            if any(
+                isinstance(v, list) and v and v[-1] == "withheld" for v in data["approved"].values()
+            ):
+                record["excluded"] = 1
+        problem = published.blocker(record)
+        if problem:
+            recovery = None
+            if (
+                problem.startswith("Clean-copy")
+                and published.outstanding(record)
+                and record.get("snapshot_sha") == record.get("commit")
+                and record.get("setup_check") == "checked"
+                and data.get("project_key")
+            ):
+                recovery = json.dumps([data["project_key"], sorted(published.outstanding(record))])
+            await self._conn.execute(
+                "INSERT OR REPLACE INTO publication_blockers VALUES (?, ?, ?, ?, ?)",
+                (*key, conv_id, problem, recovery),
+            )
+        else:
+            await self._conn.execute(
+                "DELETE FROM publication_blockers WHERE request_key=? AND head=? AND origin=?",
+                (*key, conv_id),
+            )
+
+    async def _publication_rows(self, url, head, status=None):
+        from .review import published
+
+        key = published.request_key(url, head)
+        if not key:
+            return []
+        pending = published.status_key(url, head, status)
+        return await self.fetchall(
+            "SELECT b.*,l.state AS loop_state FROM publication_blockers b "
+            "LEFT JOIN review_loops l ON l.conversation_id=b.origin "
+            "WHERE b.head=? AND b.request_key IN (?,?)",
+            (key[1], key[0], pending[0] if pending else key[0]),
+        )
+
+    async def _orphan_rows(self, url, head, project, status):
+        from .review import published
+
+        if not project:
+            return
+        for row in await self._publication_rows(url, head, status):
+            if not row["recovery"]:
+                continue
+            owner, pending = json.loads(row["recovery"])
+            if owner != project:
+                continue
+            try:
+                saved = json.loads(row["loop_state"] or "{}").get("shipped") or {}
+                if published.publication_key(saved) == (row["request_key"], row["head"]):
+                    continue
+            except (AttributeError, ValueError, TypeError):
+                continue
+            yield row, pending
+
+    async def orphan_checks(self, url, head, project, status=None):
+        return {
+            fingerprint
+            async for _, pending in self._orphan_rows(url, head, project, status)
+            for fingerprint in pending
+        }
+
+    async def resolve_orphan_check(self, url, head, project, fingerprint, status=None):
+        """Compare the exact evidence and owning loop before removing a check."""
+        async for row, pending in self._orphan_rows(url, head, project, status):
+            if fingerprint not in pending:
+                continue
+            origin, raw, state = row["origin"], row["recovery"], row["loop_state"]
+            pending.remove(fingerprint)
+            condition = (
+                " WHERE request_key=? AND head=? AND origin=? AND recovery=? "
+                "AND (SELECT state FROM review_loops WHERE conversation_id=?) IS ?"
+            )
+            args = (row["request_key"], row["head"], origin, raw, origin, state)
+            if pending:
+                await self.execute(
+                    "UPDATE publication_blockers SET recovery=?,problem='Clean-copy checks outstanding'"
+                    + condition,
+                    (json.dumps([project, pending]), *args),
+                )
+            else:
+                await self.execute("DELETE FROM publication_blockers" + condition, args)
+
+    async def publication_problem(self, url, head, status=None):
+        rows = await self._publication_rows(url, head, status)
+        messages = list(dict.fromkeys(row["problem"] for row in rows))
+        if status and not getattr(status, "source_repo", "") and getattr(status, "source", ""):
+            from .review.pr import publication, gitlab
+
+            target = publication.destination(url).casefold()
+            provider = "gitlab" if gitlab.parse_link(url) else "github"
+            for row in await self.fetchall(
+                "SELECT request_key FROM publication_blockers WHERE head=? AND request_key LIKE 'pending:%'",
+                (head.lower(),),
+            ):
+                kind, repo, _, branch = json.loads(row["request_key"][8:])
+                if (kind, repo, branch) == (provider, target, status.source):
+                    messages.append("Source repository unverified. Refresh before merging.")
+                    break
+        return " · ".join(messages)
+
     async def set_review_loop(self, conv_id: int, state: str) -> None:
+        await self._index_publication(conv_id, state)
         await self.execute(
             "INSERT OR REPLACE INTO review_loops (conversation_id, state, updated_at)"
             " VALUES (?, ?, datetime('now'))",

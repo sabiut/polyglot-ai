@@ -30,7 +30,7 @@ from polyglot_ai.core.bridge import EventBus
 from polyglot_ai.core.file_ops import FileOperations
 from polyglot_ai.core.review.loop import LoopState, Phase, Stop
 from polyglot_ai.core.review.loop_changes import ChangeTracker, TrackingError
-from polyglot_ai.core.sandbox import Sandbox, SandboxBlocked
+from polyglot_ai.core.sandbox import CommandStartError, Sandbox, SandboxBlocked
 from polyglot_ai.ui.panels import chat_review_loop
 from polyglot_ai.ui.panels.chat_message import ChatMessage
 from polyglot_ai.ui.panels.chat_panel import ChatPanel
@@ -1178,7 +1178,7 @@ def _shell(i, command):
 
 
 def test_a_test_run_found_by_trial_counts_as_passed():
-    """Pathfinder: python (missing), then python3 (no pytest), then make test (passes)."""
+    """Only confirmed startup failures can be replaced by a different test run."""
     from polyglot_ai.core.ai.models import Message
 
     calls = [
@@ -1190,10 +1190,10 @@ def test_a_test_run_found_by_trial_counts_as_passed():
     messages += [
         Message(
             role="tool",
-            content="Error executing command: No such file\n[exit code: 1]",
+            content=CommandStartError("Error executing command: No such file\n[exit code: 1]", 1),
             tool_call_id="t1",
         ),
-        Message(role="tool", content="No module named pytest\n[exit code: 1]", tool_call_id="t2"),
+        Message(role="tool", content=CommandStartError("python3 missing", 1), tool_call_id="t2"),
         Message(role="tool", content="668 passed, 5 skipped", tool_call_id="t3"),
     ]
     checks = checks_run(messages)
@@ -4483,9 +4483,19 @@ async def test_without_a_draft_the_app_writes_the_message(qtbot, project):
     assert state.draft["subject"] == "Add a retry limit" and not state.draft["by_builder"]
 
 
+def _release_ready(state):
+    state.config.security = "auto"
+    state.security = dict(tree=state.last_tree, needed=False)
+    state.checks = [
+        dict(command="pytest", passed=True, kind="test", tree=state.last_tree, output="1 passed")
+    ]
+
+
 @pytest.mark.asyncio
 async def test_commit_takes_the_reviewed_files_and_offers_the_release(qtbot, project, monkeypatch):
     (project / "RELEASING.md").write_bytes(b"Bump, tag, push.\n")
+    _git(project, "add", "RELEASING.md")
+    _git(project, "commit", "-qm", "Release instructions")
     (project / "notes.txt").write_bytes(b"mine\n")
     seen: list = []
     _confirming(monkeypatch, seen)
@@ -4496,11 +4506,12 @@ async def test_commit_takes_the_reviewed_files_and_offers_the_release(qtbot, pro
     await _until(lambda: "Commit" in _buttons(panel), timeout=5.0)
     assert "**Ready to commit** · 1 file the loop changed" in "\n".join(_texts(panel))
 
+    _release_ready(state)
     _buttons(panel)["Commit"].click()
     await _until(lambda: "Release…" in _buttons(panel), timeout=5.0)
 
     assert seen[0]["route"] == "commit" and seen[0]["files"] == ["src/upload.py"]
-    assert any("Left out: 2 other uncommitted files" in n for n in seen[0]["notes"])
+    assert any("Left out: 1 other uncommitted file" in n for n in seen[0]["notes"])
     assert _git(project, "log", "-1", "--format=%s").strip() == "Limit upload retries to five"
     assert _git(project, "show", "--name-only", "--format=", "HEAD").strip() == "src/upload.py"
     assert state.shipped["commit"] == _git(project, "rev-parse", "HEAD").strip()
@@ -4508,6 +4519,10 @@ async def test_commit_takes_the_reviewed_files_and_offers_the_release(qtbot, pro
 
     sent = []
     monkeypatch.setattr(panel, "_start_stream_task", lambda: sent.append(True))
+    _buttons(panel)["Release…"].click()
+    await _until(lambda: not panel._shipping)
+    assert not sent and "clean checkout" in " ".join(_texts(panel))
+    (project / "notes.txt").unlink()
     _buttons(panel)["Release…"].click()
     await _until(lambda: bool(sent))
     asked = panel._current_conversation.messages[-1]
@@ -4780,9 +4795,12 @@ async def test_release_bound_to_original_default_branch_and_commit(
     qtbot, project, monkeypatch, change
 ):
     (project / "RELEASING.md").write_text("Release steps")
+    _git(project, "add", "RELEASING.md")
+    _git(project, "commit", "-qm", "Release instructions")
     if change == "feature":
         _git(project, "switch", "-qc", "feature")
     panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _release_ready(state)
     _buttons(panel)["Commit"].click()
     await _until(lambda: not panel._shipping)
     assert state.shipped.get("commit")
@@ -4805,8 +4823,8 @@ async def test_release_bound_to_original_default_branch_and_commit(
     if change == "instructions":
         assert any("instructions changed" in t for t in _texts(panel))
         _buttons(panel)["Release…"].click()
-        await _until(lambda: bool(sent))
-        assert state.shipped["release"] == "RELEASING.md"
+        await _until(lambda: not panel._shipping)
+        assert not sent and "clean checkout" in " ".join(_texts(panel))
 
 
 def test_fallback_pull_request_excludes_private_context_and_old_drafts(qtbot, project):
@@ -5053,7 +5071,7 @@ def test_missing_runner_on_retry_does_not_erase_a_real_failure():
         Message(role="tool", content="one failed\n[exit code: 1]", tool_call_id="t1"),
         Message(
             role="tool",
-            content="Error executing command: No such file\n[exit code: 1]",
+            content=CommandStartError("Error executing command: No such file\n[exit code: 1]", 1),
             tool_call_id="t2",
         ),
         Message(role="tool", content="passed", tool_call_id="t3"),
@@ -5367,7 +5385,7 @@ def test_coverage_survives_restart_for_old_passes(first, final, covered):
     ],
 )
 def test_a_missing_runner_is_replaced_by_a_check_of_its_kind(missing, directory, final, replaced):
-    output = "Error executing command: No such file\n[exit code: 1]"
+    output = CommandStartError("Error executing command: No such file\n[exit code: 1]", 1)
     old = _coverage_check(missing, output, directory=directory)
     assert old["runner_missing"]
     new = _coverage_check(final)
@@ -8044,6 +8062,9 @@ async def test_remote_merge_cancel_confirm_and_reopen(qtbot, project, monkeypatc
     ]
     state.shipped = dict(
         commit="a" * 40,
+        snapshot_sha="a" * 40,
+        setup_check="checked",
+        setup_scan=2,
         branch="topic",
         pushed=True,
         pr=url,
@@ -8176,6 +8197,12 @@ async def test_remote_merge_cancel_confirm_and_reopen(qtbot, project, monkeypatc
     assert box.defaultButton() == box.button(QMessageBox.StandardButton.Cancel)
     box.reject()
     assert not calls
+    card.merge.click()
+    box = next(b for b in card.findChildren(QMessageBox) if b.isVisible())
+    # A new passing result changes the evidence even though the gate still passes.
+    chat_loop_ship.published.record_check(state.shipped, snapshot.head, "pytest", "passed")
+    next(b for b in box.buttons() if b.text() == "Merge now").click()
+    assert not calls and not card.busy and not panel._shipping
     card.merge.click()
     box = next(b for b in card.findChildren(QMessageBox) if b.isVisible())
     next(b for b in box.buttons() if b.text() == "Merge now").click()
@@ -8504,29 +8531,49 @@ async def test_resume_request_after_interrupted_creation(qtbot, project, monkeyp
     assert facts(project).head == f.head
 
 
-@pytest.mark.parametrize("answer", [("", False), ("invalid name", True)])
-def test_cancelled_reviewers_keep_polling(qtbot, monkeypatch, answer):
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_cancelled_reviewers_keep_polling(qtbot, monkeypatch, theme):
     from types import SimpleNamespace
-    from PyQt6.QtCore import QTimer
-    from PyQt6.QtWidgets import QInputDialog, QLabel
+    from PyQt6.QtCore import QTimer, Qt
+    from PyQt6.QtWidgets import QDialogButtonBox, QWidget
+    from polyglot_ai.ui import theme_colors as tc
+    from polyglot_ai.ui.dialogs.review_prompt import ReviewInput
     from polyglot_ai.ui.panels.chat_merge import Card
 
-    timer = QTimer()
-    timer.start(20000)
-    label = QLabel()
-    qtbot.addWidget(label)
-    card = SimpleNamespace(
-        current=lambda: True,
-        busy=False,
-        panel=SimpleNamespace(_workflow_running=False, _streaming=False),
-        snapshot=SimpleNamespace(author="sam"),
-        timer=timer,
-        label=label,
-    )
-    monkeypatch.setattr(QInputDialog, "getText", lambda *_: answer)
+    monkeypatch.setattr(tc, "_current_theme", theme)
+    card = QWidget()
+    qtbot.addWidget(card)
+    card.current = lambda: True
+    card.busy = False
+    card.panel = SimpleNamespace(_workflow_running=False, _streaming=False)
+    card.snapshot = SimpleNamespace(author="sam")
+    card.timer = QTimer(card)
+    card.timer.start(20000)
+    calls = []
+    card._continue_manage = lambda s, names: calls.append((s, names))
     Card.manage(card, True)
-    assert timer.isActive()
-    timer.stop()
+    dialog = card.findChild(ReviewInput)
+    assert dialog.windowTitle() == "Request reviewers"
+    assert not dialog.windowFlags() & Qt.WindowType.WindowMinMaxButtonsHint
+    assert dialog.width() >= min(480, int(dialog.screen().availableGeometry().width() * 0.9))
+    box = dialog.findChild(QDialogButtonBox)
+    cancel = box.button(QDialogButtonBox.StandardButton.Cancel)
+    assert all(button.icon().isNull() for button in box.buttons())
+    assert dialog.action.text() == "Preview request"
+    assert tc.get("accent_primary") in dialog.action.styleSheet()
+    assert tc.get("bg_surface_raised") in cancel.styleSheet()
+    for invalid in ("", "invalid name", "sam"):
+        dialog.setTextValue(invalid)
+        assert not dialog.action.isEnabled()
+    dialog.setTextValue("@alex, Alex, jo, @JO")
+    assert dialog.action.isEnabled()
+    qtbot.keyClick(dialog, Qt.Key.Key_Escape)
+    assert not calls and card.timer.isActive()
+    Card.manage(card, True)
+    dialog = next(d for d in card.findChildren(ReviewInput) if d.isVisible())
+    dialog.setTextValue("@alex, Alex, jo, @JO")
+    dialog.action.click()
+    assert calls == [(card.snapshot, ("alex", "jo"))]
 
 
 @pytest.mark.asyncio
@@ -9324,6 +9371,10 @@ async def test_policy_live_actions_require_matching_active_preview(qtbot, projec
     monkeypatch.setattr(
         ui.ship, "read_facts", lambda root: replace(read(root), remote_url=url, target_url=url)
     )
+    await ui.show_card(panel, state)
+    assert "Commit and push" not in _buttons(panel)
+    assert "Local checks incomplete" in " ".join(_texts(panel))
+    _release_ready(state)
     await ui.show_card(panel, state)
     dialog = ui.edit_policy(panel)
     summary = dialog.findChild(QLabel, "policySummary")
@@ -10163,6 +10214,8 @@ async def test_confirm_recovered_destination_before_publishing(qtbot, project, m
     from polyglot_ai.ui.panels import chat_loop_ship as ui
 
     panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch)
+    # The recovered hosted destination requires local checks.
+    _release_ready(state)
     _git(project, "remote", "add", "origin", "git@work:me/app.git")
     endpoint = None
     monkeypatch.setattr(ui.ship, "_ssh_host", lambda *_, **kwargs: endpoint)
@@ -10374,3 +10427,593 @@ async def test_policy_preserves_local_draft_across_destination_refresh(
     if existing:
         assert setting(new, "Require passing local checks").isChecked() == default
     new.reject()
+
+
+def test_repeated_reads_distinguish_identical_and_changed_results():
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(repeated_reads=0, identical_reads=0, changed_reads=0)
+    loop = SimpleNamespace(state=state, _reads=set(), _read_digests={})
+    for result in ("first", "first", "changed"):
+        chat_review_loop.ReviewLoop._count_read(
+            loop, "builder", "file_read", {"path": "a.py"}, result
+        )
+    assert (state.repeated_reads, state.identical_reads, state.changed_reads) == (2, 1, 1)
+    assert "first" not in str(loop._read_digests)
+
+
+@pytest.mark.asyncio
+async def test_clean_copy_check_is_opt_in_and_recorded(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QInputDialog
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    sha = state.shipped["commit"]
+    calls = []
+
+    async def check(root, revision, command, current):
+        assert current() and revision == sha
+        calls.append(command)
+        return "failed"
+
+    monkeypatch.setattr(ui.published, "clean_check", check)
+    _buttons(panel)["Verify local commit…"].click()
+    dialog = panel.findChild(QInputDialog)
+    assert not calls
+    dialog.setTextValue("python setup.py")
+    dialog.accept()
+    await _until(lambda: state.shipped.get("install_sha") == sha)
+    assert calls == ["python setup.py"]
+    assert "Merge readiness · Blocked" in chat_review_loop.report(state, {})
+    assert "python setup.py" not in state.to_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [None, 5, 6, 7, 8, 9, 10, 11])
+async def test_reopened_excluded_setup_template_blocks_merge(qtbot, project, monkeypatch, stale):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_merge
+    from types import SimpleNamespace
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    setup = project / "setup.py"
+    setup.write_text('open(".env.example")')
+    state.approved["setup.py"] = ui.ship.fingerprint(project, "setup.py")
+    state.approved[".env.example"] = [0, "private", "template", "withheld"]
+    await ui.show_card(panel, state)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert "setup.py" in state.shipped["missing_inputs"]
+    if stale:
+        state.shipped.update(setup_scan=stale, missing_inputs="")
+        assert "pending" in ui.published.blocker(state.shipped)
+    else:
+        for key in ("snapshot_sha", "setup_check", "missing_inputs"):
+            del state.shipped[key]
+    loaded = panel._saved_loop = LoopState.from_json(state.to_json())
+    ui.offer(panel, loaded)
+    await _until(lambda: bool(loaded.shipped.get("missing_inputs")))
+    assert loaded.shipped["setup_scan"] == ui.published.SETUP_SCAN
+    assert "Resolve excluded files…" in _buttons(panel)
+    stub = SimpleNamespace(state=loaded, snapshot=None)
+    checks = chat_merge.Card.readiness(stub, ui.policy(panel))
+    assert "setup.py" in dict(checks)["Published commit"]
+    assert "Merge readiness · Blocked" in chat_review_loop.report(loaded, {})
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_reviewer_prompt_survives_poll_and_checks_revision(qtbot, changed):
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QWidget
+    from polyglot_ai.ui.panels.chat_merge import Card
+
+    card = QWidget()
+    qtbot.addWidget(card)
+    card.current = lambda: True
+    card.busy = False
+    card.panel = SimpleNamespace(_workflow_running=False, _streaming=False)
+    card.snapshot = SimpleNamespace(author="sam", head="a", ci="pending")
+    calls = []
+    card._continue_manage = lambda s, n: calls.append((s, n))
+    Card.manage(card, True)
+    dialog = card._reviewer_prompt
+    dialog.setTextValue("alex, jo")
+    card.snapshot = None
+    card.busy = True
+    dialog.action.click()
+    assert dialog.isVisible() and not calls and dialog.textValue() == "alex, jo"
+    card.busy = False
+    card.snapshot = SimpleNamespace(author="sam", head="b" if changed else "a", ci="passed")
+    dialog.revalidate()
+    if changed:
+        assert "changed" in dialog.labelText() and not dialog.action.isEnabled()
+        assert dialog.textValue() == "alex, jo"
+        dialog.reject()
+    else:
+        dialog.action.click()
+        assert calls == [(card.snapshot, ("alex", "jo"))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto", [False, True])
+async def test_full_review_rechecks_saved_blocker_before_merge(db, monkeypatch, auto):
+    from types import SimpleNamespace as NS
+    from polyglot_ai.ui.panels.chat_merge import Card, merge_gate
+
+    url = "https://github.com/me/app/pull/42"
+    panel = NS(_db=db, _saved_loop=None, _shipping=True, _workflow_running=True)
+    review = NS(
+        pr=NS(url=url, head="abc", base="main"),
+        freshness="current",
+        evidence_checks=lambda: [],
+        gaps=lambda: [],
+        evidence_problems=lambda: [],
+        findings=[],
+    )
+    messages = []
+    card = NS(
+        panel=panel,
+        review=review,
+        state=None,
+        url=url,
+        head="abc",
+        current=lambda: True,
+        snapshot=None,
+        label=NS(setText=messages.append),
+        controls=lambda: None,
+    )
+    card.refresh_publication = lambda: Card.refresh_publication(card)
+    card.snapshot = NS(target="main")
+    card.local_problem = lambda: next(
+        (
+            err
+            for _, err in Card.readiness(card, NS(partial=False, remote_checks=lambda _: []))
+            if err
+        ),
+        "",
+    )
+    await card.refresh_publication()
+    assert not card.local_problem()
+    conv = await db.create_conversation("old", "model")
+    await db.set_review_loop(
+        conv,
+        json.dumps(
+            dict(shipped=dict(pr=url, commit="abc", install_sha="abc", install_result="failed"))
+        ),
+    )
+    monkeypatch.setattr(
+        merge_gate, "submit", lambda *a, **kw: pytest.fail("blocked request submitted")
+    )
+    await Card.submit(card, card.snapshot, "merge", auto)
+    assert "failed" in messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_orphan_retry_matches_project_revision_and_command(db, monkeypatch, tmp_path):
+    from types import SimpleNamespace as NS
+    from polyglot_ai.ui.panels.chat_merge import Card, published
+    from polyglot_ai.core.review.loop import LoopState, LoopConfig
+
+    url = "https://github.com/acme/app/pull/42"
+    head = "a" * 40
+    state = LoopState(LoopConfig(), "task", project_key="project")
+    state.shipped = dict(pr=url, commit=head, snapshot_sha=head, setup_check="checked")
+    for command in ("setup", "lint"):
+        published.record_check(state.shipped, head, command, "failed")
+    origin = await db.create_conversation("original", "m")
+    await db.set_review_loop(origin, state.to_json())
+    assert not await db.orphan_checks(url, head, "project")
+    await db.delete_conversation(origin)
+    assert await db.orphan_checks(url, head, "project")
+    assert not await db.orphan_checks(url, head, "other")
+    assert not await db.orphan_checks(url, "b" * 40, "project")
+    calls = []
+
+    async def check(root, sha, cmd, current):
+        assert current() and sha == head and root == tmp_path
+        calls.append(cmd)
+        return "failed" if len(calls) == 1 else "passed"
+
+    monkeypatch.setattr(published, "clean_check", check)
+    panel = NS(
+        _db=db,
+        _context_key=lambda root: "project",
+        _shipping=False,
+        _workflow_running=False,
+        _streaming=False,
+        _add_system_message=lambda msg: None,
+    )
+    card = NS(
+        panel=panel,
+        project=tmp_path,
+        url=url,
+        head=head,
+        snapshot=NS(head=head),
+        busy=False,
+        current=lambda: True,
+        controls=lambda: None,
+        reload=lambda: None,
+    )
+    for command in ("unknown", "setup", "setup"):
+        await Card.retry_orphan(card, command)
+        assert await db.publication_problem(url, head)
+    await Card.retry_orphan(card, "lint")
+    assert calls == ["setup", "setup", "lint"]
+    assert not await db.publication_problem(url, head)
+
+
+@pytest.mark.asyncio
+async def test_direct_push_stops_after_commit_inspection(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    monkeypatch.setattr(
+        ui.published,
+        "inspect_commit",
+        lambda root, sha, excluded: dict(
+            snapshot_sha=sha, setup_check="checked", missing_inputs=".env.example"
+        ),
+    )
+    monkeypatch.setattr(ui.ship, "push", lambda *a, **k: pytest.fail("must stay local"))
+    _buttons(panel)["Commit and push"].click()
+    await _until(lambda: not panel._shipping)
+    assert state.shipped["commit"] and not state.shipped.get("pushed")
+    assert "Default branch publication blocked" in " ".join(_texts(panel))
+
+
+@pytest.mark.asyncio
+async def test_release_rechecks_verification_after_offer(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    (project / "RELEASING.md").write_text("Release steps")
+    _git(project, "add", "RELEASING.md")
+    _git(project, "commit", "-qm", "Release instructions")
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _release_ready(state)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    monkeypatch.setattr(panel, "_start_stream_task", lambda: pytest.fail("must not release"))
+    ui.published.record_check(state.shipped, state.shipped["commit"], "setup", "failed")
+    _buttons(panel)["Release…"].click()
+    assert not panel._shipping and not state.shipped.get("release")
+
+
+@pytest.mark.asyncio
+async def test_direct_confirmation_expires_on_evidence_change(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    original = ui.confirm
+    before = _git(project, "rev-parse", "HEAD")
+
+    async def changed(*args, **kwargs):
+        plan = await original(*args, **kwargs)
+        state.checks_waived = state.last_tree
+        return plan
+
+    monkeypatch.setattr(ui, "confirm", changed)
+    _buttons(panel)["Commit and push"].click()
+    await _until(lambda: "Verification changed" in " ".join(_texts(panel)))
+    assert not state.shipped and before == _git(project, "rev-parse", "HEAD")
+
+
+@pytest.mark.asyncio
+async def test_clean_copy_recovery_refreshes_actions(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QInputDialog
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    (project / "RELEASING.md").write_text("Release the project.")
+    _git(project, "add", "RELEASING.md")
+    _git(project, "commit", "-qm", "Release instructions")
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    _release_ready(state)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: "Release…" in _buttons(panel) and not panel._shipping)
+    results = iter(["failed", "passed"])
+
+    async def check(root, revision, command, current):
+        return next(results)
+
+    monkeypatch.setattr(ui.published, "clean_check", check)
+    for passed in (False, True):
+        _buttons(panel)["Verify local commit…"].click()
+        dialog = next(d for d in panel.findChildren(QInputDialog) if d.isVisible())
+        dialog.setTextValue("pytest")
+        dialog.accept()
+        await _until(
+            lambda: (
+                ("Release…" in _buttons(panel)) == passed and ("Push" in _buttons(panel)) == passed
+            )
+        )
+        assert ("Merge readiness · Blocked" in panel._publication_report[1].content) != passed
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_never_ran_is_not_held_against_the_commit(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QInputDialog
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    _buttons(panel)["Verify local commit…"].click()
+    dialog = next(d for d in panel.findChildren(QInputDialog) if d.isVisible())
+    # A command the runner always refuses can't be submitted at all.
+    dialog.setTextValue("pip install -e . && pytest")
+    assert not dialog.action.isEnabled() and "can't run here" in dialog.labelText()
+    dialog.accept()
+    assert dialog.isVisible()
+    # A program that doesn't exist never starts: nothing is recorded.
+    dialog.setTextValue("polyglot-no-such-program --version")
+    assert dialog.action.isEnabled()
+    dialog.accept()
+    await _until(lambda: any("Nothing ran and nothing was recorded" in t for t in _texts(panel)))
+    await _until(lambda: not panel._shipping)
+    assert "install_sha" not in state.shipped and not ui.published.blocker(state.shipped)
+    assert "Merge readiness · Blocked" not in chat_review_loop.report(state, {})
+
+
+@pytest.mark.asyncio
+async def test_verification_buttons_are_replaced_not_stacked(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+
+    def verify():
+        return [
+            b.text()
+            for b in panel.findChildren(QPushButton, "reviewLoopAction")
+            if b.isEnabled() and b.text().startswith("Verify")
+        ]
+
+    assert verify() == ["Verify local commit…"]
+    ui.offer(panel, state)
+    await _until(lambda: not panel._shipping and "Push" in _buttons(panel))
+    assert verify() == ["Verify local commit…"]
+    _buttons(panel)["Push"].click()
+    await _until(lambda: not panel._shipping and state.shipped.get("pushed"), timeout=10)
+    assert verify() == ["Verify published commit…"]
+
+
+@pytest.mark.asyncio
+async def test_reopen_and_revalidate_unidentified_failure(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QInputDialog
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    (project / "RELEASING.md").write_text("Release steps.")
+    _git(project, "add", "RELEASING.md")
+    _git(project, "commit", "-qm", "Release instructions")
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _release_ready(state)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: "Release…" in _buttons(panel) and not panel._shipping)
+    _buttons(panel)["Release…"].setEnabled(False)
+    state.shipped.update(install_sha=state.shipped["commit"], install_result="failed")
+    saved = type(state).from_json(state.to_json())
+    panel._saved_loop = saved
+    ui.offer(panel, saved)
+    assert "Release…" not in _buttons(panel)
+
+    async def check(root, revision, command, current):
+        assert current() and command == "pytest"
+        return "passed"
+
+    monkeypatch.setattr(ui.published, "clean_check", check)
+    _buttons(panel)["Revalidate earlier failure…"].click()
+    dialog = next(d for d in panel.findChildren(QInputDialog) if d.isVisible())
+    assert "replacement" in dialog.labelText()
+    dialog.setTextValue("pytest")
+    dialog.accept()
+    await _until(lambda: "Release…" in _buttons(panel))
+    assert "Revalidate earlier failure…" not in _buttons(panel)
+    assert not ui.published.blocker(saved.shipped)
+
+
+@pytest.mark.asyncio
+async def test_destination_can_require_local_checks_for_optional_loop(qtbot, project, monkeypatch):
+    from types import SimpleNamespace
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    preview = SimpleNamespace(target="github.com/acme/repo")
+    assert not state.config.require_checks and not state.checks
+    panel._save_setting(ui.repo_key(preview.target) + ".rules", {"local": True})
+    assert "Local checks" in ui._direct_problem(panel, state, preview, before=True)
+    _release_ready(state)
+    assert not ui._direct_problem(panel, state, preview, before=True)
+
+
+@pytest.mark.asyncio
+async def test_copy_failure_keeps_prior_verification_evidence(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QInputDialog
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    record = state.shipped
+    ui.published.record_check(record, record["commit"], "pytest", "failed")
+    previous = record.copy()
+
+    def cannot_write(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ui.published, "_export", cannot_write)
+    _buttons(panel)["Verify local commit…"].click()
+    dialog = next(d for d in panel.findChildren(QInputDialog) if d.isVisible())
+    dialog.setTextValue("python --version")
+    dialog.accept()
+    await _until(lambda: any("Could not prepare a temporary copy" in t for t in _texts(panel)))
+    await _until(lambda: not panel._shipping)
+    assert state.shipped == previous
+    assert "failed" in ui.published.blocker(state.shipped)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "diagnostic", ["Error executing command: No such file", "No module named pytest"]
+)
+async def test_child_diagnostic_cannot_discard_failure(project, monkeypatch, diagnostic):
+    from polyglot_ai.core.ai.tools.shell_tools import shell_exec
+    from polyglot_ai.core.ai import tool_results
+
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    (project / "pytest.py").write_text(f"print({diagnostic!r})\nraise SystemExit(1)\n")
+    command = "python -m pytest tests/backend"
+    output = await shell_exec(Sandbox(project), {"command": command})
+    assert diagnostic in output and tool_results.command_outcome(output) == "failed"
+    for result in (
+        output,
+        str(output),
+        tool_results.restore(str(output), *tool_results.stored_status(output)),
+    ):
+        old = _coverage_check(command, result)
+        assert not old["runner_missing"] and not old["passed"]
+        other = _coverage_check("pytest tests/frontend")
+        assert chat_review_loop.combine_checks([old, other]) == [old, other]
+
+
+@pytest.mark.asyncio
+async def test_real_start_error_survives_shell_and_saved_review(project, monkeypatch):
+    from polyglot_ai.core.ai.tools.shell_tools import shell_exec
+    from polyglot_ai.core.ai import tool_results
+    from polyglot_ai.core.review.loop import LoopConfig
+
+    monkeypatch.setenv("PATH", str(project))
+    output = await shell_exec(Sandbox(project), {"command": "pytest tests/backend"})
+    assert isinstance(output, CommandStartError)
+    assert tool_results.command_outcome(output) == "start_error"
+    old = _coverage_check("pytest tests/backend", output)
+    state = LoopState(LoopConfig(), "task", checks=[old])
+    other = _coverage_check("make test")
+    restored = LoopState.from_json(state.to_json()).checks
+    assert chat_review_loop.combine_checks([*restored, other]) == [other]
+    old.pop("start_error")
+    restored = LoopState.from_json(state.to_json()).checks
+    assert not restored[0]["runner_missing"]
+    assert len(chat_review_loop.combine_checks([*restored, other])) == 2
+
+
+@pytest.mark.asyncio
+async def test_inspection_failure_is_not_a_command_attempt(qtbot, project, monkeypatch):
+    from PyQt6.QtWidgets import QInputDialog
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    record = state.shipped
+    original = ui.ship.verify_commit
+    calls = []
+
+    def unavailable(*args):
+        raise ui.ship.ShipError("unavailable")
+
+    async def run(root, sha, command, current):
+        calls.append(command)
+        return "passed"
+
+    def submit(command):
+        _buttons(panel)["Verify local commit…"].click()
+        dialog = next(d for d in panel.findChildren(QInputDialog) if d.isVisible())
+        dialog.setTextValue(command)
+        dialog.accept()
+
+    monkeypatch.setattr(ui.published, "clean_check", run)
+    monkeypatch.setattr(ui.ship, "verify_commit", unavailable)
+    submit("pytest")
+    await _until(lambda: not panel._shipping and record.get("setup_check") == "incomplete")
+    assert not calls and "install_result" not in record
+    assert ui.published.blocker(record) == "Commit inspection incomplete"
+    monkeypatch.setattr(ui.ship, "verify_commit", original)
+    submit("python --version")
+    await _until(lambda: not panel._shipping and record.get("install_result") == "passed")
+    assert not ui.published.blocker(record) and calls == ["python --version"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["same", "already_loading", "detached", "replacement"])
+async def test_clean_copy_result_stays_with_original_revision(
+    qtbot, project, monkeypatch, db, reload
+):
+    from PyQt6.QtWidgets import QInputDialog
+    from polyglot_ai.core.review import published
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    conversation = panel._current_conversation
+    conv_id = conversation.id = await db.create_conversation("Verification", state.builder_id)
+    await db.set_review_loop(conv_id, state.to_json())
+    panel._db = db
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def check(*args):
+        started.set()
+        await finish.wait()
+        return "failed"
+
+    monkeypatch.setattr(published, "clean_check", check)
+    if reload == "already_loading":
+        waiting = asyncio.Event()
+
+        async def delayed_get_messages(_):
+            waiting.set()
+            await started.wait()
+            return []
+
+        monkeypatch.setattr(db, "get_messages", delayed_get_messages)
+        task = asyncio.create_task(panel._load_conversation(conv_id))
+        await asyncio.wait_for(waiting.wait(), 3)
+
+    _buttons(panel)["Verify local commit…"].click()
+    dialog = next(d for d in panel.findChildren(QInputDialog) if d.isVisible())
+    dialog.setTextValue("pytest")
+    dialog.accept()
+    await asyncio.wait_for(started.wait(), 5)
+    try:
+        if reload == "same":
+            await panel._load_conversation(conv_id)
+        elif reload == "already_loading":
+            await task
+        else:
+            panel._current_conversation = Conversation(id=999, model=state.builder_id)
+            if reload == "replacement":
+                replacement = LoopState.from_json(state.to_json())
+                replacement.shipped["commit"] = "b" * 40
+                await db.set_review_loop(conv_id, replacement.to_json())
+    finally:
+        finish.set()
+    await _until(lambda: not panel._shipping)
+    if reload in ("same", "already_loading"):
+        assert panel._current_conversation is conversation and panel._saved_loop is state
+    saved = LoopState.from_json(await db.get_review_loop(conv_id))
+    if reload == "replacement":
+        assert saved.shipped["commit"] == "b" * 40 and "install_result" not in saved.shipped
+    else:
+        assert saved.shipped["install_result"] == "failed"
+        assert "failed" in published.blocker(saved.shipped)
+
+
+@pytest.mark.asyncio
+async def test_setup_scan_ambiguous_shell_survives_reload(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    (project / "setup.sh").write_text(
+        "cat <<'EOF' | custom-filter | bash\ncat .env.example # private-marker\nEOF\n"
+    )
+    state.approved["setup.sh"] = ui.ship.fingerprint(project, "setup.sh")
+    state.approved[".env.example"] = [0, "private", "template", "withheld"]
+    await ui.show_card(panel, state)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    restored = LoopState.from_json(state.to_json())
+    assert restored.shipped["setup_check"] == "incomplete"
+    assert "heredoc" in ui.published.blocker(restored.shipped)
+    report = chat_review_loop.report(restored, {})
+    assert "Review its input" in report and "private-marker" not in report
+    assert "Merge readiness · Blocked" in report
