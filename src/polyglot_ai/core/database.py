@@ -118,7 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_pr_reviews_conversation ON pr_reviews(conversatio
 """
 
 # Latest schema version
-LATEST_VERSION = 27
+LATEST_VERSION = 28
 
 
 class Database:
@@ -170,6 +170,7 @@ class Database:
             25: self._reindex_publications,
             26: self._reindex_publications,
             27: self._reindex_publications,
+            28: self._reindex_publications,
         }
         assert max(migration_steps) == LATEST_VERSION, (
             f"LATEST_VERSION ({LATEST_VERSION}) != max migration ({max(migration_steps)})"

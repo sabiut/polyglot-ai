@@ -3971,3 +3971,151 @@ def test_setup_scan_escaped_python_literal_with_unknown_folder_is_incomplete(rep
     _git(repo, "commit", "-qm", "unknown folder")
     result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
     assert result["setup_check"] == "incomplete"
+
+
+@pytest.mark.parametrize(
+    "source,body,required",
+    [
+        ("setup.sh", "cd api\npython3 <<'EOF'\nopen('.env.example')\nEOF", "api/.env.example"),
+        ("setup.sh", "cd api && python3 <<'EOF'\nopen('.env.example')\nEOF", "api/.env.example"),
+        ("setup.sh", "cd api\nsh <<'EOF'\ncat .env.example\nEOF", "api/.env.example"),
+        ("setup.sh", "cd api\n(cd ../web && true)\ncat .env.example", "api/.env.example"),
+        ("setup.sh", "pushd api\npushd ../web\npopd\ncat .env.example", "api/.env.example"),
+        ("setup.sh", "cd api\necho $(cat .env.example)", "api/.env.example"),
+        ("setup.sh", "cd api\ncat .env.example", "api/.env.example"),
+        ("setup.sh", "cat .env.example\ncd api", ".env.example"),
+        ("setup.sh", 'cat "$ROOT/$SERVICE/api/.env.example"', "api/.env.example"),
+        ("setup.sh", 'cat "${ROOT}/${SERVICE}/web/.env.example"', "web/.env.example"),
+        ("setup.sh", 'cat "$(pwd)/$SERVICE/api/.env.example"', "api/.env.example"),
+        ("setup.sh", 'cat "$HOME/$SERVICE/api/.env.example"', None),
+        (
+            ".gitlab-ci.yml",
+            "job:\n  before_script: [cd api]\n  script: [cat .env.example]",
+            "api/.env.example",
+        ),
+        (
+            ".gitlab-ci.yml",
+            "default:\n  before_script: [cd api]\njob:\n  script: cat .env.example",
+            "api/.env.example",
+        ),
+        (
+            ".gitlab-ci.yml",
+            "job:\n  before_script: [cd api]\n  script: [ls]\n  after_script: [cat .env.example]",
+            ".env.example",
+        ),
+        (
+            ".github/workflows/ci.yml",
+            "defaults:\n  run:\n    working-directory: api\njobs:\n  test:\n    steps:\n      - run: cat .env.example\n        working-directory: web",
+            "web/.env.example",
+        ),
+        (
+            ".github/workflows/ci.yml",
+            "defaults:\n  run:\n    working-directory: api\njobs:\n  test:\n    defaults:\n      run:\n        working-directory: web\n    steps:\n      - run: cat .env.example",
+            "web/.env.example",
+        ),
+        (
+            "Dockerfile",
+            "FROM base AS build\nWORKDIR api\nFROM build AS other\nFROM other\nRUN cat .env.example",
+            "api/.env.example",
+        ),
+        (
+            "Dockerfile",
+            "FROM base AS build\nWORKDIR api\nFROM alpine\nRUN cat .env.example",
+            ".env.example",
+        ),
+        (
+            "Dockerfile",
+            "FROM base AS build\nWORKDIR api\nFROM build\nCOPY .env.example /app/",
+            ".env.example",
+        ),
+        (
+            "Dockerfile",
+            "FROM alpine AS base\nCOPY . /app\nWORKDIR /app/api\nFROM base\nRUN cat .env.example",
+            "api/.env.example",
+        ),
+        (
+            "Dockerfile",
+            "FROM base\nWORKDIR api\nRUN --mount=type=bind,src=.env.example,target=/tmp/env cat /tmp/env",
+            ".env.example",
+        ),
+    ],
+)
+def test_setup_scan_directory_precedence(repo, source, body, required):
+    _assert_setup_paths(repo, source, body, [required] if required else [])
+
+
+@pytest.mark.parametrize(
+    "script,required",
+    [
+        (
+            "import os, subprocess\nos.chdir('api')\nsubprocess.run(['cat','.env.example'])",
+            "api/.env.example",
+        ),
+        ("from os import chdir as move\nmove('api')\nopen('.env.example')", "api/.env.example"),
+        ("import os\nos.chdir('api')\nos.system('cat .env.example')", "api/.env.example"),
+        (
+            "import os,subprocess\nos.chdir('api')\nsubprocess.run(['cp','.env.example','out'],cwd='../web')",
+            "web/.env.example",
+        ),
+        ("import os\nopen('.env.example')\nos.chdir('api')", ".env.example"),
+        (
+            "import os\nos.chdir('web')\nos.chdir('../api')\nopen('.env.example')",
+            "api/.env.example",
+        ),
+        (
+            "def load(p): return open(p)\nload('api/.env.example')\nopen('api/.env.example','w')",
+            "api/.env.example",
+        ),
+        ("match 1:\n case 1: open('my api/.env.example')", "my api/.env.example"),
+        (
+            "import os\nmatch 1:\n case 1: os.system('cat \"my api/.env.example\"')",
+            "my api/.env.example",
+        ),
+        ("import os\nos.symlink('.env.example','api/.env')", "api/.env.example"),
+        ("import os\nos.symlink('../api/.env.example','web/.env')", "api/.env.example"),
+        (
+            "import os\nos.chdir('web')\nos.symlink(src='.env.example',dst='../api/.env')",
+            "api/.env.example",
+        ),
+    ],
+)
+def test_setup_scan_python_directory_and_file_roles(repo, script, required):
+    _assert_setup_paths(repo, "setup.sh", "python3 <<'EOF'\n" + script + "\nEOF", [required])
+
+
+def _assert_setup_paths(repo, source, body, required):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body + "\n")
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "setup paths")
+    sha = _git(repo, "rev-parse", "HEAD")
+    targets = [".env.example", "api/.env.example", "web/.env.example", "my api/.env.example"]
+    expected = [f"{name} (referenced by {source})" for name in required]
+    assert published.references(repo, targets) == expected
+    _write(repo / source, "")
+    result = published.inspect_commit(repo, sha, targets)
+    assert result["setup_check"] == "checked"
+    assert result["missing_inputs"] == ", ".join(expected)
+
+
+@pytest.mark.parametrize(
+    "source,body",
+    [
+        (
+            "Dockerfile",
+            "FROM alpine AS base\nCOPY . /app\nWORKDIR /app/api\nFROM base\nRUN cat .env.example",
+        ),
+        ("setup.sh", 'ROOT=.\nSERVICE=api\ncat "$ROOT/$SERVICE/.env.example"'),
+    ],
+)
+def test_setup_scan_inherited_or_dynamic_directory(repo, source, body):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body + "\n")
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "inherited folder")
+    for revision in (None, _git(repo, "rev-parse", "HEAD")):
+        assert published.references(repo, ["api/.env.example"], revision) == [
+            f"api/.env.example (referenced by {source})"
+        ]

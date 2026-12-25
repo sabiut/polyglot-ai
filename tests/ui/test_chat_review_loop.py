@@ -10471,7 +10471,7 @@ async def test_clean_copy_check_is_opt_in_and_recorded(qtbot, project, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [None, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+@pytest.mark.parametrize("stale", [None, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
 async def test_reopened_excluded_setup_template_blocks_merge(qtbot, project, monkeypatch, stale):
     from polyglot_ai.ui.panels import chat_loop_ship as ui, chat_merge
     from types import SimpleNamespace

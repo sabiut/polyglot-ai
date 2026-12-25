@@ -9,6 +9,13 @@ from enum import Enum, auto
 import posixpath
 import re
 
+from .setup_paths import Directory
+
+
+# Keep the current directory in the same branch snapshots as variables.
+# This key cannot be a Python identifier.
+_CWD = "<working-directory>"
+
 
 class FileAccess(Enum):
     """Dependency of an operation on the original contents or existence of a path."""
@@ -146,6 +153,16 @@ class PythonAccess(ast.NodeVisitor):
         self.unparsed = []
         self.steps = 0
         self.catching = False
+        self.directories = {}
+
+    @property
+    def cwd(self):
+        bound = self.bindings.get(_CWD)
+        return Directory(bound.values[0]) if bound else Directory()
+
+    def _directory(self, node):
+        values = self._values(node)
+        return self.cwd.enter(values[0] if len(values) == 1 else None)
 
     def _binding(self, name):
         return self.bindings.get(name, _Binding((name,)))
@@ -232,13 +249,13 @@ class PythonAccess(ast.NodeVisitor):
                     return True
         return False
 
-    def _record(self, node, access):
+    def _record(self, node, access, directory=None):
         values = self._values(node)
         if access.requires_input and self._unresolved(node, values):
             raise ValueError("Unresolved Python template path.")
         for path in values:
             if path and ".env." in path:
-                self.accesses.append((path, access))
+                self.accesses.append(((directory or self.cwd).resolve(path), access))
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -421,6 +438,8 @@ class PythonAccess(ast.NodeVisitor):
                     continue
                 self._tick()
                 self.bindings = state.bindings
+                if hasattr(statement, "lineno"):
+                    self.directories.setdefault(statement.lineno, set()).add(self.cwd)
                 if self.catching and _may_raise(statement):
                     _extend(following, [_State(self.bindings.copy(), _Exit.RAISE)])
                 _extend(following, self._step(statement))
@@ -699,7 +718,10 @@ class PythonAccess(ast.NodeVisitor):
 
     def _classify(self, node, name):
         method = name.rsplit(".", 1)[-1]
-        if name in ("open", "builtins.open", "io.open", "codecs.open"):
+        if name == "os.chdir":
+            directory = self._directory(_arg(node, 0, "path"))
+            self.bindings[_CWD] = _Binding(values=(directory.path,))
+        elif name in ("open", "builtins.open", "io.open", "codecs.open"):
             mode = _arg(node, 1, "mode")
             self._record(
                 _arg(node, 0, "file", "filename"),
@@ -725,9 +747,12 @@ class PythonAccess(ast.NodeVisitor):
                 FileAccess.READ_WRITE if name in _MUTATIONS else FileAccess.READ,
             )
         elif name == "os.symlink":
-            # The link is created, but it is only useful if what it points at exists.
-            self._record(_arg(node, 0, "src"), FileAccess.READ)
-            self._record(_arg(node, 1, "dst"), FileAccess.WRITE)
+            # A relative target is interpreted from the link's parent.
+            link = _arg(node, 1, "dst")
+            for dest in self._values(link):
+                parent = self.cwd.enter(posixpath.dirname(dest) or ".") if dest else Directory(None)
+                self._record(_arg(node, 0, "src"), FileAccess.READ, parent)
+            self._record(link, FileAccess.WRITE)
         elif name in ("fileinput.input", "fileinput.FileInput"):
             files = self._capture(_arg(node, 0, "files"))
             for item in files.items if files.items is not None else [files]:
@@ -754,6 +779,12 @@ class PythonAccess(ast.NodeVisitor):
                 if method in ("rename", "replace"):
                     self._record(_arg(node, 0, "target"), FileAccess.WRITE)
         if method in _COMMANDS:
+            cwd = _arg(node, len(node.args), "cwd")
+            directory = (
+                self._directory(cwd)
+                if cwd is not None and not (isinstance(cwd, ast.Constant) and cwd.value is None)
+                else self.cwd
+            )
             arg = _arg(node, 0, "args", "command", "cmd")
             command = self._capture(arg)
             if command.items is not None:
@@ -771,16 +802,17 @@ class PythonAccess(ast.NodeVisitor):
                         self._record(
                             command.items[1],
                             FileAccess.READ if values[0] == "cp" else FileAccess.READ_WRITE,
+                            directory,
                         )
-                        self._record(command.items[2], FileAccess.WRITE)
+                        self._record(command.items[2], FileAccess.WRITE, directory)
                         break
                     self.commands.append(
-                        [v if v is not None else "__unknown_arg__" for v in values]
+                        (directory, [v if v is not None else "__unknown_arg__" for v in values])
                     )
             elif command.unresolved:
                 raise ValueError("Unresolved Python command.")
             else:
-                self.commands.extend(value for value in command.values if value)
+                self.commands.extend((directory, value) for value in command.values if value)
 
 
 def _parse(text):
@@ -824,9 +856,11 @@ def inspect_python(script):
         tree = _parse(repaired)
     if tree is not None:
         result.visit(tree)
-        known = {path for path, _ in result.accesses}
+        known = {path for path, role in result.accesses if role.requires_input}
         result.accesses.extend(
-            (path, FileAccess.READ) for path in _escaped(tree) if path not in known
+            (path, FileAccess.READ)
+            for path in _escaped(tree, result.directories)
+            if path not in known
         )
         return result
 
@@ -885,6 +919,24 @@ def flat_scan(script):
     tree = _parse(script)
     if tree is None:
         raise ValueError("Unresolved Python control flow.")
+    # When flow is unavailable we cannot determine which chdir ran.
+    directory = (
+        Directory(None)
+        if any(
+            (isinstance(n, ast.Attribute) and n.attr == "chdir")
+            or (
+                isinstance(n, ast.ImportFrom)
+                and n.module == "os"
+                and any(a.name == "chdir" for a in n.names)
+            )
+            for n in ast.walk(tree)
+        )
+        else Directory()
+    )
+    aliases = PythonAccess()
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            aliases.visit(n)
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     for node in ast.walk(tree):
         if not (
@@ -908,11 +960,19 @@ def flat_scan(script):
         values = (node.value,) if top is node else PythonAccess()._values(top)
         if len(values) != 1 or values[0] is None:
             raise ValueError("Unresolved Python template path.")
-        if any(char.isspace() for char in values[0]):
-            # "cp api/.env.example .env" handed to a shell.
-            result.commands.append(values[0])
-        elif (values[0], FileAccess.READ) not in result.accesses:
-            result.accesses.append((values[0], FileAccess.READ))
+        # Whitespace is legal in filenames. Parse command text only in
+        # the command slot of a recognized launcher, never based on spelling.
+        call = parents.get(user) if isinstance(user, ast.keyword) else user
+        if (
+            isinstance(call, ast.Call)
+            and any(name.rsplit(".", 1)[-1] in _COMMANDS for name in aliases._names(call.func))
+            and _arg(call, 0, "args", "command", "cmd") is top
+        ):
+            result.commands.append((directory, values[0]))
+        else:
+            entry = (directory.resolve(values[0]), FileAccess.READ)
+            if entry not in result.accesses:
+                result.accesses.append(entry)
     return result
 
 
@@ -930,7 +990,7 @@ def _template_literals(tree):
         yield node, top, parents
 
 
-def _escaped(tree):
+def _escaped(tree, directories):
     """Template literals that leave the code the tracker follows.
 
     Function bodies are read where they are defined, without their callers, so
@@ -985,8 +1045,13 @@ def _escaped(tree):
         values = PythonAccess()._values(_literal_root(node, parents))
         if len(values) != 1 or values[0] is None:
             raise ValueError("Unresolved Python template path.")
-        if values[0] not in found:
-            found.append(values[0])
+        statement = node
+        while statement in parents and not isinstance(statement, ast.stmt):
+            statement = parents[statement]
+        for cwd in directories.get(statement.lineno, (Directory(),)):
+            path = cwd.resolve(values[0])
+            if path not in found:
+                found.append(path)
     return found
 
 

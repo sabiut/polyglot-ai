@@ -6,7 +6,7 @@ import pytest
 @pytest.mark.asyncio
 async def test_schema_created(db):
     row = await db.fetchone("SELECT MAX(version) as v FROM schema_version")
-    assert row["v"] == 27
+    assert row["v"] == 28
 
 
 @pytest.mark.asyncio
@@ -338,6 +338,7 @@ async def test_pending_publication_matches_verified_source_and_recovers_replaced
         (15, 25),
         (16, 26),
         (17, 27),
+        (18, 28),
     ],
 )
 async def test_setup_scan_upgrade_reindexes_old_success_before_chat_reopens(db, scan, upgrade):
