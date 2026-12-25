@@ -1403,3 +1403,63 @@ async def test_manifest_tracks_renames_deletions_and_binary_with_partial_stats(o
     del saved.versions["image.png"]
     saved.coverage["skipped"] = []
     assert not saved.has_coverage_record()
+
+
+@pytest.mark.asyncio
+async def test_reviewer_context_pr_credits_only_accepted_diff(origin, fetch):
+    origin.branch()
+    origin.write("large.py", "value = 1\n" * 3500)
+    origin.commit()
+    model = _model(StreamChunk(finish_reason="error", error_kind="context"), _reply())
+    model.model_id = "gpt-6.3"
+    work = _work(fetch(origin), origin.pull())
+    await work.read(model)
+    assert len(model.provider.requests) == 2
+    assert "value = 1" in str(model.provider.requests[0]["messages"])
+    assert "value = 1" not in str(model.provider.requests[1]["messages"])
+    assert "large.py" in work.review.coverage["unseen"]
+    assert "large.py" not in work.review.coverage["sent"]
+
+
+@pytest.mark.asyncio
+async def test_context_pr_omission_notice_is_not_partial_content(origin, fetch, monkeypatch):
+    from polyglot_ai.core.ai import context_budget
+
+    origin.branch()
+    origin.write("large.py", "value = 1\n" * 3000)
+    origin.commit()
+    model = _model([("loop_changes", {"path": "large.py"})], _reply())
+    model.budget = 5000
+    work = _work(fetch(origin), origin.pull())
+    original = context_budget.prepare
+
+    def limited(messages, *args, **kwargs):
+        if len(messages) > 1:
+            kwargs["input_cap"] = (
+                kwargs["prefix"].cost(*args[:2]) + context_budget.estimate(messages[:1]) + 190
+            )
+        return original(messages, *args, **kwargs)
+
+    monkeypatch.setattr(context_budget, "prepare", limited)
+    await work.read(model)
+    assert "Read omitted" in str(model.provider.requests[-1]["messages"])
+    assert work.review.coverage["omitted"] == work.review.coverage["unseen"] == ["large.py"]
+    assert not work.review.coverage["partly"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_patch", [True, False])
+async def test_context_pr_security_requires_own_accepted_patch_pages(origin, fetch, read_patch):
+    origin.branch()
+    origin.write("upload.py", "v=1\n" * 3000)
+    origin.commit()
+    work = _work(fetch(origin), origin.pull(), "deep")
+    await work.read(_model(_reply()))
+    assert "upload.py" in work.review.coverage["sent"]
+    calls = [("loop_changes", {"path": "upload.py", "offset": offset}) for offset in (0, 12000)]
+    model = _model(_reply(), *([calls] if read_patch else []), _reply())
+    model.budget = 1000
+    await work.secure(model)
+    assert bool(work.review.security.get("reviewed")) == read_patch
+    assert bool(work.review.security.get("error")) != read_patch
+    assert "upload.py" in work.review.coverage["sent"]

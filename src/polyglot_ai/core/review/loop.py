@@ -398,6 +398,10 @@ class LoopState:
     verification_plan: list[str] = field(default_factory=list)
     verification_only: bool = False
     evidence_verified: bool = False
+    # Ordering hints only. Never part of approved patch coverage.
+    review_progress_key: str = ""
+    review_progress: dict[str, str] = field(default_factory=dict)
+    review_offsets: dict[str, int] = field(default_factory=dict)
     patch_coverage: dict[str, str] = field(default_factory=dict)
     patch_manifest: dict[str, str] = field(default_factory=dict)
     rename_sources: list[str] = field(default_factory=list)
@@ -739,6 +743,9 @@ class LoopState:
             "verification_plan",
             "verification_only",
             "evidence_verified",
+            "review_progress_key",
+            "review_progress",
+            "review_offsets",
             "patch_coverage",
             "patch_manifest",
             "rename_sources",
@@ -867,7 +874,15 @@ def _valid_usage(item):
         and all(isinstance(item.get(k, ""), str) for k in ("phase", "model"))
         and all(
             type(item.get(k, 0)) is int and item.get(k, 0) >= 0
-            for k in ("in", "out", "cached", "saved_tokens")
+            for k in (
+                "in",
+                "out",
+                "cached",
+                "saved_tokens",
+                "estimated_input",
+                "input_limit",
+                "context_retries",
+            )
         )
         and all(isinstance(item.get(k, False), bool) for k in ("request", "compacted"))
         and item.get("cached", 0) <= item.get("in", 0)
@@ -986,7 +1001,13 @@ def _checked(name: str, value, default):
     ):
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
             return value
-    elif name in ("patch_coverage", "patch_manifest"):
+    elif name == "review_offsets":
+        if isinstance(value, dict) and all(
+            isinstance(path, str) and type(offset) is int and 0 < offset < 2**31
+            for path, offset in value.items()
+        ):
+            return value
+    elif name in ("patch_coverage", "patch_manifest", "review_progress"):
         if isinstance(value, dict) and all(
             isinstance(path, str)
             and isinstance(digest, str)
@@ -2669,6 +2690,23 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
             # The heading names the reviewer and the approval line gives the round.
             return f"Built by {builder}."
         return f"{builder} built it. {reviewer} reviewed it and approved after {rounds}."
+    if state.stopped_in == Phase.REVIEW.value and state.stop in (
+        Stop.FAILED,
+        Stop.LIMIT,
+        Stop.STOPPED,
+    ):
+        attempt = state.round + 1
+        count = sum(
+            row.get("phase") == f"review {attempt}" and bool(row.get("request"))
+            for row in state.usage
+        )
+        if count:
+            return (
+                f"{reviewer} started review round {attempt} and completed {count} "
+                f"request{'s' if count != 1 else ''} across attempts. No verdict was recorded for this round."
+            )
+        if not state.round:
+            return f"{builder} finished building. The first review has no verdict yet."
     if not state.round:
         return f"{builder} is building. {reviewer} has not reviewed anything yet."
     if _approved_but_unchecked(state):
@@ -2884,12 +2922,27 @@ def needs_manual_review(state, *, require_checks=True):
     return not all(ok for _, ok in approval_checks(state, require_checks=require_checks))
 
 
+def stop_title(state: LoopState, stop: Stop | None) -> str:
+    if state.paused_for_checks:
+        return CHECKS_LEFT_TEXT
+    if stop == Stop.FAILED and (
+        "Review context exhausted." in state.stop_detail
+        or "This request exceeds the input budget" in state.stop_detail
+    ):
+        return (
+            "Paused: review context exhausted"
+            if state.stopped_in == Phase.REVIEW.value
+            else "Paused: request context exhausted"
+        )
+    return STOP_TEXT.get(stop, "Review loop stopped")
+
+
 def report(
     state: LoopState, names: dict[str, str], *, sections: list[tuple[str, str]] | None = None
 ) -> str:
     """The loop's result, the outcome first and the bookkeeping last."""
     stop = Stop(state.stop) if state.stop else None
-    title = STOP_TEXT.get(stop, "Review loop") if stop else "Review loop"
+    title = stop_title(state, stop) if stop else "Review loop"
     # "Not converged" is about a review's outcome: before the first
     # review it only made a pause read like a failed one.
     converged = "converged" if state.converged else "not converged"
@@ -2903,8 +2956,6 @@ def report(
 
     if state.converged and published.blocker(state.shipped):
         title += " · merge blocked"
-    if state.paused_for_checks:
-        title = CHECKS_LEFT_TEXT
     lines = [
         f"**Review loop: {title}**"
         + (f" ({converged})" if state.round and not audit_waiting else "")
@@ -3137,6 +3188,10 @@ def report(
     lines.append(
         "Findings: " + ", ".join(f"{n} {s}" for s, n in counts.items() if n)
         if any(counts.values())
+        else "Findings pending · no reviewer verdict"
+        if not state.round
+        and state.stopped_in == Phase.REVIEW.value
+        and stop in (Stop.FAILED, Stop.STOPPED, Stop.LIMIT)
         else "Findings: none"
     )
     open_items = [f for f in state.ledger.values() if f.status in ("open", "disputed")]

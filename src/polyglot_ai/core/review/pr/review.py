@@ -39,6 +39,7 @@ from polyglot_ai.core.review.loop import (
 from polyglot_ai.core.review.loop_changes import Changes
 from polyglot_ai.core.review.loop_reviewer import (
     CHANGES_PAGE,
+    contiguous_end,
     LOOP_CHANGES_TOOL,
     ReviewerFailed,
     ReviewRound,
@@ -639,9 +640,10 @@ class Reviewer:
         if not isinstance(name, str) or not name:
             return
         path = normal_path(name, self.snapshot.changes.paths)
-        if sent is None:
+        status = tool_results.delivery(original, sent)
+        if status is tool_results.Delivery.OMITTED:
             self.omitted_reads.add(path)
-        elif sent != original:
+        elif status is tool_results.Delivery.PARTIAL:
             self.partial_reads.add(path)
         elif call.function_name == "file_read":
             self.opened.add(path)
@@ -660,12 +662,8 @@ class Reviewer:
                 self.pages.setdefault(path, []).append((offset, offset + CHANGES_PAGE))
 
     def _read_whole(self, path: str) -> bool:
-        end = 0
-        for start, stop in sorted(self.pages.get(path, [])):
-            if start > end:
-                return False
-            end = max(end, stop)
-        return end >= len(self.snapshot.changes.for_path(path) or "")
+        patch = self.snapshot.changes.for_path(path)
+        return bool(patch) and contiguous_end(self.pages.get(path, ())) >= len(patch)
 
     async def _tool(self, name: str, arguments: str) -> str:
         self.ensure_active()
@@ -696,7 +694,6 @@ class Reviewer:
                 result=result,
                 own_tools=("file_before",),
                 merge_correction=False,  # PR review reconciles quotes in _with_first.
-                on_delivery=self._delivered if phase == "review" else None,
                 **options,
             )
         except (ReviewerFailed, ValueError) as error:
@@ -721,7 +718,18 @@ class Reviewer:
             raise ReviewStopped(f"{model.name}'s reply had no result the app could read.")
         return result.reply
 
-    async def _findings(self, model: Model, phase: str, source: str, system: str, message: str):
+    async def _findings(
+        self,
+        model: Model,
+        phase: str,
+        source: str,
+        system: str,
+        message: str,
+        *,
+        resize_prompt=None,
+        on_prompt=None,
+        security_delivery=None,
+    ):
         """A reply and its findings, with their quotes looked up."""
         first = []
 
@@ -729,7 +737,17 @@ class Reviewer:
             first.append(reply)
             return evidence_request(reply, Severity.INFO, otherwise=_OTHERWISE)
 
-        reply = await self._ask(model, phase, system, message, follow_up=about_evidence)
+        reply = await self._ask(
+            model,
+            phase,
+            system,
+            message,
+            follow_up=about_evidence,
+            resize_prompt=resize_prompt,
+            on_prompt=on_prompt,
+            on_delivery=security_delivery.delivery.tool if security_delivery else self._delivered,
+            request_missing=security_delivery.request_missing if security_delivery else None,
+        )
         reply = _with_first(first[0] if first else None, reply)
         if not reply.findings and reply.verdict != "approve":
             raise ReviewStopped(f"{model.name} asked for changes without naming any.")
@@ -748,26 +766,42 @@ class Reviewer:
         # when the provider's count is approximate or uses different rename rules.
         review.manifest = sorted(file.path for file in self.snapshot.changes.files)
         review.versions = dict(self.snapshot.versions)
-        diff = changes.render(model.budget)
         self.on_status(f"{model.name} is reading the changes...")
         room = min(_MAX_DISCUSSION, model.budget // 4)
+        diff = ""
+        sent = []
+
+        def render(percent):
+            nonlocal diff
+            diff = changes.render(model.budget * percent // 100)
+            return request(
+                review.pr,
+                self.snapshot,
+                diff,
+                discussion=room * percent // 100,
+                unchanged=self.unchanged,
+                known=self.known,
+            )
+
+        def delivered(prompt):
+            # Credit the accepted request only, never the initial larger draft.
+            for path in sorted(changes.paths):
+                patch = changes.patches.get(path)
+                if patch and patch in diff and patch.strip() in prompt:
+                    sent.append(path)
+
         reply, found = await self._findings(
             model,
             "review",
             "review",
             system_prompt(review.depth),
-            request(
-                review.pr,
-                self.snapshot,
-                diff,
-                discussion=room,
-                unchanged=self.unchanged,
-                known=self.known,
-            ),
+            render(100),
+            resize_prompt=render,
+            on_prompt=delivered,
         )
         review.summary, review.checked = reply.summary, reply.checked
         skipped = {s["path"] for s in self.snapshot.skipped}
-        sent = [p for p in sorted(changes.paths - skipped) if changes.patches.get(p, "") in diff]
+        sent = [p for p in sent if p not in skipped]
         # Reading the head alone cannot account for removed lines in an omitted diff.
         opened = {p for p in self.pages if p in changes.paths and self._read_whole(p)}
         seen = set(sent)
@@ -838,7 +872,23 @@ class Reviewer:
         if not record["wanted"]:
             return found
         self.on_status(f"Security check · {model.name}...")
+        record.pop("reviewed", None)
+        record.pop("error", None)
+        evidence = security.SecurityDelivery(
+            changes, all_paths=depth == "deep", skipped={item["path"] for item in snapshot.skipped}
+        )
         try:
+
+            def render(percent):
+                return request(
+                    self.review.pr,
+                    snapshot,
+                    evidence.render(model.budget * percent // 100),
+                    touched=areas,
+                    unchanged=() if self.secure_all else self.unchanged,
+                    known=self.known,
+                )
+
             _reply, items = await self._findings(
                 model,
                 "security",
@@ -846,20 +896,19 @@ class Reviewer:
                 security.system_prompt(subject="a pull request that another person wrote")
                 + "\n\nAlso:\n"
                 + _DATA_RULE,
-                request(
-                    self.review.pr,
-                    snapshot,
-                    changes.render(model.budget),
-                    touched=areas,
-                    unchanged=() if self.secure_all else self.unchanged,
-                    known=self.known,
-                ),
+                render(100),
+                resize_prompt=render,
+                on_prompt=evidence.prompt,
+                security_delivery=evidence,
             )
         except ReviewStopped as error:
             # The review itself is done: say what is missing, and go on.
             record["error"] = str(error)
             return found
-        record["reviewed"] = True
+        if problem := evidence.problem():
+            record["error"] = problem
+        else:
+            record["reviewed"] = True
         for finding in items:
             finding.category = security.CATEGORY
         return [*found, items]

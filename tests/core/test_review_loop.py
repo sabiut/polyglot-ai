@@ -1818,3 +1818,40 @@ def test_legacy_link_recovered_during_merge_cannot_override_explicit_open():
     assert state.ledger["F1"].status == "open"
     assert state.requirements[0]["status"] == "missing"
     assert decide_after_review(state) != ("done", Stop.APPROVED)
+
+
+def test_reviewer_context_saved_failure_report_and_hints():
+    state = _state()
+    state.phase = "review"
+    state.review_progress = {"a": "a" * 64}
+    state.review_progress_key = "b" * 64
+    state.usage = [
+        dict(
+            phase="review 1",
+            model=state.reviewer_id,
+            request=True,
+            **{"in": 100, "out": 9},
+            estimated_input=15200,
+            input_limit=19200,
+            context_retries=2,
+        )
+    ]
+    state.finish(Stop.FAILED, "Review context exhausted. Input limit 19,200 tokens.")
+    restored = LoopState.from_json(state.to_json())
+    text = report(restored, {})
+    assert "Paused: review context exhausted" in text
+    assert "No verdict was recorded" in text and "has not reviewed anything yet" not in text
+    assert "Findings: none" not in text
+    assert "15,200 of 19,200" in text and "2 automatic context retries" in text
+    assert restored.review_progress == state.review_progress and not restored.patch_coverage
+    assert restored.round == 0 and not restored.converged
+
+
+def test_context_resume_page_offsets_survive_restore_and_are_validated():
+    state = _state()
+    state.review_offsets = {"p": 12000}
+    restored = LoopState.from_json(state.to_json())
+    assert restored.review_offsets == state.review_offsets and not restored.patch_coverage
+    state.review_offsets = {"p": -10}
+    with pytest.raises(ValueError):
+        LoopState.from_json(state.to_json())

@@ -932,7 +932,9 @@ def compact_history(messages, system=""):
         if reads.get(key) == text:
             result[index] = dict(
                 message,
-                content="[Identical to the earlier file_read for this path and range in this request.]",
+                content=tool_results.OmittedRead(
+                    "[Identical to the earlier file_read for this path and range in this request.]"
+                ),
             )
         else:
             reads[key] = text
@@ -1012,6 +1014,20 @@ def efficiency(state):
             if peak
             else f"{role} · {len(rows)} requests · token usage unavailable"
         )
+        planned = [row for row in rows if row.get("input_limit")]
+        if planned:
+            latest = planned[-1]
+            retries = sum(row.get("context_retries", 0) for row in planned)
+            lines.append(
+                f"Latest input estimate · {latest.get('estimated_input', 0):,} of {latest['input_limit']:,} tokens"
+                + (
+                    " · 1 automatic context retry"
+                    if retries == 1
+                    else f" · {retries} automatic context retries"
+                    if retries
+                    else ""
+                )
+            )
         measured = [u["in"] for u in rows if u.get("in")]
         if len(measured) > 1:
             lines.append(

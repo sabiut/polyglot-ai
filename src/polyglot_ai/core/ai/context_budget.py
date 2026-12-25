@@ -13,6 +13,29 @@ from polyglot_ai.core.file_safety import check_blocked_file
 from polyglot_ai.core.security import is_secret_file, scan_content_for_secrets
 
 
+class InputBudgetExceeded(ValueError):
+    """Required request content still exceeds the local planning limit."""
+
+
+def context_window(model: str) -> int:
+    """Local planning ceiling, independent of a provider's advertised maximum."""
+    name = model.rsplit(":", 1)[-1].rsplit("/", 1)[-1].lower()
+    gpt = re.match(r"gpt-([1-9][0-9]{0,2})(?=[.-]|$)", name)
+    if name.startswith(("gemini", "claude")) or (gpt and int(gpt[1]) >= 5):
+        return 96_000
+    return 32_000
+
+
+def input_limit(model, output, window=None):
+    size = context_window(model) if window is None else window
+    return int(size * 0.85) - int(output or 4096)
+
+
+def review_diff_chars(model: str) -> int:
+    """Upper bound only. Reviewers additionally reserve room for tool replies."""
+    return 60_000 if context_window(model) >= 96_000 else 36_000
+
+
 def estimate(value):
     """Conservative planning estimate, not a provider tokenizer."""
     return (_units(value) + 2) // 3 + 8
@@ -256,7 +279,7 @@ def _with_note(first: dict, note: str) -> dict:
 
 
 def _fit_task(
-    turn: list[dict], available: int, notes: str | None = None
+    turn: list[dict], available: int, notes: str | None = None, *, review=False
 ) -> tuple[list[dict], int, bool] | None:
     """Fit the current user message and whole tool exchanges without editing history.
 
@@ -315,6 +338,22 @@ def _fit_task(
             shorten(latest, j, _shorten_result)
             if total > limit:
                 shorten(latest, j, _shorten_calls)
+    if review and steps and total > limit:
+        # A parallel read can still overflow after every result was shortened
+        # individually. Keep all call IDs and full smaller replies when possible.
+        def omit_read(message):
+            if message.get("role") != "tool":
+                return False
+            message["content"] = tool_results.OmittedRead(
+                "[Read omitted for space. Request fewer files per call batch.]"
+            )
+            return True
+
+        for j in sorted(range(len(steps[latest])), key=sizes[latest].__getitem__, reverse=True):
+            if total <= limit:
+                break
+            shorten(latest, j, omit_read)
+
     if total > limit:
         return None
 
@@ -386,16 +425,27 @@ class RequestPrefix:
         return self._system_cost + self._tools_cost + 32
 
 
-def prepare(messages, system, tools, model, output=4096, *, window=None, notes=None, prefix=None):
+def prepare(
+    messages,
+    system,
+    tools,
+    model,
+    output=4096,
+    *,
+    window=None,
+    notes=None,
+    prefix=None,
+    review=False,
+    input_cap=None,
+):
     """Application ceilings. Leave space for response, formatting and provider instructions.
 
     ``notes`` are the task notes for the turn in progress, used only if
     some of its steps have to be left out.
     """
-    name = model.split(":")[-1].lower()
-    if window is None:
-        window = 96000 if name.startswith(("gemini", "claude", "gpt-5")) else 32000
-    limit = int(window * 0.85) - int(output or 4096)
+    limit = input_limit(model, output, window)
+    if input_cap is not None:
+        limit = min(limit, input_cap)
     fixed = prefix.cost(system, tools) if prefix else estimate(system) + estimate(tools) + 32
     available = limit - fixed
     turns = []
@@ -425,9 +475,9 @@ def prepare(messages, system, tools, model, output=4096, *, window=None, notes=N
         if cost > available:
             # The turn in progress is kept, with every call next to its
             # result. Long Agent runs outgrow the budget here.
-            fitted = _fit_task(turn, available, notes)
+            fitted = _fit_task(turn, available, notes, review=review)
             if fitted is None:
-                raise ValueError(
+                raise InputBudgetExceeded(
                     "This request exceeds the input budget even with the earlier steps of "
                     "this task left out. Reduce attached content, project context or enabled "
                     "tools, or start a new conversation."

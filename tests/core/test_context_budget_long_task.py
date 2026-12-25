@@ -396,3 +396,27 @@ def test_the_note_goes_by_what_the_tool_said_not_its_words(length):
         message = {"role": "tool", "content": result}
         _shorten_result(message)
         assert _outcome("shell_exec", message["content"]) == status
+
+
+@pytest.mark.parametrize(
+    "model,large",
+    [
+        ("openai_oauth:gpt-6.3-astra", True),
+        ("GPT-10", True),
+        ("vendor/openai/gpt-7-mini", True),
+        ("claude-opus-5-6", True),
+        ("gemini-helium", True),
+        ("gpt-5.6-sol", True),
+        ("gpt-4o", False),
+        ("gpt-6fake", False),
+        ("gpt-x", False),
+        ("local:unknown", False),
+    ],
+)
+def test_shared_review_context_policy(model, large):
+    from polyglot_ai.core.ai.context_budget import context_window, review_diff_chars
+
+    assert context_window(model) == (96000 if large else 32000)
+    assert review_diff_chars(model) == (60000 if large else 36000)
+    assert prepare([], "", [], model, 8000).limit == (73600 if large else 19200)
+    assert prepare([], "", [], model, 8000, window=24000).limit == 12400

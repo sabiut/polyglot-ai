@@ -226,7 +226,7 @@ class Changes:
         ]
         return "\n".join(lines) or "(no changes)"
 
-    def render(self, max_chars: int) -> str:
+    def render(self, max_chars: int, *, deprioritize=()) -> str:
         """The diff, whole if it fits; otherwise the file list and the smallest patches.
 
         What is left out is named, so the reviewer knows to ask for it
@@ -243,7 +243,7 @@ class Changes:
             )[:max_chars]
         budget = max_chars - len(header) - 200
         shown, left_out = [], []
-        for path in sorted(self.patches, key=lambda p: len(self.patches[p])):
+        for path in sorted(self.patches, key=lambda p: (p in deprioritize, len(self.patches[p]))):
             patch = self.patches[path]
             if len(patch) <= budget:
                 shown.append(patch)
@@ -265,6 +265,7 @@ class Changes:
         budget: int,
         *,
         empty="(All cumulative patches already shown above.)",
+        deprioritize=(),
     ) -> str:
         """Don't send identical patches twice. Keep omitted and differing versions."""
         remaining = Changes()
@@ -275,7 +276,7 @@ class Changes:
             remaining.files.append(change)
             if patch:
                 remaining.patches[change.path] = patch
-        return remaining.render(budget) or empty
+        return remaining.render(budget, deprioritize=deprioritize) or empty
 
     def fingerprints(self):
         return {
@@ -285,7 +286,9 @@ class Changes:
             if patch
         }
 
-    def render_followup(self, recent, delivered, budget, *, unresolved=(), coverage=None):
+    def render_followup(
+        self, recent, delivered, budget, *, unresolved=(), coverage=None, deprioritize=()
+    ):
         """Prioritize changed paths and keep older patches available on demand."""
         if budget <= 0:
             return ""
@@ -298,7 +301,7 @@ class Changes:
         )
         unchanged = sorted(self.paths - needed)
         if not unchanged:
-            return self.render_remaining(recent, delivered, budget)
+            return self.render_remaining(recent, delivered, budget, deprioritize=deprioritize)
         note = (
             "Previously delivered, unchanged this round. Read with loop_changes "
             "scope cumulative as needed: " + ", ".join(unchanged)
@@ -315,7 +318,9 @@ class Changes:
         return (
             note
             + "\n"
-            + relevant.render_remaining(recent, delivered, budget - len(note) - 1, empty="")
+            + relevant.render_remaining(
+                recent, delivered, budget - len(note) - 1, empty="", deprioritize=deprioritize
+            )
         )[:budget]
 
     def for_path(self, path: str) -> str | None:

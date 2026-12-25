@@ -99,29 +99,76 @@ def _skipped(path: str) -> bool:
     return _documentation(path) or _is_test(path)
 
 
+class SecurityDelivery:
+    """Independent evidence for the security pass, never borrowed from the main review."""
+
+    def __init__(self, changes, *, all_paths=False, skipped=()):
+        from .loop_reviewer import PatchDelivery
+
+        self.changes = changes
+        self.inline = ""
+        self.delivery = PatchDelivery(changes, changes, {})
+        targets = (
+            changes.paths
+            if all_paths
+            else {p for p, patch in changes.patches.items() if _areas(p, patch)}
+        )
+        self.required = targets.difference(changes.non_text, skipped)
+        self.has_changes = bool(targets)
+
+    def render(self, budget):
+        self.inline = self.changes.render(budget, deprioritize=self.changes.paths - self.required)
+        return self.inline
+
+    def prompt(self, text):
+        # A task, discussion or finding can itself contain code. Only the
+        # accepted inline diff and delivered patch pages are evidence.
+        if self.inline.strip() and self.inline.strip() in text:
+            self.delivery.prompt(self.inline)
+
+    def request_missing(self):
+        return self.delivery.request_missing(self.required)
+
+    def problem(self):
+        if self.has_changes and not self.required:
+            return "Security review incomplete. No reviewable security patch was available."
+        if any(
+            self.delivery.coverage.get(p) != self.delivery.digests.get(p)
+            or p not in self.delivery.digests
+            for p in self.required
+        ):
+            return "Security review incomplete. The reviewer did not receive all required patches. Retry the security check."
+        return ""
+
+
 def areas(changes) -> list[str]:
     """What a change touches that deserves a security review; [] if nothing does.
 
     Removed lines count as well: taking a permission check away is as
     much a security change as adding a route.
     """
+    return list(
+        dict.fromkeys(
+            name for path, patch in changes.patches.items() for name in _areas(path, patch)
+        )
+    )
+
+
+def _areas(path, patch):
     found = []
-    for path, patch in changes.patches.items():
-        if _PACKAGES.search(path):
-            found.append("packages")
-        if _DEPLOYMENT.search(path):
-            found.append("deployment settings")
-        if _skipped(path):
-            continue
-        lines = "\n".join(
-            line[1:]
-            for line in patch.split("\n")
-            if line[:1] in "+-" and line[:4] not in ("+++ ", "--- ")
-        )
-        found.extend(
-            name for name, where, what in _AREAS if where.search(path) or what.search(lines)
-        )
-    return list(dict.fromkeys(found))
+    if _PACKAGES.search(path):
+        found.append("packages")
+    if _DEPLOYMENT.search(path):
+        found.append("deployment settings")
+    if _skipped(path):
+        return found
+    lines = "\n".join(
+        line[1:]
+        for line in patch.split("\n")
+        if line[:1] in "+-" and line[:4] not in ("+++ ", "--- ")
+    )
+    found.extend(name for name, where, what in _AREAS if where.search(path) or what.search(lines))
+    return found
 
 
 # ── The secret scan's findings ──────────────────────────────────────

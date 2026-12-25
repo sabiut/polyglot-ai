@@ -11017,3 +11017,69 @@ async def test_setup_scan_ambiguous_shell_survives_reload(qtbot, project, monkey
     report = chat_review_loop.report(restored, {})
     assert "Review its input" in report and "private-marker" not in report
     assert "Merge readiness · Blocked" in report
+
+
+@pytest.mark.asyncio
+async def test_reviewer_context_resume_does_not_restart_builder_or_claim_a_verdict(qtbot, project):
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "x = 4\n"), _say("Done.")])
+    read = StreamChunk(
+        tool_calls=[
+            {
+                "index": 0,
+                "id": "r1",
+                "function": {
+                    "name": "loop_changes",
+                    "arguments": json.dumps({"path": "src/upload.py"}),
+                },
+            }
+        ],
+        finish_reason="tool_calls",
+    )
+    error = StreamChunk(finish_reason="error", error_kind="context", delta_content="private marker")
+    reviewer = _Model("openai_oauth", [[read], [error], [error], [error]])
+    panel = _panel(qtbot, project, builder, reviewer)
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and state.stopped_in == "review"
+    assert "Review context exhausted" in state.stop_detail
+    assert "private marker" not in state.stop_detail
+    assert state.round == 0 and not state.converged and not state.patch_coverage
+    assert "src/upload.py" in state.review_progress
+    assert "No verdict was recorded" in chat_review_loop.report(state, {})
+    builder_count = len(builder.requests)
+    notification = chat_review_loop.end_notification(state)[1]
+    reviewer.script = [_verdict("approve")]
+    assert chat_review_loop.resume_loop(panel, state)
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    # Approval normally requests a commit draft, never a new build.
+    assert len(builder.requests) == builder_count + 1
+    assert "Draft the commit message" in builder.requests[-1]["messages"][-1]["content"]
+    assert "Paused: review context exhausted" in notification
+    assert state.round == 1 and state.converged
+    assert not state.review_progress and not state.review_progress_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowance", [190, 650])
+async def test_context_audit_rejects_omitted_or_shortened_only_read(
+    qtbot, project, monkeypatch, allowance
+):
+    from polyglot_ai.core.ai import context_budget
+
+    (project / "src/upload.py").write_text("unique-marker-" + "x" * 11000, encoding="utf-8")
+    reviewer = _Model("openai_oauth", [_audit_read(), _verdict("approve")])
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), reviewer)
+    original = context_budget.prepare
+
+    def limited(messages, *args, **kwargs):
+        if len(messages) > 1:
+            kwargs["input_cap"] = (
+                kwargs["prefix"].cost(*args[:2]) + context_budget.estimate(messages[:1]) + allowance
+            )
+        return original(messages, *args, **kwargs)
+
+    monkeypatch.setattr(context_budget, "prepare", limited)
+    state = await _audit(panel)
+    sent = reviewer.requests[-1]["messages"][-1]["content"]
+    assert ("Read omitted" if allowance == 190 else "left out") in sent
+    assert state.stop == Stop.FAILED and "Insufficient audit coverage" in state.stop_detail
+    assert not state.rounds

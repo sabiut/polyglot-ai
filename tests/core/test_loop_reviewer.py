@@ -513,3 +513,300 @@ async def test_coverage_retry_requires_fresh_verdict(last):
     )
     assert delivery.snapshot() == changes.fingerprints()
     assert result.reply is None and result.text != VERDICT
+
+
+def _batch(count):
+    return [
+        StreamChunk(
+            tool_calls=[
+                {
+                    "index": i,
+                    "id": f"r{i}",
+                    "function": {
+                        "name": "loop_changes",
+                        "arguments": json.dumps({"path": f"p{i}"}),
+                    },
+                }
+                for i in range(count)
+            ],
+            finish_reason="tool_calls",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_large_reviewer_batch_gpt6_keeps_all_eight_patches():
+    provider = _Reviewer([_batch(8)])
+    deliveries = []
+    result = await run_review(
+        provider,
+        "gpt-6.3-astra",
+        "review",
+        "request" + "x" * 59000,
+        tools=tool_definitions(TOOL_DEFINITIONS),
+        execute=None,
+        loop_changes=lambda path: path + "y" * 11980,
+        on_delivery=lambda call, original, sent: deliveries.append(sent == original),
+    )
+    assert result.reply.verdict == "approve"
+    assert deliveries == [True] * 8
+    assert result.metrics[-1]["input_limit"] == 73600
+
+
+@pytest.mark.asyncio
+async def test_reviewer_context_large_batch_preserves_pairs_and_credit():
+    provider = _Reviewer([_batch(40)])
+    delivered = []
+    result = await run_review(
+        provider,
+        "small",
+        "system",
+        "task" + "x" * 26000,
+        tools=tool_definitions(TOOL_DEFINITIONS),
+        execute=None,
+        loop_changes=lambda path: path + "z" * 10000,
+        on_delivery=lambda call, original, sent: delivered.append((original, sent)),
+    )
+    messages = provider.requests[-1]["messages"]
+    assert len(delivered) == 40 and all(sent != orig for orig, sent in delivered)
+    assert any("Read omitted" in sent for _, sent in delivered)
+    assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == [
+        c["id"] for c in messages[1]["tool_calls"]
+    ]
+    assert result.metrics[-1]["estimated_input"] <= 19200
+    assert result.metrics[-1]["compacted"]
+
+
+def _too_big():
+    return [
+        StreamChunk(finish_reason="error", error_kind="context", delta_content="private marker")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reviewer_context_provider_retry_preserves_progress():
+    provider = _Reviewer([_batch(2), _too_big()])
+    reads = []
+    deliveries = []
+
+    def read(path):
+        reads.append(path)
+        return path + "x" * 11500
+
+    result = await _review(
+        provider, changes=read, on_delivery=lambda call, orig, sent: deliveries.append(sent)
+    )
+    assert result.reply.verdict == "approve" and len(provider.requests) == 3
+    assert reads == ["p0", "p1"] and len(deliveries) == 2
+    assert len(str(provider.requests[2])) < len(str(provider.requests[1]))
+    assert len(result.requests) == 2 and result.metrics[-1]["context_retries"] == 1
+    assert all(req["messages"][0]["content"].startswith("REQUEST") for req in provider.requests)
+
+
+@pytest.mark.asyncio
+async def test_reviewer_context_recovery_bounded_and_private():
+    provider = _Reviewer([_too_big() for _ in range(5)])
+
+    def render(percent):
+        return "fixed request" + "z" * (percent * 500)
+
+    with pytest.raises(ReviewerFailed, match="context exhausted") as caught:
+        await run_review(
+            provider,
+            "gpt-6.3",
+            "system",
+            render(100),
+            resize_prompt=render,
+            tools=[],
+            execute=None,
+            loop_changes=None,
+        )
+    assert caught.value.kind == "context" and "private marker" not in str(caught.value)
+    lengths = [len(req["messages"][0]["content"]) for req in provider.requests]
+    assert len(lengths) == 3 and lengths[0] > lengths[1] > lengths[2]
+
+
+@pytest.mark.asyncio
+async def test_reviewer_context_never_drops_required_task_or_images():
+    provider = _Reviewer([])
+    with pytest.raises(ReviewerFailed, match="Required content") as caught:
+        await run_review(
+            provider, "small", "system", "secret" * 30000, tools=[], execute=None, loop_changes=None
+        )
+    assert "secret" not in str(caught.value)
+    assert provider.requests == []
+
+
+@pytest.mark.asyncio
+async def test_reviewer_context_rechecks_checkout_before_retry():
+    provider = _Reviewer([_too_big()])
+
+    async def checkout():
+        if provider.requests:
+            raise RuntimeError("changed checkout")
+
+    with pytest.raises(RuntimeError, match="changed checkout"):
+        await run_review(
+            provider,
+            "gpt-6",
+            "system",
+            "q" * 30000,
+            tools=[],
+            execute=None,
+            loop_changes=None,
+            resize_prompt=lambda percent: "q" * (300 * percent),
+            check_checkout=checkout,
+        )
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_reviewer_context_reserve_preserves_images_and_fixed_text():
+    from polyglot_ai.core.ai.models import Attachment
+
+    image = Attachment("not-opened", "shot.png", "image/png", 3, image_data=b"abc")
+
+    def render(percent):
+        return "Check R1, R2 and F1.\n" + "a" * (600 * percent)
+
+    provider = _Reviewer([])
+    result = await run_review(
+        provider,
+        "small",
+        "system",
+        render(100),
+        tools=[],
+        execute=None,
+        loop_changes=None,
+        images=[image],
+        resize_prompt=render,
+    )
+    parts = provider.requests[0]["messages"][0]["content"]
+    assert parts[0]["text"].startswith("Check R1, R2 and F1.")
+    assert parts[1]["image_url"]["url"] == "data:image/png;base64,YWJj"
+    assert result.metrics[0]["estimated_input"] <= 19200 - 6400
+    assert result.metrics[0]["saved_tokens"] > 0
+
+
+def test_reviewer_context_resume_prioritizes_missing_without_credit():
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery
+
+    changes = Changes(
+        [FileChange("added", p) for p in ("seen", "next")], {"seen": "x" * 300, "next": "y" * 310}
+    )
+    sent = changes.render(590, deprioritize={"seen"})
+    assert "y" * 310 in sent and "x" * 300 not in sent
+    delivery = PatchDelivery(changes, changes, {})
+    delivery.prompt(sent)
+    assert delivery.snapshot()["seen"] == "omitted"
+
+
+@pytest.mark.asyncio
+async def test_context_retry_keeps_required_input_above_reduction_target():
+    provider = _Reviewer([_too_big()])
+    required = "T" * 12000
+
+    def render(percent):
+        return required + "D" * (20 * percent)
+
+    result = await run_review(
+        provider,
+        "gpt-6",
+        "sys",
+        render(100),
+        tools=[],
+        execute=None,
+        loop_changes=None,
+        resize_prompt=render,
+    )
+    assert result.reply.verdict == "approve"
+    assert [req["messages"][0]["content"] for req in provider.requests] == [render(100), required]
+    assert result.metrics[0]["context_retries"] == 1
+
+
+@pytest.mark.asyncio
+async def test_context_retry_never_resends_irreducible_input():
+    provider = _Reviewer([_too_big()])
+    with pytest.raises(ReviewerFailed, match="context exhausted"):
+        await _review(provider)
+    assert len(provider.requests) == 1
+
+
+def test_context_resume_missing_before_twenty_previously_read_large_files():
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery
+
+    paths = [f"file{i:02}.py" for i in range(21)]
+    changes = Changes(
+        [FileChange("modified", p) for p in paths], {p: p + "x" * 61000 for p in paths}
+    )
+    hints = changes.fingerprints()
+    del hints[paths[-1]]
+    delivery = PatchDelivery(changes, changes, {}, hints=hints)
+    delivery.prompt(changes.render(60000, deprioritize=delivery.seen))
+    for message in (delivery.resume_note(), delivery.request_missing()):
+        assert message.index(paths[-1]) < message.index(paths[0])
+    assert set(delivery.snapshot().values()) == {"omitted"}
+
+
+def test_context_resume_offsets_guide_only_matching_patches_and_never_grant_credit():
+    from polyglot_ai.core.ai.models import ToolCall
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery, CHANGES_PAGE
+
+    text = "a" * CHANGES_PAGE + "b" * CHANGES_PAGE + "c"
+    changes = Changes([FileChange("added", "p")], {"p": text})
+
+    def send(delivery, start):
+        call = ToolCall("id", "loop_changes", json.dumps({"path": "p", "offset": start}))
+        page = text[start : start + CHANGES_PAGE]
+        delivery.tool(call, page, page)
+
+    first = PatchDelivery(changes, changes, {})
+    send(first, 0)
+    hints, offsets = first.checkpoint()
+    assert offsets == {"p": CHANGES_PAGE}
+    second = PatchDelivery(changes, changes, {}, hints=hints, offsets=offsets)
+    assert str(CHANGES_PAGE) in second.request_missing()
+    assert second.snapshot() == {"p": "omitted"}
+    send(second, CHANGES_PAGE)
+    assert second.snapshot()["p"].startswith("partial:")
+    assert second.checkpoint()[1] == {"p": 2 * CHANGES_PAGE}
+    changes.patches["p"] += "new"
+    stale = PatchDelivery(changes, changes, {}, hints=hints, offsets=offsets)
+    assert not stale.resume_note() and not stale.offsets
+
+
+def test_context_resume_prioritizes_cumulative_followup_separately_from_coverage():
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+
+    changes = Changes(
+        [FileChange("added", p) for p in ("seen", "next", "covered")],
+        {"seen": "a" * 1000, "next": "b" * 1010, "covered": "c" * 900},
+    )
+    for coverage in ({}, {"covered": changes.fingerprints()["covered"]}):
+        sent = changes.render_followup(
+            Changes(), "", 1450, coverage=coverage, deprioritize={"seen", "covered"}
+        )
+        assert "b" * 1010 in sent and "a" * 1000 not in sent
+
+
+def test_context_delivery_notice_and_partial_page_are_not_saved_as_complete():
+    from polyglot_ai.core.ai.models import ToolCall
+    from polyglot_ai.core.ai.tool_results import Delivery, OmittedRead, delivery
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from polyglot_ai.core.review.loop_reviewer import PatchDelivery
+
+    text = "abcdefghij"
+    changes = Changes([FileChange("added", "p")], {"p": text})
+    tracker = PatchDelivery(changes, changes, {})
+    call = ToolCall("id", "loop_changes", json.dumps({"path": "p"}))
+    tracker.tool(call, text, OmittedRead("omitted"))
+    assert tracker.snapshot()["p"] == "omitted"
+    tracker.tool(call, text, "abc")
+    assert tracker.snapshot()["p"].startswith("partial:")
+    assert tracker.checkpoint() == ({}, {})
+    tracker.tool(call, text, text)
+    assert not tracker.missing()
+    assert delivery("omitted", "omitted") == Delivery.COMPLETE

@@ -10,6 +10,24 @@ which start with the error when there is one.
 from __future__ import annotations
 
 import re
+from enum import Enum
+
+
+class Delivery(Enum):
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    OMITTED = "omitted"
+
+
+class OmittedRead(str):
+    """A wire notice replacing a read, distinguishable from identical file text."""
+
+
+def delivery(original: str, sent: str | None) -> Delivery:
+    """Classify only the result in a request the provider accepted."""
+    if not sent or isinstance(sent, OmittedRead):
+        return Delivery.OMITTED
+    return Delivery.COMPLETE if sent == original else Delivery.PARTIAL
 
 
 class ToolContent(str):

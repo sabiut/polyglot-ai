@@ -346,3 +346,24 @@ def test_the_risk_dialog_needs_a_choice_and_a_reason(qtbot):
     two.ticks[1][1].setChecked(True)
     assert two.go.isEnabled() and two.answer() == (["F2"], "local only")
     assert any(label.text() == "<b>Hole 1</b>" for label in one.findChildren(QLabel))
+
+
+@pytest.mark.asyncio
+async def test_context_security_rejected_patch_requires_new_delivery(qtbot, project):
+    err = StreamChunk(finish_reason="error", error_kind="context", delta_content="private")
+    builder, reviewer = _models(
+        [_write(1, "src/upload.py", "# unique-marker-" + "x" * 15000 + "\n"), _say("Done.")],
+        [_verdict("approve"), [err], _verdict("approve"), _verdict("approve")],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and not state.security["reviewed"]
+    assert "Security review incomplete" in state.stop_detail
+    assert ["unique-marker" in str(r["messages"]) for r in _security_requests(reviewer)] == [
+        True,
+        False,
+        False,
+    ]
+    reviewer.script = [_verdict("approve")]
+    await _press(panel, "Start security check")
+    assert state.stop == Stop.APPROVED and state.security["reviewed"] and state.round == 1

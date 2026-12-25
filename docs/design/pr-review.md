@@ -279,6 +279,26 @@ be read through `loop_changes`. Above 300 files or 20,000 changed lines, the app
 says so before it starts and asks whether to continue. These limits are guesses,
 to be corrected with real use.
 
+### Review context and recovery
+
+Agent, loop and PR review share a local planning window. Claude, Gemini and numbered GPT families starting with GPT-5 use 96,000 tokens. Other model names default to 32,000. These are application estimates. The provider can enforce a different limit. With 8,000 output tokens reserved, 85% of the window minus output leaves 73,600 or 19,200 tokens for input, including system instructions, tools and images.
+
+The reviewer tries to leave one third of the input allowance, up to 12,000 tokens, for reads. It can rebuild the prompt with fewer optional excerpts. Requirements, the findings ledger and screenshots stay in the request. When a batch of reads still overflows, the app shortens results and can replace individual results with explicit omission notices. Tool calls and results stay paired. Only complete delivered patches count toward full coverage.
+
+A provider context rejection allows up to two smaller retries per reviewer run. The first target for each retry is 75% of the rejected estimate. If required content exceeds that target, the app can use the smallest reduction of one estimated token as its ceiling. Every submitted retry must still be smaller than the rejected request. The loop rechecks cancellation and checkout state and reuses pending results. It never resends an equally large request or repeats the tool execution for this retry. If required content cannot fit, the loop pauses with the effective limit and pending read count.
+
+**Start review** starts a fresh reviewer conversation for the pending round. For the same reviewer, baseline and snapshot, the app matches patch fingerprints before using saved progress. It prioritizes unseen paths in both the current and cumulative diffs, and in the bounded follow-up list of up to 20 missing paths. Even when no individual patch fits inline, the reviewer can use the saved offset of the next page for a partially delivered patch. These hints store paths, digests and character offsets only. They confer no coverage or approval and expire after a completed review. The new attempt must establish its own coverage, including earlier pages. A stopped attempt can consume tokens without adding a completed round.
+
+When space is tight in a PR review, the reviewer can receive less discussion and fewer inline patches. Count inline patches only in the accepted request. A patch present only in a rejected request still needs to reach the reviewer through a later request before it can count as fully delivered.
+
+### Evidence after context fitting
+
+The loop compares each original tool result with what reached the reviewer in an accepted request. A complete result matches the original. A shortened result is partial. A missing result or an app-generated replacement notice is omitted. The app distinguishes these notices from file contents with the same wording. A complete patch can arrive inline or through consecutive pages without gaps. Only complete pages advance the saved offset.
+
+Audit coverage counts distinct current project files with at least one successfully delivered, nonempty read. A requested range can count, but the app must deliver that range intact.
+
+The security pass tracks its own deliveries. Automatic security checks require the reviewable patches that triggered them. **Always** in a loop and **Deep** in a PR review require all reviewable text patches in that pass. With tool rounds available, the app can ask once for missing patches and a fresh verdict. If evidence remains incomplete, the loop pauses or the PR report marks the security review incomplete. The local secret scan has its own result.
+
 ## 7. When the pull request changes
 
 The app asks GitHub for the head and the merge base when the report is shown,

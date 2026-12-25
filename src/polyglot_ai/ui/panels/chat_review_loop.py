@@ -51,11 +51,11 @@ from PyQt6.QtWidgets import (
 )
 
 from polyglot_ai.core.ai import model_resolver, tool_results
+from polyglot_ai.core.ai.context_budget import review_diff_chars
 from polyglot_ai.core.sandbox import env_command
 from polyglot_ai.core.review import loop_security as security
 from polyglot_ai.core.review import loop_verification as verification
 from polyglot_ai.core.review.loop import (
-    CHECKS_LEFT_TEXT,
     DEPTH_ROUNDS,
     DEPTH_TOOL_ROUNDS,
     LIMIT_KINDS,
@@ -67,7 +67,7 @@ from polyglot_ai.core.review.loop import (
     LoopConfig,
     LoopState,
     Phase,
-    STOP_TEXT,
+    stop_title,
     Stop,
     accept_risks,
     close_settled_templates,
@@ -108,8 +108,6 @@ logger = logging.getLogger(__name__)
 CONFIG_KEY = "review_loop.config"
 ENABLED_KEY = "review_loop.enabled"
 CONFIRMED_KEY = "review_loop.confirmed_providers"
-#: Characters of diff put in a review request; the rest is read with ``loop_changes``.
-DIFF_CHARS = 60_000
 
 _KEEP_GOING = (
     "[Polyglot AI · review loop] Your STATUS line says the work isn't finished. Carry on: "
@@ -2148,7 +2146,10 @@ class ReviewLoop:
                 return cumulative.summary()
             return cumulative.for_path(path) or f"{path} did not change."
 
-        budget = DIFF_CHARS if model_id.lower().startswith(("claude", "gpt-5", "gemini")) else 36000
+        budget = review_diff_chars(model_id)
+        evidence = security.SecurityDelivery(
+            cumulative, all_paths=state.config.security == "always"
+        )
         result = ReviewRound(reply=None, text="")
         # A medium finding goes back to the builder at most floors, a high
         # one at all of them: either needs the lines that show it.
@@ -2159,7 +2160,13 @@ class ReviewLoop:
                 model_id,
                 security.system_prompt(related_files=related),
                 security.request(
-                    state, cumulative.render(budget), cumulative.summary()[:3000], touched
+                    state, evidence.render(budget), cumulative.summary()[:3000], touched
+                ),
+                resize_prompt=lambda percent: security.request(
+                    state,
+                    evidence.render(budget * percent // 100),
+                    cumulative.summary()[:3000],
+                    touched,
                 ),
                 tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
                 execute=execute,
@@ -2170,6 +2177,9 @@ class ReviewLoop:
                 on_status=lambda text: panel._set_agent_status(f"Security check · {text}"),
                 result=result,
                 follow_up=lambda reply: evidence_request(reply, floor),
+                on_prompt=evidence.prompt,
+                on_delivery=evidence.delivery.tool,
+                request_missing=evidence.request_missing,
             )
         except ReviewerFailed as error:
             if error.kind in LIMIT_KINDS:
@@ -2181,6 +2191,8 @@ class ReviewLoop:
             )
         if result.reply is None:
             return Stop.FAILED, "The security check's reply had no verdict the app could read."
+        if problem := evidence.problem():
+            return Stop.FAILED, problem
         return result.reply
 
     async def _approved(self, cumulative) -> None:
@@ -2415,48 +2427,74 @@ class ReviewLoop:
                 logger.warning("review loop: could not work out the impact map", exc_info=True)
             self.ensure_active()
 
-        budget = DIFF_CHARS if model_id.lower().startswith(("claude", "gpt-5", "gemini")) else 36000
+        budget = review_diff_chars(model_id)
         budget = max(1000, budget - len(impact) - 3 * estimate(review_request(state, "", "")))
         from polyglot_ai.core.review.loop import valid_manifest
 
         previous_coverage = state.patch_coverage if valid_manifest(state) else {}
         include_cumulative = state.round > 1 and changes.patches != cumulative.patches
-        limit = budget * 3 // 4 if include_cumulative else budget
-        delta = changes.render(limit)
-        request = review_request(state, delta, changes.summary()[:3000], impact)
-        if cumulative.templates:
-            request += (
-                "\nUse the local template validation in the patches as evidence for placeholder "
-                "checks. A passing template is private by design. Do not request raw values. "
-                "The app reports values it is unsure about itself, so don't list those as a finding."
-            )
-        if state.deferred_blockers:
-            ids = ", ".join(
-                row.partition(":")[0]
-                for row in state.deferred_blockers
-                if re.fullmatch(r"F[0-9]+", row.partition(":")[0])
-            )
-            request += (
-                f"\n{ids} await human input. Leave them open. Independently recheck every "
-                "other claimed fix against the latest checks, even when the code is unchanged."
-            )
-        if include_cumulative:
-            request += (
-                "\nCheck the full result against the original request before approval. Use loop_changes with scope cumulative for omitted patches.\n<changes>\n"
-                + cumulative.render_followup(
-                    changes,
-                    delta,
-                    budget - len(delta),
-                    coverage=previous_coverage,
-                    unresolved={
-                        f.file for f in state.ledger.values() if f.status in ("open", "disputed")
-                    },
-                )
-                + "\n</changes>"
-            )
         from polyglot_ai.core.review.loop_reviewer import ReviewRound, PatchDelivery
 
-        delivery = PatchDelivery(cumulative, changes, previous_coverage)
+        # A failed attempt can guide the next read order, never provide
+        # evidence for a verdict. Bind hints to this snapshot and reviewer.
+        key = hashlib.sha256(
+            repr((state.reviewer_id, state.base_tree, state.pending_tree)).encode()
+        ).hexdigest()
+        delivery = PatchDelivery(
+            cumulative,
+            changes,
+            previous_coverage,
+            hints=state.review_progress if state.review_progress_key == key else None,
+            offsets=state.review_offsets,
+        )
+        delivered = delivery.seen
+        resume_note = delivery.resume_note()
+        maximum = budget
+
+        def render_request(percent):
+            budget = maximum * percent // 100
+            limit = budget * 3 // 4 if include_cumulative else budget
+            delta = changes.render(limit, deprioritize=delivered)
+            request = review_request(
+                state, delta, changes.summary()[:3000], impact if percent >= 50 else ""
+            )
+            if cumulative.templates:
+                request += (
+                    "\nUse the local template validation in the patches as evidence for placeholder "
+                    "checks. A passing template is private by design. Do not request raw values. "
+                    "The app reports values it is unsure about itself, so don't list those as a finding."
+                )
+            if state.deferred_blockers:
+                ids = ", ".join(
+                    row.partition(":")[0]
+                    for row in state.deferred_blockers
+                    if re.fullmatch(r"F[0-9]+", row.partition(":")[0])
+                )
+                request += (
+                    f"\n{ids} await human input. Leave them open. Independently recheck every "
+                    "other claimed fix against the latest checks, even when the code is unchanged."
+                )
+            if include_cumulative:
+                request += (
+                    "\nCheck the full result against the original request before approval. Use loop_changes with scope cumulative for omitted patches.\n<changes>\n"
+                    + cumulative.render_followup(
+                        changes,
+                        delta,
+                        budget - len(delta),
+                        coverage=previous_coverage,
+                        deprioritize=delivered,
+                        unresolved={
+                            f.file
+                            for f in state.ledger.values()
+                            if f.status in ("open", "disputed")
+                        },
+                    )
+                    + "\n</changes>"
+                )
+            if resume_note and percent:
+                request += "\n" + resume_note
+            return request
+
         result = ReviewRound(reply=None, text="")
         recorded = False
 
@@ -2473,7 +2511,8 @@ class ReviewLoop:
                 provider,
                 model_id,
                 reviewer_system_prompt(state.floor, depth, related_files=related),
-                request,
+                render_request(100),
+                resize_prompt=render_request,
                 prefix=self.reviewer_prefix,
                 on_prompt=delivery.prompt,
                 request_missing=delivery.request_missing,
@@ -2503,6 +2542,11 @@ class ReviewLoop:
                 images=_reviewer_images(state, model_id, provider),
             )
         except ReviewerFailed as error:
+            if error.kind == "context":
+                self.state.review_progress_key = key
+                self.state.review_progress, self.state.review_offsets = delivery.checkpoint()
+                self.state.stop_detail = str(error)
+                return "done", Stop.FAILED
             if error.kind in LIMIT_KINDS:
                 self.state.stop_detail = f"{reviewer}: {error.kind.replace('_', ' ')}."
                 return "done", Stop.LIMIT
@@ -2572,6 +2616,9 @@ class ReviewLoop:
         if outcome == ("done", Stop.FAILED):
             self.state.stop_detail = state.stop_detail
             return outcome
+        self.state.review_progress_key = ""
+        self.state.review_progress.clear()
+        self.state.review_offsets.clear()
         state.last_tree, state.pending_tree = state.pending_tree, ""
         # Publish only the validated review fields. UI actions retain the original state object.
         for field in (
@@ -2741,14 +2788,17 @@ class ReviewLoop:
         read_tool, related, _indexer = self._reading_tools(depth)
         inspected: set[str] = set()
 
-        async def execute(name, arguments):
-            result = await read_tool(name, arguments)
-            # Count actual current file contents, never a directory listing,
-            # an error, a historical blob or the model's own coverage claim.
-            if name == "file_read" and result.strip() and not tool_results.failed(result):
-                _, relative = resolve_project_path(self.tracker.root, json.loads(arguments)["path"])
+        def record_read(call, original, sent):
+            if (
+                call.function_name == "file_read"
+                and original.strip()
+                and not tool_results.failed(original)
+                and tool_results.delivery(original, sent) is tool_results.Delivery.COMPLETE
+            ):
+                _, relative = resolve_project_path(
+                    self.tracker.root, json.loads(call.arguments)["path"]
+                )
                 inspected.add(relative)
-            return result
 
         outline = ""
         if (
@@ -2774,8 +2824,12 @@ class ReviewLoop:
                 model_id,
                 audit_system_prompt(state.floor, depth, related_files=related),
                 audit_request(state, outline),
+                resize_prompt=lambda percent: audit_request(
+                    state, outline[: len(outline) * percent // 100]
+                ),
                 tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
-                execute=execute,
+                execute=read_tool,
+                on_delivery=record_read,
                 # Nothing has changed yet: there is no diff to ask for.
                 loop_changes=lambda path, scope="round": "Nothing has been changed yet.",
                 # An audit reads far more than a review of one change.
@@ -4157,9 +4211,7 @@ def end_notification(state: LoopState, reviewer: str = "") -> tuple[str, str, bo
         stop = Stop(state.stop) if state.stop else None
     except ValueError:
         stop = None
-    text = (
-        CHECKS_LEFT_TEXT if state.paused_for_checks else STOP_TEXT.get(stop, "Review loop stopped")
-    )
+    text = stop_title(state, stop)
     waiting = state.waiting_for_user or stop in (
         Stop.NEEDS_YOU,
         Stop.DISAGREEMENT,

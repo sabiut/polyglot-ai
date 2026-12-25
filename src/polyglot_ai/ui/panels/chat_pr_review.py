@@ -49,7 +49,6 @@ from polyglot_ai.ui import theme_colors as tc
 from polyglot_ai.ui.panels import chat_queue
 from polyglot_ai.ui.panels.chat_message import TEXT_LEFT
 from polyglot_ai.ui.panels.chat_review_loop import (
-    DIFF_CHARS,
     _add_actions,
     _lock_modes,
     _recheck_sign_ins,
@@ -584,8 +583,9 @@ class PrRun:
         name = model_name(panel, full_id)
         if not found or f"{found[0].name}:{found[1]}" != full_id:
             raise ReviewStopped(f"{name} is no longer available.")
-        roomy = found[1].lower().startswith(("claude", "gpt-5", "gemini"))
-        return Model(found[0], found[1], full_id, name, DIFF_CHARS if roomy else 36_000)
+        from polyglot_ai.core.ai.context_budget import review_diff_chars
+
+        return Model(found[0], found[1], full_id, name, review_diff_chars(found[1]))
 
     def _own_conversation(self, pr, earlier: PrReview | None) -> None:
         """Each review gets its own, so that review and work don't mix."""

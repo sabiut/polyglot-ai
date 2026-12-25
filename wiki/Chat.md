@@ -1207,9 +1207,10 @@ message back.
    context mode to **Off** omits the outline. The reviewer can still ask
    its read-only tools to inspect the project.
 
-   An audit requires at least one successful read of a nonempty current
-   project file. A directory listing, search or Git history alone won't
-   count. If the reviewer skips that step, use **Start audit** to try again.
+   An audit requires at least one nonempty read from a current project
+   file to reach the reviewer intact. A shortened result, omission notice,
+   directory listing, search or historical version cannot satisfy this check.
+   If the audit stops for insufficient coverage, use **Start audit** to try again.
    **Audit coverage** counts distinct files read and identifies how many
    look like tests by name or path. **Looked at** is the reviewer's own
    description. Neither guarantees that the reviewer covered the whole project.
@@ -1279,7 +1280,7 @@ A problem goes back to the builder like any other finding, and the check runs ag
 
 If a problem is still there after the last round, or the two models call it settled and the check still finds it, the loop pauses for you. Only you can accept a risk, and you have to give a reason. Accepting one covers that code at that severity: the same kind of problem in another place, or a worse one, is asked about again. The reason is kept in the report and shown again before you commit. It isn't added to the pull request.
 
-A check that was cut short never counts as passed: click **Start security check** to finish it. If the secret scan can't run, the loop pauses: choose **Scan again**, or **Continue without the scan**, which the report and the commit window then say. A loop started in an earlier version may not have what the scan needs, so only the second works there.
+The security reviewer needs its own copy of the relevant patches, even if the main reviewer already saw them. If any required patch is missing or incomplete after a retry, the review stays unfinished. Click **Start security check** to retry that step without repeating the build. If the secret scan can't run, the loop pauses: choose **Scan again**, or **Continue without the scan**, which the report and the commit window then say. A loop started in an earlier version may not have what the scan needs, so only the second works there.
 
 With the check **Off**, a security problem the ordinary review finds is treated like any other finding, by what **Fix findings** is set to. A clean result means these checks found nothing, not that the code is secure. Vulnerable packages aren't looked up yet.
 
@@ -1536,6 +1537,10 @@ Missing setup inputs, incomplete commit inspections and failed clean-copy checks
 **If you opened the request on the host**, review it using its link. For a supported push recorded before the request existed, the app matches the provider, destination, source repository, branch and exact commit. Two forks can share a commit without sharing a blocker. If a matching source cannot be verified, refresh the status after restoring access.
 
 **If you deleted the original conversation or replaced its loop**, open the same project and review the same request revision. Choose **Resolve verification blockers…** and enter the original trusted command. The app checks its fingerprint before running it on a clean copy. Repeat for each outstanding command. This requires the original project, local commit and saved check fingerprints. If the original command cannot run, publish a corrected revision and review it. Older records without recoverable fingerprints may also require a new revision.
+
+**Paused: review context exhausted** means the reviewer ran out of room before returning a verdict. Passing checks remain visible. The app can shorten large file reads and retry a rejected request up to twice with less context. **Latest input estimate** shows the estimated size and limit for the last successful request. The pause message describes the request that could not fit.
+
+Choose **Start review** to retry the pending review without starting the build over. The app checks the project again. On the same snapshot with the same reviewer, the app prioritizes missed patches and suggests where to continue reading large files. Earlier attempts guide the order of reads. The new review must still establish coverage and return a verdict. A PR report distinguishes shortened reads from reads replaced entirely by omission notices. If the required material alone is too large, choose a reviewer with more context or reduce attachments for a new run.
 
 **Context efficiency** compares repeat reads for the same model role, file and options. Identical and changed counts compare the returned text. Identical reads can still be useful after earlier context has been dropped. The model receives a short reference only when the same result is still available in the request. Later review rounds prioritize changed patches, unresolved findings and patches that did not fit in earlier requests. The app can reuse an unchanged patch after the complete patch reached the reviewer in a prompt or through tool pages. Delivery does not guarantee that the model understood the change. Provider cache hits vary by provider and workload.
 
