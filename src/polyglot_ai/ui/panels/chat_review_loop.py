@@ -2082,7 +2082,16 @@ class ReviewLoop:
                 "without it.",
             )
         reply = None
-        if record["needed"] and not reviewed:
+        if (
+            record["needed"]
+            and security.SecurityDelivery(
+                cumulative, all_paths=state.config.security == "always"
+            ).unreviewable
+        ):
+            # Only binary or withheld files: there is nothing a retry could
+            # deliver. Finish, and let the report say what was not read.
+            record["no_text"] = True
+        if record["needed"] and not reviewed and not record.get("no_text"):
             result = await self._security_review(cumulative, touched)
             if isinstance(result, tuple):
                 return result
@@ -4159,6 +4168,8 @@ def security_card(state: LoopState, reply, before: set[str]) -> str:
             )
         )
     lines.append(security.section(state))
+    if state.security.get("no_text") is True:
+        lines.append(security.NOTHING_TO_READ)
     if reply and reply.checked:
         lines.append(f"Looked at: {reply.checked}")
     return "\n\n".join(lines)

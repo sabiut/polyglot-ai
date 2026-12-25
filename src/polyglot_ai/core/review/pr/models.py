@@ -305,7 +305,10 @@ class PrReview:
             and not s.get("error")
             and (
                 (s.get("wanted") is False and self.depth != "deep")
-                or (s.get("wanted") is True and s.get("reviewed") is True)
+                or (
+                    s.get("wanted") is True
+                    and (s.get("reviewed") is True or s.get("no_text") is True)
+                )
             )
         )
 

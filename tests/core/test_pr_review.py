@@ -1463,3 +1463,20 @@ async def test_context_pr_security_requires_own_accepted_patch_pages(origin, fet
     assert bool(work.review.security.get("reviewed")) == read_patch
     assert bool(work.review.security.get("error")) != read_patch
     assert "upload.py" in work.review.coverage["sent"]
+
+
+@pytest.mark.asyncio
+async def test_a_deep_security_pass_with_no_readable_text_says_so(origin, fetch):
+    from polyglot_ai.core.review.pr import report
+
+    origin.branch()
+    (origin.root / "logo.bin").write_bytes(bytes(range(256)) * 8)
+    origin.commit()
+    work = _work(fetch(origin), origin.pull(), "deep")
+    failing = _model(StreamChunk(delta_content="x", finish_reason="error", error_kind="billing"))
+
+    await work.secure(failing)
+
+    record = work.review.security
+    assert record["no_text"] is True and "error" not in record and "reviewed" not in record
+    assert "no changed file was available as text" in report._security(work.review)

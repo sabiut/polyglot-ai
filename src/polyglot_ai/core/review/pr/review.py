@@ -871,12 +871,17 @@ class Reviewer:
         record["wanted"] = depth == "deep" or (depth == "standard" and bool(areas))
         if not record["wanted"]:
             return found
-        self.on_status(f"Security check · {model.name}...")
         record.pop("reviewed", None)
         record.pop("error", None)
+        record.pop("no_text", None)
         evidence = security.SecurityDelivery(
             changes, all_paths=depth == "deep", skipped={item["path"] for item in snapshot.skipped}
         )
+        if evidence.unreviewable:
+            # Nothing a model could read. Say so without spending a request.
+            record["no_text"] = True
+            return found
+        self.on_status(f"Security check · {model.name}...")
         try:
 
             def render(percent):

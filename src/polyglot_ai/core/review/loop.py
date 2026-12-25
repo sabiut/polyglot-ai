@@ -418,7 +418,11 @@ class LoopState:
         return self.config.security == "off" or bool(
             self.security.get("tree")
             and self.security.get("tree") == self.last_tree
-            and (self.security.get("reviewed") or not self.security.get("needed"))
+            and (
+                self.security.get("reviewed")
+                or self.security.get("no_text") is True
+                or not self.security.get("needed")
+            )
             and not self.scan_failed
         )
 
@@ -2806,6 +2810,7 @@ def security_summary(state):
     elif (
         state.security.get("scan_skipped")
         or state.security.get("unscanned")
+        or state.security.get("no_text") is True
         or security.accepted(state)
         or any("settings to check" in check for check in state.template_checks)
     ):

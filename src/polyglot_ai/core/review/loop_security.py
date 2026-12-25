@@ -99,6 +99,11 @@ def _skipped(path: str) -> bool:
     return _documentation(path) or _is_test(path)
 
 
+NOTHING_TO_READ = (
+    "The security reviewer had nothing to read: no changed file was available as text."
+)
+
+
 class SecurityDelivery:
     """Independent evidence for the security pass, never borrowed from the main review."""
 
@@ -115,6 +120,15 @@ class SecurityDelivery:
         )
         self.required = targets.difference(changes.non_text, skipped)
         self.has_changes = bool(targets)
+
+    @property
+    def unreviewable(self):
+        """Every file the pass is for is binary, withheld or skipped.
+
+        Asking again cannot change that, so it is an outcome to report and
+        not a check to retry.
+        """
+        return self.has_changes and not self.required
 
     def render(self, budget):
         self.inline = self.changes.render(budget, deprioritize=self.changes.paths - self.required)
@@ -368,6 +382,8 @@ def section(state) -> str:
             + (f"{len(reported)} open" if reported else "no open problems")
             + (f" · looked at {touched}" if touched else "")
         )
+    elif record.get("no_text") is True:
+        lines.append("Security review: not run. No changed file was available as text")
     elif record.get("needed"):
         lines.append("Security review: **not finished**")
     else:

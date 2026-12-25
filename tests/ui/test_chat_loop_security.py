@@ -367,3 +367,48 @@ async def test_context_security_rejected_patch_requires_new_delivery(qtbot, proj
     reviewer.script = [_verdict("approve")]
     await _press(panel, "Start security check")
     assert state.stop == Stop.APPROVED and state.security["reviewed"] and state.round == 1
+
+
+@pytest.mark.asyncio
+async def test_a_change_with_no_readable_text_finishes_with_a_note(qtbot, project):
+    """Asking again could never deliver a patch, so it must not pause."""
+    builder, reviewer = _models(
+        [_write(1, "assets/logo.bin", "\x00\x01\x02 binary \x00"), _say("Done.")],
+        [_verdict("approve")],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+
+    state = await _run(panel)
+
+    assert state.stop == Stop.APPROVED and state.security_done
+    assert state.security["no_text"] is True and not state.security["reviewed"]
+    assert not _security_requests(reviewer)
+    from polyglot_ai.core.review import loop_security as security
+
+    assert "No changed file was available as text" in security.section(state)
+    from polyglot_ai.core.review.loop import security_summary
+
+    assert security_summary(state) == "Limited"
+    assert LoopState.from_json(state.to_json()).security_done
+
+
+def test_unreviewable_is_only_when_every_target_is_unreadable():
+    from polyglot_ai.core.review import loop_security as security
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+
+    binary = "diff --git a/logo.png b/logo.png\n[Contents withheld: binary or large]"
+    text = "diff --git a/a.py b/a.py\n+x = 1\n"
+    only = Changes(
+        [FileChange("added", "logo.png")], {"logo.png": binary}, non_text={"logo.png": "binary:x"}
+    )
+    mixed = Changes(
+        [FileChange("added", "logo.png"), FileChange("modified", "a.py")],
+        {"logo.png": binary, "a.py": text},
+        non_text={"logo.png": "binary:x"},
+    )
+    assert security.SecurityDelivery(only, all_paths=True).unreviewable
+    assert not security.SecurityDelivery(mixed, all_paths=True).unreviewable
+    assert security.SecurityDelivery(mixed, all_paths=True, skipped={"a.py"}).unreviewable
+    # Nothing triggered the automatic check: there is no pass to report on.
+    assert not security.SecurityDelivery(mixed).unreviewable
+    assert not security.SecurityDelivery(Changes(), all_paths=True).unreviewable

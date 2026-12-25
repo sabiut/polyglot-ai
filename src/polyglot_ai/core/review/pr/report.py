@@ -134,6 +134,8 @@ def _security(review: PrReview) -> str:
         scan = f"{found or 'no'} new secret{'s' if found != 1 else ''} found"
     if record.get("error"):
         return f"{scan} · security review **not finished**: {record['error']}"
+    if record.get("no_text") is True:
+        return f"{scan} · no security review: no changed file was available as text"
     if record.get("reviewed"):
         areas = ", ".join(record.get("areas") or [])
         return f"{scan} · security review done" + (f" ({areas})" if areas else "")

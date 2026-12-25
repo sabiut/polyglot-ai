@@ -297,7 +297,7 @@ The loop compares each original tool result with what reached the reviewer in an
 
 Audit coverage counts distinct current project files with at least one successfully delivered, nonempty read. A requested range can count, but the app must deliver that range intact.
 
-The security pass tracks its own deliveries. Automatic security checks require the reviewable patches that triggered them. **Always** in a loop and **Deep** in a PR review require all reviewable text patches in that pass. With tool rounds available, the app can ask once for missing patches and a fresh verdict. If evidence remains incomplete, the loop pauses or the PR report marks the security review incomplete. The local secret scan has its own result.
+The security pass tracks its own deliveries. Automatic security checks require the reviewable patches that triggered them. **Always** in a loop and **Deep** in a PR review require all reviewable text patches in that pass. With tool rounds available, the app can ask once for missing patches and a fresh verdict. If evidence remains incomplete, the loop pauses or the PR report marks the security review incomplete. When every file the pass is for is binary, withheld or skipped, no request is sent: a retry could not deliver anything. The record carries `no_text`, the loop finishes the check with security status **Limited**, and both reports say that no changed file was available as text. The local secret scan has its own result.
 
 ## 7. When the pull request changes
 
