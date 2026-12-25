@@ -29,6 +29,29 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.58" date="2026-12-25">
+      <description>
+        <p>Check what you published before you merge. After a push, the
+        loop looks at the published commit itself: it runs your checks
+        on a clean copy of that commit, and anything that fails blocks
+        the merge until it is fixed or you decide otherwise.</p>
+        <p>Catch setup files left out of a commit. If a script, Makefile,
+        Dockerfile, workflow or package script needs a template such as
+        api/.env.example and that file was not published, the loop names
+        the file and where it is used.</p>
+        <p>The scan reads inline scripts too: shell heredocs, Dockerfile
+        RUN blocks and ONBUILD steps, and Python or Node passed to an
+        interpreter. It follows a change of folder, such as cd api, a
+        workflow working-directory or a Dockerfile WORKDIR, and paths
+        behind a variable such as ${ROOT}/api/.env.example.</p>
+        <p>A path that is only printed, or only mentioned in a comment or
+        a README, is shown as a note and does not block. When a script
+        can't be read with confidence, the loop says the inspection is
+        incomplete instead of calling it clean.</p>
+        <p>Saved loops are checked again the first time you open them
+        after updating.</p>
+      </description>
+    </release>
     <release version="0.18.57" date="2026-12-24">
       <description>
         <p>Take approved work from commit to merge. A preview shows where a
