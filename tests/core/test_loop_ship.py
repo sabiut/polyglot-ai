@@ -3348,6 +3348,32 @@ def test_setup_scan_unparseable_python_block_is_read_by_line_and_private(repo):
     "script,required",
     [
         ("x = $COUNT\nprint(open('api/.env.example').read())", True),
+        ("x = ${COUNT:-1}\nopen(\n 'api/.env.example'\n)", True),
+        ("print 'legacy'\nopen(\n 'api/.env.example',\n 'w'\n)", False),
+        ("print 'legacy'\nopen(\n 'api/.env.example'\n)", True),
+        ("p='api/.env.example'\nif False:\n p='other'\nopen(p)", True),
+        ("p='other'\nif False:\n p='api/.env.example'\nopen(p)", False),
+        ("p='api/.env.example'\nif flag:\n p='other'\nopen(p)", True),
+        ("if flag:\n p='api'\nelse:\n p='other'\nopen(Path(p)/'.env.example')", True),
+        ("p='api/.env.example' if flag else 'other'\nopen(p)", True),
+        ("from pathlib import Path\np: Path = Path('api/.env.example')\np.read_text()", True),
+        ("from pathlib import Path\np: Path = Path('api/.env.example')\np.write_text('a')", False),
+        ("import shutil\ncp=shutil.copy\ncp('api/.env.example','out')", True),
+        ("import shutil as s\ncp=s.copy\ncp('base','api/.env.example')", False),
+        ("from shutil import copy as cp\nif flag:\n cp=print\ncp('api/.env.example','out')", True),
+        ("import fileinput\nprint(next(fileinput.input('api/.env.example')))", True),
+        ("from fileinput import input as lines\nlines(files=['other','api/.env.example'])", True),
+        ("import fileinput as f\nf.FileInput(files=('api/.env.example',))", True),
+        ("import os\nflags=os.O_CREAT|os.O_WRONLY\nos.open('api/.env.example',flags)", False),
+        ("import os\nflags=os.O_CREAT\nflags=os.O_RDONLY\nos.open('api/.env.example',flags)", True),
+        (
+            "import os\nflags=os.O_CREAT\nif flag:\n flags=os.O_RDONLY\nos.open('api/.env.example',flags)",
+            True,
+        ),
+        (
+            "import os\nflags=os.O_CREAT\nif flag:\n flags=os.O_CREAT|os.O_APPEND\nos.open('api/.env.example',flags)",
+            False,
+        ),
         ("x = $COUNT\nprint('ready'); open('api/.env.example')", True),
         ("print open('api/.env.example').read()", True),
         ("x = $COUNT\nprint('api/.env.example')", False),
@@ -3462,3 +3488,60 @@ def test_setup_scan_python_multiline_fallback():
         ("src/.env.example", FileAccess.READ),
         ("dst/.env.example", FileAccess.WRITE),
     ]
+
+
+@pytest.mark.parametrize("source", ["setup.sh", "Dockerfile"])
+def test_setup_scan_python_unresolved_binding_is_incomplete(repo, source):
+    from polyglot_ai.core.review import published
+
+    header = "FROM alpine\nRUN " if source == "Dockerfile" else ""
+    _write(
+        repo / source,
+        header + "python3 <<EOF\np='api/.env.example'\nopen(p,  # private-marker\nEOF\n",
+    )
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "unresolved access")
+    sha = _git(repo, "rev-parse", "HEAD")
+    with pytest.raises(ship.ShipError, match="Could not parse setup file"):
+        published.references(repo, ["api/.env.example"])
+    result = published.inspect_commit(repo, sha, ["api/.env.example"])
+    assert result["setup_check"] == "incomplete"
+    assert "private-marker" not in str(result)
+    assert published.blocker(dict(result, commit=sha, excluded=1))
+
+
+def test_setup_scan_python_branch_inputs_and_bound_expansion():
+    from polyglot_ai.core.review.python_access import FileAccess, inspect_python
+
+    script = "if flag:\n p='api/.env.example'\nelse:\n p='app/.env.example'\nopen(p)"
+    assert inspect_python(script).accesses == [
+        ("api/.env.example", FileAccess.READ),
+        ("app/.env.example", FileAccess.READ),
+    ]
+    with pytest.raises(ValueError, match="expansion"):
+        inspect_python("p = 'a' if flag else 'b'\nopen(Path(p,p,p,p,p,p,p))")
+
+
+@pytest.mark.parametrize(
+    "flags,required",
+    [
+        ("flags=os.O_WRONLY\nflags |= os.O_CREAT", False),
+        ("flags=os.O_CREAT\nflags &= ~os.O_CREAT", True),
+        ("flags=os.O_CREAT if flag else os.O_RDONLY", True),
+        ("flags=os.O_CREAT if flag else os.O_WRONLY|os.O_CREAT", False),
+    ],
+)
+def test_setup_scan_python_updated_flags(flags, required):
+    from polyglot_ai.core.review.python_access import inspect_python
+
+    result = inspect_python(f"import os\n{flags}\nos.open('api/.env.example', flags)")
+    assert result.accesses[0][1].requires_input is required
+
+
+def test_setup_scan_python_unknown_directory_only_blocks_inputs():
+    from polyglot_ai.core.review.python_access import inspect_python
+
+    script = "from pathlib import Path\np = Path(root) / '.env.example'\n"
+    assert not inspect_python(script + "print(p.name)\np.write_text('output')").accesses
+    with pytest.raises(ValueError, match="Unresolved"):
+        inspect_python(script + "p.read_text()")

@@ -1,6 +1,10 @@
 """Classify literal file accesses in Python setup scripts, without executing them."""
 
 import ast
+from dataclasses import dataclass
+from io import StringIO
+from itertools import product
+import tokenize
 from enum import Enum, auto
 import posixpath
 import re
@@ -60,118 +64,225 @@ def _mode_access(mode):
     return FileAccess.READ_WRITE
 
 
+@dataclass(frozen=True)
+class _Binding:
+    names: tuple[str, ...] = ("",)
+    values: tuple[str | None, ...] = (None,)
+    path: bool = False
+    creates: bool = False
+    unresolved: bool = False
+
+    def merge(self, other):
+        return _Binding(
+            _union(self.names, other.names),
+            _union(self.values, other.values),
+            self.path or other.path,
+            self.creates and other.creates,
+            self.unresolved or other.unresolved,
+        )
+
+
+def _union(left, right):
+    values = tuple(dict.fromkeys(left + right))
+    if len(values) > 64:
+        raise ValueError("Too many possible bindings for static inspection.")
+    return values
+
+
 class PythonAccess(ast.NodeVisitor):
-    """Collect dependencies in source order, keeping aliases local to their scope."""
+    """Track possible literal inputs without executing setup code."""
 
     def __init__(self):
-        self.aliases = {}
-        self.literals = {}
-        self.paths = set()
+        self.bindings = {}
         self.accesses = []
         self.commands = []
         self.unparsed = []
 
-    def _name(self, node):
-        if isinstance(node, ast.Name):
-            return self.aliases.get(node.id, node.id)
-        if isinstance(node, ast.Attribute):
-            return f"{self._name(node.value)}.{node.attr}"
-        return ""
+    def _binding(self, name):
+        return self.bindings.get(name, _Binding((name,)))
 
-    def _literal(self, node):
+    def _names(self, node):
+        if isinstance(node, ast.IfExp):
+            return _union(self._names(node.body), self._names(node.orelse))
         if isinstance(node, ast.Name):
-            return self.literals.get(node.id)
+            return self._binding(node.id).names
+        if isinstance(node, ast.Attribute):
+            return tuple(f"{name}.{node.attr}" for name in self._names(node.value))
+        return ("",)
+
+    def _values(self, node):
+        if isinstance(node, ast.Name):
+            return self._binding(node.id).values
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
+            return (node.value,)
+        if isinstance(node, ast.IfExp):
+            return _union(self._values(node.body), self._values(node.orelse))
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            parts = [self._literal(node.left), self._literal(node.right)]
+            parts = [node.left, node.right]
         elif isinstance(node, ast.Call) and node.args:
-            name = self._name(node.func)
-            if name in _PATHS or name == "os.path.join":
-                parts = [self._literal(arg) for arg in node.args]
+            if any(name in _PATHS or name == "os.path.join" for name in self._names(node.func)):
+                parts = node.args
             elif isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
-                parts = [self._literal(node.func.value), *(self._literal(arg) for arg in node.args)]
+                parts = [node.func.value, *node.args]
             else:
-                return None
+                return (None,)
         else:
-            return None
-        if None in parts:
-            return None
-        # Bound expansion when a script repeatedly joins previously bound paths.
-        if sum(map(len, parts)) + len(parts) > 65536:
-            raise ValueError("Path too long for static inspection.")
-        return posixpath.join(*parts)
+            return (None,)
+        return tuple(
+            dict.fromkeys(
+                None if None in group else posixpath.join(*group)
+                for group in self._combinations(parts)
+            )
+        )
+
+    def _combinations(self, nodes):
+        # Limit both branching and repeated joins of previously bound paths.
+        options = []
+        size, count = 0, 1
+        for node in nodes:
+            values = self._values(node)
+            count *= len(values)
+            size += max(len(value or "") for value in values) + 1
+            if count > 64 or size * count > 65536:
+                raise ValueError("Path expansion too large for static inspection.")
+            options.append(values)
+        return product(*options)
 
     def _is_path(self, node):
         if isinstance(node, ast.Name):
-            return node.id in self.paths
+            return self._binding(node.id).path
         if isinstance(node, ast.Call):
-            return self._name(node.func) in _PATHS or (
+            return any(name in _PATHS for name in self._names(node.func)) or (
                 isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath"
             )
         return isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
 
+    def _unresolved(self, node, values):
+        # A known template suffix on an unknown directory is not a resolved
+        # literal. Carry this uncertainty until a consumer actually needs it.
+        if node is None or None not in values:
+            return False
+        for part in ast.walk(node):
+            if (
+                isinstance(part, ast.Constant)
+                and isinstance(part.value, str)
+                and ".env." in part.value
+            ):
+                return True
+            if isinstance(part, ast.Name):
+                binding = self._binding(part.id)
+                if binding.unresolved or any(v and ".env." in v for v in binding.values):
+                    return True
+        return False
+
     def _record(self, node, access):
-        path = self._literal(node)
-        if path and ".env." in path:
-            self.accesses.append((path, access))
+        values = self._values(node)
+        if access.requires_input and self._unresolved(node, values):
+            raise ValueError("Unresolved Python template path.")
+        for path in values:
+            if path and ".env." in path:
+                self.accesses.append((path, access))
 
     def visit_Import(self, node):
         for alias in node.names:
             name = alias.asname or alias.name.split(".")[0]
-            self.aliases[name] = alias.name if alias.asname else name
-            self.literals.pop(name, None)
-            self.paths.discard(name)
+            self.bindings[name] = _Binding((alias.name if alias.asname else name,))
 
     def visit_ImportFrom(self, node):
         for alias in node.names:
             name = alias.asname or alias.name
-            self.aliases[name] = f"{node.module}.{alias.name}"
-            self.literals.pop(name, None)
-            self.paths.discard(name)
+            self.bindings[name] = _Binding((f"{node.module}.{alias.name}",))
 
-    def visit_Assign(self, node):
-        self.visit(node.value)
-        value = self._literal(node.value)
-        is_path = self._is_path(node.value)
-        for target in node.targets:
+    def _assign(self, targets, value):
+        self.visit(value)
+        values = self._values(value)
+        binding = _Binding(
+            self._names(value),
+            values,
+            self._is_path(value),
+            self._creates(value),
+            self._unresolved(value, values),
+        )
+        for target in targets:
             if isinstance(target, ast.Name):
-                self.aliases[target.id] = ""
-                self.literals[target.id] = value
-                if is_path:
-                    self.paths.add(target.id)
-                else:
-                    self.paths.discard(target.id)
+                self.bindings[target.id] = binding
             else:
                 self.visit(target)
 
+    def visit_Assign(self, node):
+        self._assign(node.targets, node.value)
+
+    def visit_AnnAssign(self, node):
+        if node.value is not None:
+            self._assign([node.target], node.value)
+
+    def visit_AugAssign(self, node):
+        self.generic_visit(node)
+        if isinstance(node.target, ast.Name):
+            creates = isinstance(node.op, ast.BitOr) and (
+                self._creates(node.target) or self._creates(node.value)
+            )
+            self.bindings[node.target.id] = _Binding(
+                creates=creates, unresolved=self._unresolved(node, (None,))
+            )
+
+    def visit_If(self, node):
+        self.visit(node.test)
+        if isinstance(node.test, ast.Constant):
+            for statement in node.body if node.test.value else node.orelse:
+                self.visit(statement)
+            return
+        before = self.bindings.copy()
+        for statement in node.body:
+            self.visit(statement)
+        then = self.bindings
+        self.bindings = before
+        for statement in node.orelse:
+            self.visit(statement)
+        # A path can be required on either branch. Creation must be guaranteed
+        # on both branches to count as a pure output.
+        for name in then.keys() | self.bindings.keys():
+            self.bindings[name] = then.get(name, _Binding((name,))).merge(self._binding(name))
+
     def visit_FunctionDef(self, node):
-        outer = self.aliases, self.literals, self.paths
-        self.aliases, self.literals = self.aliases.copy(), self.literals.copy()
-        self.paths = self.paths.copy()
+        outer = self.bindings
+        self.bindings = outer.copy()
         for arg in ast.walk(node.args):
             if isinstance(arg, ast.arg):
-                self.aliases[arg.arg] = ""
-                self.literals.pop(arg.arg, None)
-                self.paths.discard(arg.arg)
+                self.bindings[arg.arg] = _Binding()
         self.generic_visit(node)
-        self.aliases, self.literals, self.paths = outer
+        self.bindings = outer
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def _creates(self, flags):
+        if isinstance(flags, ast.IfExp):
+            return self._creates(flags.body) and self._creates(flags.orelse)
         if isinstance(flags, ast.BinOp) and isinstance(flags.op, ast.BitOr):
             return self._creates(flags.left) or self._creates(flags.right)
-        return self._name(flags) == "os.O_CREAT"
+        if isinstance(flags, ast.Name) and self._binding(flags.id).creates:
+            return True
+        return self._names(flags) == ("os.O_CREAT",)
+
+    def _mode(self, mode):
+        if mode is None:
+            return FileAccess.READ
+        roles = {_mode_access(value) for value in self._values(mode)}
+        return roles.pop() if len(roles) == 1 else FileAccess.READ_WRITE
 
     def visit_Call(self, node):
-        name = self._name(node.func)
+        for name in self._names(node.func):
+            self._classify(node, name)
+        # A print or output-only call may itself contain a read.
+        self.generic_visit(node)
+
+    def _classify(self, node, name):
         method = name.rsplit(".", 1)[-1]
         if name in ("open", "builtins.open", "io.open", "codecs.open"):
             mode = _arg(node, 1, "mode")
             self._record(
                 _arg(node, 0, "file", "filename"),
-                _mode_access(self._literal(mode) if mode is not None else "r"),
+                self._mode(mode),
             )
         elif name == "os.open":
             flags = _arg(node, 1, "flags")
@@ -194,15 +305,17 @@ class PythonAccess(ast.NodeVisitor):
             )
         elif name == "os.symlink":
             self._record(_arg(node, 1, "dst"), FileAccess.WRITE)
+        elif name in ("fileinput.input", "fileinput.FileInput"):
+            files = _arg(node, 0, "files")
+            for item in files.elts if isinstance(files, (ast.List, ast.Tuple)) else [files]:
+                self._record(item, FileAccess.READ)
         elif method in ("load_dotenv", "dotenv_values", "fileinput"):
             self._record(_arg(node, 0, "dotenv_path", "files"), FileAccess.READ)
         elif isinstance(node.func, ast.Attribute):
             receiver = node.func.value
             if method == "open":
                 mode = _arg(node, 0, "mode")
-                self._record(
-                    receiver, _mode_access(self._literal(mode) if mode is not None else "r")
-                )
+                self._record(receiver, self._mode(mode))
             elif method in ("read_text", "read_bytes", "exists", "is_file", "stat", "readlink"):
                 self._record(receiver, FileAccess.READ)
             elif method in ("write_text", "write_bytes", "touch"):
@@ -214,13 +327,11 @@ class PythonAccess(ast.NodeVisitor):
         if method in _COMMANDS:
             arg = _arg(node, 0, "args", "command", "cmd")
             if isinstance(arg, (ast.List, ast.Tuple)):
-                values = [self._literal(item) for item in arg.elts]
-                if None not in values:
-                    self.commands.append(values)
-            elif command := self._literal(arg):
-                self.commands.append(command)
-        # A print or output-only call may itself contain a read.
-        self.generic_visit(node)
+                for values in self._combinations(arg.elts):
+                    if None not in values:
+                        self.commands.append(list(values))
+            else:
+                self.commands.extend(command for command in self._values(arg) if command)
 
 
 def _parse(text):
@@ -230,26 +341,51 @@ def _parse(text):
         return None
 
 
+def _statements(script):
+    """Preserve multiline calls even if a different statement breaks parsing."""
+    lines = script.splitlines(keepends=True)
+    start = 0
+    try:
+        for token in tokenize.generate_tokens(StringIO(script).readline):
+            if token.type == tokenize.NEWLINE:
+                end = token.end[0]
+                yield "".join(lines[start:end]).strip()
+                start = end
+    except (tokenize.TokenError, IndentationError):
+        pass
+    if start < len(lines):
+        yield "".join(lines[start:]).strip()
+
+
 def inspect_python(script):
     result = PythonAccess()
     tree = _parse(script)
     if tree is None and "$" in script:
         # Keep multiline calls intact when the shell supplies a Python expression.
         # The placeholder is never evaluated and cannot resolve to a literal path.
-        masked = re.sub(r"\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)", "__shell_value__()", script)
+        masked = re.sub(
+            r"\$(?:\{[A-Za-z_]\w*(?::?-\d+)?\}|[A-Za-z_]\w*)", "__shell_value__()", script
+        )
         tree = _parse(masked)
     if tree is not None:
         result.visit(tree)
         return result
 
-    # Keep import bindings across valid lines. Inspect the expression in a
-    # legacy print statement too, and leave broken calls to the lexical scan.
-    for line in script.splitlines():
+    # Keep bindings across logical statements, including legacy print calls.
+    for line in _statements(script):
         tree = _parse(line.strip())
         if tree is None and (legacy := re.match(r"^\s*print\s+(.+)", line)):
             tree = _parse(legacy[1])
         if tree is None:
-            result.unparsed.append(line)
+            # A partial call can use an earlier binding without spelling out
+            # the path. Do not silently certify an unresolved dependency.
+            if any(
+                binding.unresolved or any(value and ".env." in value for value in binding.values)
+                for name in re.findall(r"\b\w+\b", line)
+                if (binding := result.bindings.get(name))
+            ):
+                raise ValueError("Unresolved Python template access.")
+            result.unparsed.extend(line.splitlines())
         else:
             result.visit(tree)
     return result

@@ -114,7 +114,7 @@ def validate_revision(sha):
         raise ship.ShipError("Invalid commit ID.")
 
 
-SETUP_SCAN = 15
+SETUP_SCAN = 16
 AmbiguousShell = template_references.AmbiguousShell
 
 
