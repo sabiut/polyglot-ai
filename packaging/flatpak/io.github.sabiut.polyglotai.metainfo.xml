@@ -29,6 +29,27 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.59" date="2026-12-26">
+      <description>
+        <p>Reviews recover when a request is too large. If the provider
+        rejects a review for size, the app retries up to twice with less
+        context, without running the reviewer's file reads again.</p>
+        <p>When a review still can't fit, the loop pauses as "review
+        context exhausted" and keeps your passing checks. Start review
+        picks up on the same files, beginning with the patches the
+        reviewer has not seen yet. The report shows the estimated size
+        of the last request against its limit.</p>
+        <p>Only what actually reached the reviewer counts. A file read
+        or patch that was shortened or left out to save space no longer
+        counts toward coverage, in loops, audits and pull request
+        reviews.</p>
+        <p>The security check needs its own copy of the relevant
+        patches and asks once for any that are missing. If they never
+        arrive, the check stays unfinished. A change made only of
+        binary or withheld files finishes with a note, since there is
+        nothing to read.</p>
+      </description>
+    </release>
     <release version="0.18.58" date="2026-12-25">
       <description>
         <p>Check what you published before you merge. After a push, the
