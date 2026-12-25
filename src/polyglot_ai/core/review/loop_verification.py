@@ -172,6 +172,91 @@ def _pytest_workflow(args: list[str]) -> bool:
     return bool(targets)
 
 
+def php_check(argv):
+    """Recognize test runners and Pint's read-only mode. Never infer tests from a service name."""
+    if not argv:
+        return ""
+    if PurePosixPath(argv[0]).name == "php":
+        argv = argv[1:]
+    if not argv:
+        return ""
+    tool = PurePosixPath(argv[0]).name
+    args = argv[1:]
+    if any(
+        a.split("=")[0]
+        in {
+            "--list-suites",
+            "--list-groups",
+            "--list-covers",
+            "--list-uses",
+            "--list-tests-xml",
+            "--generate-configuration",
+            "--migrate-configuration",
+            "--help",
+            "--version",
+            "--init",
+            "--profile-only",
+            "--explain",
+            "--dry-run",
+            "--list",
+            "-h",
+            "-V",
+        }
+        for a in args
+    ):
+        return ""
+    if any(re.search(r"[;&|`<>\n]", a) for a in argv):
+        return ""
+    if tool == "artisan" and args[:1] == ["test"]:
+        return "artisan"
+    if tool in {"phpunit", "pest"}:
+        return tool
+    if tool == "pint" and "--test" in args and "--repair" not in args:
+        return "pint"
+    return ""
+
+
+def plain_output(output):
+    return re.sub(r"\x1b\[[0-9;]*m", "", output)
+
+
+def php_summary(tool, output):
+    """Classify a zero exit using runner summaries, before clipping the saved tail."""
+    if re.search(
+        r"\b(?:[1-9]\d* (?:failed|errors?)|FAIL(?:ED|URES)?|ERRORS|(?:Failures|Errors):\s*[1-9]\d*)\b",
+        output,
+    ):
+        return "failed", 0
+    if tool == "pint":
+        if re.search(r"(?m)^[ \t]*PASS[ \t]+.*?\b[1-9]\d* files?\s*$", output):
+            return "passed", 0
+        return "incomplete", 0
+    if re.search(
+        r"\b(?:no tests? (?:were )?(?:executed|found|ran)|0 passed|Tests?:\s*0\b|OK \(0 tests?)\b",
+        output,
+        re.I,
+    ):
+        return "empty", 0
+    for line in reversed(output.splitlines()):
+        line = line.strip()
+        match = re.fullmatch(
+            r"OK \(([1-9]\d{0,8}) tests?, \d+ assertions?\)"
+            r"|Tests:\s*([1-9]\d{0,8}), Assertions: \d+(?:, [A-Za-z ]+: \d+)*\.?",
+            line,
+        )
+        if match:
+            return "passed", int(match[1] or match[2])
+        match = re.fullmatch(
+            r"(?:Tests:\s*)?(?:\d+ (?:skipped|pending|incomplete|risky|warnings?),\s*)*"
+            r"([1-9]\d{0,8}) passed(?:, \d+ (?:skipped|pending|incomplete|risky|warnings?))*"
+            r"(?:\s+\(\d+ assertions?\))?",
+            line,
+        )
+        if match:
+            return "passed", int(match[1])
+    return "incomplete", 0
+
+
 def runner(argv: list[str]) -> str:
     """Recognized functional commands. This never grants permission to run one."""
     if not argv:
@@ -205,7 +290,7 @@ def runner(argv: list[str]) -> str:
 
 def ran_nothing(output: str) -> bool:
     """Explicit empty-suite summaries, without guessing from a quiet successful run."""
-    text = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    text = plain_output(output)
     # One empty package or module among others that ran tests is normal.
     if re.search(
         r"\b(?:[1-9]\d* pass(?:ed|ing)|ran [1-9]\d* tests?|[1-9]\d* tests? passed|"
@@ -258,6 +343,7 @@ def observations(mode: str, output: str, root=None) -> list[str]:
 
     An empty list means no credit towards the plan, not that the command failed.
     """
+    output = plain_output(output)
     if mode in ("compose", "migrations"):
         return [mode]
     if mode == "services":
@@ -297,8 +383,13 @@ def observations(mode: str, output: str, root=None) -> list[str]:
     return sorted(tags)
 
 
+def snapshot(state):
+    """The files being reported, which can differ from the last reviewed files."""
+    return state.pause_tree or state.pending_tree or state.last_tree
+
+
 def _snapshot_checks(state):
-    tree = state.pause_tree or state.pending_tree or state.last_tree
+    tree = snapshot(state)
     return [
         c for c in state.checks if tree and c.get("tree") == tree and not c.get("changed_files")
     ]
@@ -326,6 +417,22 @@ def verified(state):
 def missing(state):
     done = verified(state)
     return [g for g in state.verification_plan if g not in done]
+
+
+def local_passed(state):
+    """A successful command set alone cannot satisfy an unfinished plan."""
+    return state.checks_ok() and not runtime_unconfirmed(state) and not missing(state)
+
+
+def browser_retry():
+    return (
+        "Browser verification is still missing. Run the browser check "
+        "on the approved files without editing them. Use the project's installed Playwright "
+        "runner explicitly, for example npx playwright test in the frontend or "
+        "docker compose run --rm e2e npx playwright test if e2e is its browser service. "
+        "Use the actual service and project settings. Keep normal approvals and isolated "
+        "test data. Report real passed counts. If unavailable, explain the blocker and stop."
+    )
 
 
 def instructions(state) -> str:
@@ -539,10 +646,13 @@ def test_count(check):
     """Only count an explicit positive summary from this test run."""
     if check.get("kind") != "test" or not check.get("passed"):
         return 0
+    if "php_tests" in check:
+        return check["php_tests"]
     if re.search(r"\b(?:[1-9]\d* (?:failed|errors?)|FAIL(?:ED)?)\b", check.get("output", "")):
         return 0
     summaries = re.findall(
-        r"\b(?:([1-9]\d{0,8}) passed|Ran ([1-9]\d{0,8}) tests?)\b", check.get("output", "")
+        r"\b(?:([1-9]\d{0,8}) passed|Ran ([1-9]\d{0,8}) tests?|OK \(([1-9]\d{0,8}) tests?)\b",
+        check.get("output", ""),
     )
     if not summaries:
         return 0
@@ -754,8 +864,8 @@ def level(state) -> int:
     # A library or command-line tool has nothing to start.
     if "runtime" not in done and ("runtime" in state.verification_plan or "functional" not in done):
         return 2
-    if "functional" not in done:
-        return 3
+    if "functional" not in done or missing(state):
+        return 3 if "runtime" in done else 2
     regression = any(test_count(c) and not c.get("observations") for c in current(state))
     if (
         state.converged
@@ -780,6 +890,8 @@ def summary(state, *, show_count=True) -> str:
     checks = cited_checks(state)
     if state.checks and show_count:
         lines.append(f"Checks passed on these files · {len(checks)}/{len(state.checks)}")
+    if gaps := missing(state):
+        lines.append("Verification incomplete · " + ", ".join(LABELS[g] for g in gaps))
     rows = list(evidence_rows(state))
     if rows:
         lines.extend(["", "| Verification | Evidence |", "|---|---|"])

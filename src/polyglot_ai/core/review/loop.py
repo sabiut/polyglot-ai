@@ -395,6 +395,8 @@ class LoopState:
     checks_waived: str = ""
     #: Only a completed checks pass may offer a waiver, never a blocked builder.
     checks_pause: bool = False
+    verification_pause: bool = False
+    browser_retry_tree: str = ""
     verification_plan: list[str] = field(default_factory=list)
     verification_only: bool = False
     evidence_verified: bool = False
@@ -600,6 +602,20 @@ class LoopState:
         )
 
     @property
+    def paused_for_verification(self) -> bool:
+        return (
+            self.stop == Stop.NEEDS_YOU
+            and self.waiting_for_user
+            and self.stopped_in == Phase.FIX.value
+            and self.fix_reason == "checks"
+            and self.only_checks_left
+            and self.pause_tree == self.last_tree
+            and self.pending_tree in ("", self.last_tree)
+            and self.needs_checks()
+            and self.verification_pause
+        )
+
+    @property
     def paused_for_checks(self) -> bool:
         """Paused on the approved files, with only their checks missing."""
         return (
@@ -651,19 +667,32 @@ class LoopState:
         return [c for c in self.checks if c.get("kind") != "runtime"]
 
     def checks_ok(self) -> bool:
-        tree = self.pending_tree or self.last_tree
+        tree = verification.snapshot(self)
         checks = self.project_checks
         return (
             not verification.invalidated(self)
             and bool(checks)
-            and all(c.get("passed") and (not tree or c.get("tree") == tree) for c in checks)
+            and all(
+                c.get("passed")
+                and not c.get("changed_files")
+                and (not tree or c.get("tree") == tree)
+                for c in checks
+            )
         )
 
     @property
     def converged(self) -> bool:
         return self.stop == Stop.APPROVED
 
-    def finish(self, stop: Stop, detail: str = "", *, checks_pause: bool = False) -> None:
+    def finish(
+        self,
+        stop: Stop,
+        detail: str = "",
+        *,
+        checks_pause: bool = False,
+        verification_pause: bool = False,
+    ) -> None:
+        self.verification_pause = verification_pause
         self.checks_pause = checks_pause
         if self.phase != Phase.DONE.value:
             self.stopped_in = self.phase
@@ -744,6 +773,8 @@ class LoopState:
             "answers_reviewed",
             "checks_waived",
             "checks_pause",
+            "browser_retry_tree",
+            "verification_pause",
             "verification_plan",
             "verification_only",
             "evidence_verified",
@@ -760,6 +791,11 @@ class LoopState:
         ):
             if name in data:
                 setattr(state, name, _checked(name, data[name], getattr(state, name)))
+        # Older versions only recorded the functional pause in the diagnostic.
+        if "verification_pause" not in data and state.config.require_functional:
+            state.verification_pause = state.stop_detail.startswith(
+                "Functional verification incomplete."
+            )
         if not 0 <= state.confirmed_count <= len(state.requirements):
             raise ValueError("A saved review loop has a damaged checklist.")
         if any(not -1 <= image["answer"] < len(state.answers) for image in state.images):
@@ -829,6 +865,8 @@ def _valid_check(item):
             isinstance(item.get(k, ""), str)
             for k in ("identity", "directory_id", "kind", "output", "tool", "service")
         )
+        and type(item.get("php_tests", 1)) is int
+        and 1 <= item.get("php_tests", 1) <= 999_999_999
         and type(item.get("check_id", 1)) is int
         and item.get("check_id", 1) > 0
         and isinstance(item.get("attempts", []), list)
@@ -861,6 +899,7 @@ def _valid_check(item):
                 "changed_files",
                 "earlier",
                 "empty_suite",
+                "summary_missing",
                 "invalidated",
                 "reverified",
                 "require_count",
@@ -1461,13 +1500,18 @@ def _unhealthy(check: dict) -> bool:
     return check.get("kind") == "runtime" and not check.get("passed") and check.get("exit") == 0
 
 
-def checks_text(state: LoopState) -> str:
+_INCOMPLETE_SUMMARY = "verification incomplete (exit 0, unrecognized runner summary)"
+
+
+def checks_text(state: LoopState, *, outstanding_only=False) -> str:
     if not state.checks:
         return "(none were run)"
     lines = []
-    tree = state.pending_tree or state.last_tree
+    tree = verification.snapshot(state)
     current = verification.cited_checks(state)
     for ref, c in verification.numbered(state):
+        if outstanding_only and ref in current:
+            continue
         why = not_started(c)
         status = (
             verification.rerun_text(c)
@@ -1478,6 +1522,8 @@ def checks_text(state: LoopState) -> str:
             if c.get("changed_files")
             else "no tests ran"
             if c.get("empty_suite")
+            else _INCOMPLETE_SUMMARY
+            if c.get("summary_missing")
             else NOT_HEALTHY
             if _unhealthy(c)
             else "failed"
@@ -1508,7 +1554,7 @@ def checks_summary(state: LoopState, *, numbered=False) -> str:
     """
     if not state.checks:
         return "(none were run)"
-    tree = state.pause_tree or state.pending_tree or state.last_tree
+    tree = verification.snapshot(state)
     parts = []
     for ref, c in verification.numbered(state):
         if numbered:
@@ -1522,6 +1568,8 @@ def checks_summary(state: LoopState, *, numbered=False) -> str:
             parts.append(f"{c['command']} → {CHANGED_FILES}")
         elif c.get("empty_suite"):
             parts.append(f"{c['command']} → no tests ran")
+        elif c.get("summary_missing"):
+            parts.append(f"{c['command']} → {_INCOMPLETE_SUMMARY}")
         elif _unhealthy(c):
             parts.append(f"{c['command']} → {NOT_HEALTHY}")
         elif not c.get("passed"):
@@ -2440,6 +2488,28 @@ _RERUN_RULE = (
 
 def fix_message(state: LoopState, reviewer_name: str, why: str) -> str:
     """The app's message to the builder for a FIX phase."""
+    if (
+        why == "checks"
+        and state.browser_retry_tree
+        and state.browser_retry_tree == verification.snapshot(state) == state.last_tree
+    ):
+        gaps = verification.missing(state)
+        lines = [
+            "[Polyglot AI · verification] Retry only outstanding checks on the approved files "
+            "without editing them. Use normal approvals and isolated test data."
+        ]
+        lines.extend("- " + verification.LABELS[key] for key in gaps)
+        outstanding = checks_text(state, outstanding_only=True)
+        if outstanding:
+            lines.append(outstanding)
+        if not state.project_checks:
+            lines.append("Run a recognized project test or check.")
+        if verification.invalidated(state):
+            lines.append(_RERUN_RULE)
+        if "browser" in gaps:
+            lines.append(verification.browser_retry())
+        lines.append("Report anything blocked. Do not repeat successful checks on these files.")
+        return "\n".join(lines)
     if why == "verify":
         return (
             "[Polyglot AI · verification] Verify the completed work before review. "
@@ -2482,6 +2552,8 @@ def fix_message(state: LoopState, reviewer_name: str, why: str) -> str:
             text += "\nStill missing: " + ", ".join(
                 verification.LABELS[k] for k in verification.missing(state)
             )
+        if "browser" in verification.missing(state):
+            text += "\nUse an explicit Playwright test command for the browser step and report the passed count."
         return text
     findings = state.blocking()
     listed = []
@@ -2721,7 +2793,7 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
 def approval_line(state: LoopState) -> str:
     """An approved loop at a glance: round, fixes, checks, files, and whether it's committed."""
     if state.verification_only:
-        checks = "checks passed" if state.checks_ok() else "checks incomplete"
+        checks = "checks passed" if verification.local_passed(state) else "checks incomplete"
         return f"Verification only · {checks} · no files changed"
     fixed = len(state.by_status("fixed"))
     files = len(state.approved) if state.approved else len((state.files or "").splitlines())
@@ -2729,7 +2801,11 @@ def approval_line(state: LoopState) -> str:
     parts = [
         f"Round {state.round} of {state.config.max_rounds}",
         f"{fixed} finding{'s' if fixed != 1 else ''} fixed",
-        "project checks passed · service health unconfirmed"
+        "project checks passed · verification incomplete"
+        if state.checks_ok()
+        and verification.missing(state)
+        and not verification.runtime_unconfirmed(state)
+        else "project checks passed · service health unconfirmed"
         if state.checks_ok() and verification.runtime_unconfirmed(state)
         else f"{passed}/{len(state.checks)} checks passed"
         if state.checks_ok() and passed
@@ -2803,8 +2879,7 @@ def security_summary(state):
     elif (
         state.scan_failed
         or not state.security_done
-        or state.pause_tree
-        and state.pause_tree != state.last_tree
+        or verification.snapshot(state) != state.last_tree
     ):
         security_status = "Incomplete"
     elif (
@@ -2928,6 +3003,8 @@ def needs_manual_review(state, *, require_checks=True):
 
 
 def stop_title(state: LoopState, stop: Stop | None) -> str:
+    if state.paused_for_verification:
+        return "Paused: verification incomplete after reviewer approval"
     if state.paused_for_checks:
         return CHECKS_LEFT_TEXT
     if stop == Stop.FAILED and (
@@ -3023,7 +3100,7 @@ def report(
                 "Approved"
                 if state.reviewer_approved
                 and (not state.blocking() or security.only_problems(state))
-                and (not state.pause_tree or state.pause_tree == state.last_tree)
+                and verification.snapshot(state) == state.last_tree
                 else "Pending"
             )
             readiness = "Blocked"
@@ -3127,7 +3204,7 @@ def report(
                     if state.template_checks
                     else ""
                 )
-                + f"Local verification · {'Passed' if state.checks_ok() else 'Not confirmed'}  \n"
+                + f"Local verification · {'Passed' if verification.local_passed(state) else 'Incomplete'}  \n"
                 + f"Security verification · {security_status}  \n"
                 f"Secret scan · {scan}  \nSecurity review · {review}  \n"
                 f"Independent review · {assessment}  \n"
@@ -3149,8 +3226,7 @@ def report(
     historical = bool(
         state.round
         and (
-            state.pause_tree
-            and state.pause_tree != state.last_tree
+            verification.snapshot(state) != state.last_tree
             or any(row.get("prior") and row["status"] != "withdrawn" for row in state.requirements)
             or any(f.builder_fixed and f.status == "open" for f in state.ledger.values())
             or not state.converged

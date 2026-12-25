@@ -11083,3 +11083,405 @@ async def test_context_audit_rejects_omitted_or_shortened_only_read(
     assert ("Read omitted" if allowance == 190 else "left out") in sent
     assert state.stop == Stop.FAILED and "Insufficient audit coverage" in state.stop_detail
     assert not state.rounds
+
+
+def _service_result(root, command, output, directory="."):
+    from polyglot_ai.core.ai.models import Message
+
+    call = _shell(1, command)
+    call.arguments = json.dumps({"command": command, "workdir": directory})
+    return checks_run(
+        [
+            Message(role="assistant", content=None, tool_calls=[call]),
+            Message(role="tool", tool_call_id=call.id, content=output),
+        ],
+        {call.id: "final"},
+        root,
+    )
+
+
+def _laravel_stack(root):
+    (root / "compose.yaml").write_text(
+        """services:
+  e2e:
+    build:
+      context: ./ui
+      target: browser
+  backend-test:
+    build:
+      context: ./api
+      target: test
+  dev:
+    build: ./ui
+  style:
+    command: vendor/bin/pint --test
+  explicit:
+    command: [npx, playwright, test]
+""",
+        encoding="utf-8",
+    )
+    for name in ["ui", "api"]:
+        (root / name).mkdir()
+    (root / "ui/package.json").write_text(json.dumps({"scripts": {"test:e2e": "playwright test"}}))
+    (root / "ui/Dockerfile").write_text(
+        'FROM node AS browser\nCMD ["npm","run","test:e2e"]\nFROM nginx\nCMD ["nginx"]\n'
+    )
+    (root / "api/Dockerfile").write_text(
+        'FROM php AS base\nRUN echo build \\\n && echo done\nCMD ["php","artisan","test"]\nFROM base AS test\nFROM base AS runtime\nCMD ["apache"]\n'
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "docker compose run --rm",
+        "docker-compose --profile test run -T --build",
+        "docker compose -f compose.yaml run --rm",
+    ],
+)
+def test_laravel_compose_discovers_real_runners(tmp_path, prefix):
+    from polyglot_ai.core.review import loop_verification as v
+
+    _laravel_stack(tmp_path)
+    (web,) = _service_result(tmp_path, prefix + " e2e", "7 passed (4.0s)")
+    (api,) = _service_result(
+        tmp_path, prefix + " backend-test", "Tests: \x1b[32;1m22 passed\x1b[0m (102 assertions)"
+    )
+    (style,) = _service_result(tmp_path, prefix + " style", "PASS .................. 36 files")
+    assert [web["kind"], api["kind"], style["kind"]] == ["test", "test", "lint/type"]
+    assert all(c["passed"] for c in (web, api, style))
+    assert web["command"] == prefix + " e2e" and v.test_count(web) == 7
+    assert v.test_count(api) == 22 and not api["observations"]
+    assert "browser" in web["observations"]
+    assert not _service_result(tmp_path, prefix + " dev", "7 passed")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "docker compose run -d e2e",
+        "docker compose run --entrypoint echo e2e",
+        "docker compose run --rm e2e echo ok",
+        "docker run --rm e2e",
+        "docker compose exec e2e",
+        "docker compose -f compose.yaml -f compose.yaml run e2e",
+        "docker compose run --rm unknown",
+    ],
+)
+def test_laravel_ambiguous_runs_are_not_checks(tmp_path, command):
+    _laravel_stack(tmp_path)
+    assert not _service_result(tmp_path, command, "7 passed")
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "image: tests",
+        "command: echo success",
+        "command: npx playwright test --list",
+        "command: [sh, -c, 'playwright test']",
+        "command: ${RUNNER}",
+        "build: ../outside",
+        "build: {context: ./ui, target: missing}",
+        "command: npx playwright test\n    entrypoint: echo",
+    ],
+)
+def test_laravel_no_credit_from_service_name_or_unresolved_config(tmp_path, spec):
+    (tmp_path / "compose.yaml").write_text("services:\n  e2e:\n    " + spec + "\n")
+    assert not _service_result(tmp_path, "docker compose run --rm e2e", "7 passed")
+
+
+def test_laravel_compose_workdir_overrides_and_explicit_commands(tmp_path):
+    _laravel_stack(tmp_path)
+    (check,) = _service_result(tmp_path, "docker compose run --rm explicit", "7 passed", "ui")
+    assert "browser" in check["observations"]
+    (tmp_path / "compose.override.yml").write_text("services: {}")
+    assert not _service_result(tmp_path, "docker compose run --rm explicit", "7 passed")
+    (check,) = _service_result(tmp_path, "docker compose run --rm e2e php artisan test", "3 passed")
+    assert check["passed"] and not check["observations"]
+
+
+@pytest.mark.parametrize(
+    "command,output,count",
+    [
+        ("php artisan test", "Tests: 2 passed (6 assertions)", 2),
+        ("vendor/bin/phpunit", "OK (3 tests, 12 assertions)", 3),
+        ("php vendor/bin/pest", "Tests: 4 passed", 4),
+        ("docker compose run --rm backend-test php artisan test --filter=Example", "1 passed", 1),
+        ("docker compose run --rm backend-test vendor/bin/pint --test", "PASS ...... 36 files", 0),
+    ],
+)
+def test_laravel_explicit_checks(command, output, count):
+    from polyglot_ai.core.review import loop_verification as v
+
+    check = _coverage_check(command, output)
+    assert check["passed"] and v.test_count(check) == count
+    assert not _coverage_check(command, "No tests executed!")["passed"]
+    assert not _coverage_check(command, "1 failed, 2 passed")["passed"]
+    assert not _coverage_check(command, output + "\n[exit code: 1]")["passed"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "php artisan migrate",
+        "php artisan test --help",
+        "vendor/bin/pest --list-tests",
+        "vendor/bin/phpunit --list-suites",
+        "vendor/bin/pint",
+        "vendor/bin/pint --repair --test",
+    ],
+)
+def test_laravel_non_checks_are_excluded(command):
+    assert not chat_review_loop.is_check(command)
+
+
+@pytest.mark.asyncio
+async def test_laravel_compose_live_checks_get_snapshots(qtbot, project, monkeypatch):
+    _laravel_stack(project)
+    panel, _, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "docker compose run --rm e2e"),
+            _run_command(3, "docker compose run --rm backend-test"),
+            _say("Done."),
+        ],
+        [_verdict("approve")],
+        lambda cmd: "7 passed" if cmd.endswith("e2e") else "22 passed",
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.converged and len(reviewer.requests) == 1
+    assert len(state.checks) == 2 and all(c["tree"] == state.last_tree for c in state.checks)
+    assert "browser" in state.checks[0]["observations"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+async def test_laravel_browser_retry_is_bounded_and_uses_same_approval(
+    qtbot, project, monkeypatch, success
+):
+    run = _run_command(3, "docker compose run --rm e2e npx playwright test")
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "python smoke_test.py"),
+            _say("Done."),
+            _say("Verified."),
+            _say("Checks complete."),
+            *([run] if success else []),
+            _say("Done."),
+        ],
+        [_verdict("approve")],
+        lambda cmd: "7 passed" if "playwright" in cmd else "PASS runtime\nPASS functional",
+        require_functional=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel, "Build a React frontend")
+    assert len(reviewer.requests) == 1 and state.round == 1
+    assert (
+        sum(
+            "Browser verification is still missing" in str(req["messages"][-1])
+            for req in builder.requests
+        )
+        == 1
+    )
+    assert state.browser_retry_tree == state.last_tree
+    if not success:
+        assert state.paused_for_verification and "Approve anyway" not in _buttons(panel)
+        assert LoopState.from_json(state.to_json()).paused_for_verification
+        text = chat_review_loop.report(state, {})
+        assert "Paused: verification incomplete" in text and "Level 3" in text
+        assert "Local verification · Incomplete" in text and "builder needs an answer" not in text
+        assert "verification incomplete" in chat_review_loop.end_notification(state)[1]
+        builder.script.extend([run, _say("Verified.")])
+        _buttons(panel)["Retry verification"].click()
+        await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.converged and len(reviewer.requests) == 1
+    assert "Local verification · Passed" in chat_review_loop.report(state, {})
+
+
+def test_laravel_unrelated_stage_entrypoint_and_literal_cmd(tmp_path):
+    (tmp_path / "compose.yml").write_text(
+        "services:\n  api:\n    build: {context: ., target: test}\n"
+    )
+    image = tmp_path / "Dockerfile"
+    image.write_text(
+        'FROM php AS test\nCMD php artisan test\nFROM alpine AS other\nENTRYPOINT ["echo"]\n'
+    )
+    cmd = "docker compose run --rm api"
+    assert _service_result(tmp_path, cmd, "3 passed")[0]["passed"]
+    image.write_text(
+        'FROM php AS base\nENTRYPOINT ["echo"]\nFROM base AS test\nCMD php artisan test\n'
+    )
+    assert not _service_result(tmp_path, cmd, "3 passed")
+
+
+def test_laravel_service_rejects_empty_failing_or_stale_browser_evidence(tmp_path):
+    from polyglot_ai.core.review import loop_verification as v
+
+    _laravel_stack(tmp_path)
+    for output in ("0 passed", "7 passed, 1 failed", "7 passed\n[exit code: 1]", "started"):
+        (check,) = _service_result(tmp_path, "docker compose run --rm e2e", output)
+        assert "browser" not in check["observations"]
+    (check,) = _service_result(tmp_path, "docker compose run --rm e2e", "7 passed")
+    state = LoopState(
+        config=chat_review_loop.LoopConfig(), builder_id=BUILDER, reviewer_id=REVIEWER, task="check"
+    )
+    state.last_tree = "different"
+    state.verification_plan = ["browser"]
+    state.checks = [check]
+    assert v.missing(state) == ["browser"] and not v.local_passed(state)
+
+
+@pytest.mark.parametrize(
+    "target,clear,recognized",
+    [
+        ("base", False, False),
+        ("child", False, False),
+        ("child", True, True),
+        ("clean", False, True),
+        ("other", False, True),
+        ("missing", False, False),
+    ],
+)
+def test_laravel_compose_override_keeps_image_entrypoint(tmp_path, target, clear, recognized):
+    (tmp_path / "compose.yml").write_text(
+        "services:\n  test:\n    command: [npx, playwright, test]\n"
+        f"    build: {{context: ., target: {target}}}\n" + ("    entrypoint: []\n" if clear else "")
+    )
+    (tmp_path / "Dockerfile").write_text(
+        'FROM node AS base\nENTRYPOINT ["npm","run","unit","--"]\n'
+        "FROM base AS child\nFROM child AS clean\nENTRYPOINT []\nFROM node AS other\n"
+    )
+    checks = _service_result(tmp_path, "docker compose run --rm test", "7 passed")
+    assert bool(checks) == recognized
+    if recognized:
+        assert "browser" in checks[0]["observations"]
+
+
+@pytest.mark.parametrize(
+    "script,browser",
+    [
+        ("vitest run unit", False),
+        ("npx playwright test", True),
+        ("npx --no-install playwright test", True),
+        ("pnpm exec playwright test", True),
+        ("echo done", None),
+        ("npm run e2e", None),
+        ("playwright test || true", None),
+        ("playwright test --list", None),
+        ("$RUNNER", None),
+        (None, None),
+    ],
+)
+def test_laravel_compose_uses_script_implementation(tmp_path, script, browser):
+    _laravel_stack(tmp_path)
+    (tmp_path / "ui/package.json").write_text(json.dumps({"scripts": {"test:e2e": script}}))
+    checks = _service_result(tmp_path, "docker compose run --rm e2e", "7 passed")
+    if browser is None:
+        assert not checks
+    else:
+        (check,) = checks
+        assert check["kind"] == "test" and check["passed"]
+        assert ("browser" in check["observations"]) == browser
+        assert ("functional" in check["observations"]) == browser
+
+
+@pytest.mark.parametrize(
+    "cmd,output,expected",
+    [
+        ("vendor/bin/pest", "Other package: 7 passed\nNo tests executed!", "no tests ran"),
+        (
+            "php artisan test",
+            "Tests: 0 passed (0 assertions)\nOther job: 12 passed",
+            "no tests ran",
+        ),
+        ("php artisan test", "Tests: 1 failed, 7 passed", "failed"),
+        ("vendor/bin/phpunit", "Tests: 22, Assertions: 102, Failures: 1.", "failed"),
+        ("vendor/bin/phpunit", "Other job: 7 passed", "verification incomplete"),
+        ("vendor/bin/pint --test", '{"result":"pass"}', "verification incomplete"),
+        ("vendor/bin/pint --test", '{"result":"pass"}\n[exit code: 1]', "failed"),
+    ],
+)
+def test_laravel_distinguishes_exit_and_summary(cmd, output, expected):
+    from polyglot_ai.core.review.loop import checks_summary, checks_text
+
+    check = _coverage_check(cmd, output)
+    state = LoopState(chat_review_loop.LoopConfig(), "task", last_tree="new", checks=[check])
+    restored = LoopState.from_json(state.to_json())
+    assert not restored.checks_ok()
+    assert expected in checks_summary(restored) and expected in checks_text(restored)
+    if expected == "verification incomplete":
+        assert check["exit"] == 0 and "failed" not in checks_summary(restored)
+        assert chat_review_loop.combine_checks([check, _coverage_check(cmd, output)])[0][
+            "attempts"
+        ] == ["incomplete"]
+
+
+@pytest.mark.parametrize(
+    "cmd,summary,count",
+    [
+        (
+            "vendor/bin/phpunit",
+            "OK, but there were issues!\nTests: 22, Assertions: 102, Warnings: 1.",
+            22,
+        ),
+        ("vendor/bin/phpunit", "OK (1 test, 1 assertion)", 1),
+        ("php artisan test", "Tests: 2 skipped, 13 passed (50 assertions)", 13),
+    ],
+)
+def test_laravel_saved_count_precedes_clipped_log_tail(cmd, summary, count):
+    from polyglot_ai.core.review import loop_verification as v
+
+    check = _coverage_check(cmd, summary + "\n" + "." * 400 + "\nOther package: 89 passed")
+    state = LoopState(chat_review_loop.LoopConfig(), "task", last_tree="new", checks=[check])
+    restored = LoopState.from_json(state.to_json())
+    assert restored.checks_ok() and v.test_count(restored.checks[0]) == count
+
+
+@pytest.mark.asyncio
+async def test_laravel_manual_retry_includes_new_failure_and_browser(qtbot, project, monkeypatch):
+    api = iter(["1 failed\n[exit code: 1]", "Tests: 22 passed (102 assertions)"])
+
+    def shell(cmd):
+        if cmd == "php artisan test":
+            return next(api)
+        if "playwright" in cmd:
+            return "7 passed"
+        return "PASS runtime\nPASS functional"
+
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "python smoke_test.py"),
+            _say("Done."),
+            _say("Verified."),
+            _say("Checks complete."),
+            _run_command(3, "php artisan test"),
+            _say("Still incomplete."),
+        ],
+        [_verdict("approve")],
+        shell,
+        require_functional=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel, "Build a React frontend")
+    assert state.paused_for_verification and "php artisan test" in state.stop_detail
+    assert "browser" in state.stop_detail
+    index = len(builder.requests)
+    builder.script.extend(
+        [_run_command(4, "php artisan test"), _run_command(5, "npx playwright test"), _say("Done.")]
+    )
+    _buttons(panel)["Retry verification"].click()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    prompt = str(builder.requests[index]["messages"][-1])
+    assert "php artisan test" in prompt and "npx playwright test" in prompt
+    assert "python smoke_test.py" not in prompt
+    assert state.converged and len(reviewer.requests) == 1

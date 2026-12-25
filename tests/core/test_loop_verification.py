@@ -124,7 +124,7 @@ def test_levels_current_checks_only_and_saved_report():
     )
     assert v.level(state) == 3
     state.checks[-1]["observations"].append("functional")
-    assert v.level(state) == 4 and state.needs_checks()
+    assert v.level(state) == 3 and state.needs_checks()
     assert "persistence" in review_section(state, {}, "", summary_only=True)
     state.checks[-1]["observations"].append("persistence")
     state.requirements = [dict(text="save", status="met", note="C2")]
@@ -1033,3 +1033,49 @@ def test_legacy_binary_notice_never_proves_full_coverage():
     changes.patches["data"] = "diff --git a/data b/data\n[Contents withheld: binary or large]"
     state.patch_manifest = state.patch_coverage = changes.fingerprints()
     assert not valid_manifest(state)
+
+
+@pytest.mark.parametrize("pause,pending", [("paused", "pending"), ("paused", ""), ("", "pending")])
+def test_snapshot_selection_consistent_without_plan(pause, pending):
+    from polyglot_ai.core.review.loop import checks_summary, checks_text
+
+    state = _state()
+    state.verification_plan = []
+    state.checks = [dict(command="pytest", tree="snapshot", passed=True, kind="test")]
+    state.pause_tree = pause
+    state.pending_tree = pending
+    state.finish(Stop.STOPPED)
+    state = LoopState.from_json(state.to_json())
+    assert v.snapshot(state) == (pause or pending)
+    assert not state.checks_ok() and not v.local_passed(state) and not v.current(state)
+    assert "out of date" in checks_text(state)
+    assert "passed before later changes" in checks_summary(state)
+    text = report(state, {})
+    assert "Local verification · Passed" not in text and "Independent review · Approved" not in text
+    state.checks[0]["tree"] = pause or pending
+    assert state.checks_ok() and v.local_passed(state) and v.current(state)
+    state.checks[0]["changed_files"] = True
+    assert not state.checks_ok() and not v.current(state)
+
+
+def test_browser_recovery_recomputes_all_outstanding_checks_after_resume():
+    from polyglot_ai.core.review.loop import fix_message
+
+    state = _state()
+    state.browser_retry_tree = state.last_tree
+    state.verification_plan = ["browser", "persistence"]
+    state.checks = [dict(command="ruff check .", tree="snapshot", passed=True)]
+    first = fix_message(state, "Reviewer", "checks")
+    assert "npx playwright test" in first and v.LABELS["persistence"] in first
+    assert "ruff check" not in first
+    state.checks.extend(
+        [
+            dict(command="php artisan test", tree="snapshot", passed=False),
+            dict(command="pytest", tree="old", passed=True),
+            dict(command="python smoke_test.py", tree="snapshot", passed=False, invalidated=True),
+        ]
+    )
+    retry = fix_message(LoopState.from_json(state.to_json()), "Reviewer", "checks")
+    assert "php artisan test" in retry and "pytest" in retry and "python smoke_test.py" in retry
+    assert "invalidated check" in retry and "ruff check" not in retry
+    assert v.LABELS["persistence"] in retry and "npx playwright test" in retry

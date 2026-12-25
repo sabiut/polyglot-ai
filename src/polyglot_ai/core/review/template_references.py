@@ -646,7 +646,7 @@ def _bind_sources(flags):
                 yield _BuildSource(_context_source(source))
 
 
-def _docker_headers(lines, comments):
+def docker_headers(lines, comments):
     """Join physical instruction lines. The caller consumes bodies from the same iterator."""
     escape = "\\"
     directives = True
@@ -802,7 +802,7 @@ def _dockerfile_paths(file, text, comments):
     workdir = Directory()
     context_root = None
     stages = {}
-    for line in _docker_headers(lines, comments):
+    for line in docker_headers(lines, comments):
         parts = line.split(None, 1)
         if len(parts) < 2:
             continue

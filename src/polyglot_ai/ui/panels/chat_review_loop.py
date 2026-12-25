@@ -842,6 +842,7 @@ def resume_loop(
     answer: str = "",
     refresh: bool = False,
     waive_checks: bool = False,
+    retry_verification: bool = False,
     accept: tuple[list[str], str] | None = None,
     skip_scan: bool = False,
     attachments: tuple[str, list] | None = None,
@@ -868,14 +869,16 @@ def resume_loop(
             return False
     if skip_scan and not (state.security_pending and state.scan_failed):
         return False
+    if retry_verification and (answer or waive_checks or not state.paused_for_verification):
+        return False
     if waive_checks and (answer or not state.paused_for_checks):
         return False
     if accept is not None:
         if answer or not state.can_accept_risk or not accept[0] or not accept[1].strip():
             return False
-    elif state.waiting_for_user != bool(answer or waive_checks) or refresh != (
-        state.stop == Stop.CHANGED
-    ):
+    elif state.waiting_for_user != bool(
+        answer or waive_checks or retry_verification
+    ) or refresh != (state.stop == Stop.CHANGED):
         return False
     if state.stop == Stop.SECURITY and accept is None and state.round >= MAX_ROUNDS:
         return False
@@ -901,6 +904,7 @@ def resume_loop(
                 answer=answer,
                 refresh=refresh,
                 waive_checks=waive_checks,
+                retry_verification=retry_verification,
                 accept=accept,
                 skip_scan=skip_scan,
                 attachments=attachments,
@@ -982,6 +986,11 @@ def resume_loop(
     elif state.stop == Stop.ROUND_CAP:
         state.config.max_rounds += 1
         state.phase = state.stopped_in or Phase.FIX.value
+    elif retry_verification:
+        state.phase, state.phase_started = Phase.FIX.value, False
+        state.waiting_for_user = False
+        # Manual recovery also consumes the one automatic retry for these files.
+        state.browser_retry_tree = state.last_tree
     elif waive_checks:
         # Only for the files you were shown: the loop compares them again,
         # and anything changed since goes to the reviewer instead.
@@ -991,6 +1000,7 @@ def resume_loop(
     else:
         state.phase = state.stopped_in or Phase.REVIEW.value
     if state.phase != Phase.DONE.value:
+        state.verification_pause = False
         state.checks_pause = False
         state.stop, state.stop_detail = None, ""
     if refresh:
@@ -1380,6 +1390,7 @@ class ReviewLoop:
         self._conversation = panel._current_conversation
         self._registry = panel._tool_registry
         self.check_trees = {}
+        self.check_commands = {}
         self._reads = set()
         self._read_digests = {}
         self.reviewer_prefix = RequestPrefix()
@@ -1423,9 +1434,14 @@ class ReviewLoop:
 
     async def execute(self, call, arguments):
         self.ensure_active()
-        command = check_command(call)
-        if self.state.verification_only and call.function_name == "shell_exec" and not command:
-            return "Blocked: verification only permits recognized checks."
+        command = ""
+        if call.function_name == "shell_exec":
+            command, effective = await asyncio.to_thread(
+                _resolve_check, call, self.panel._get_project_root()
+            )
+            self.check_commands[call.id] = (command, effective)
+            if self.state.verification_only and not command:
+                return "Blocked: verification only permits recognized checks."
         self.check_trees.pop(call.id, None)
         before = await self.tracker.snapshot() if command else None
         self.ensure_active()
@@ -1688,18 +1704,34 @@ class ReviewLoop:
                             "Invalidated evidence needs a fresh run on these files, with the "
                             "same command or a new one that proves the same steps. "
                             + checks_summary(state)
-                            + ". Reply to retry.",
+                            + ". Choose Retry verification or reply with instructions.",
+                            verification_pause=True,
                         )
                         return
                     if state.config.require_functional:
+                        if (
+                            "browser" in verification.missing(state)
+                            and state.checks_ok()
+                            and state.browser_retry_tree != tree
+                        ):
+                            # One targeted pass on unchanged approved files. Persist
+                            # the bound before asking, including across a restart.
+                            state.browser_retry_tree = tree
+                            state.phase_started = state.waiting_for_user = False
+                            resuming = False
+                            await self._save()
+                            continue
                         gaps = ", ".join(
                             verification.LABELS[k] for k in verification.missing(state)
                         )
+                        if not state.checks_ok() or not gaps:
+                            gaps = ". ".join(filter(None, (gaps, checks_summary(state))))
                         state.finish(
                             Stop.NEEDS_YOU,
                             "Functional verification incomplete. "
-                            + (gaps or checks_summary(state))
-                            + ". Reply to retry.",
+                            + gaps
+                            + ". Choose Retry verification or reply with instructions.",
+                            verification_pause=True,
                         )
                         return
                     state.finish(
@@ -1916,6 +1948,7 @@ class ReviewLoop:
         await panel._persist_conversation()
         if not resuming:
             self.check_trees.clear()
+            self.check_commands.clear()
         state.phase_started = True
         await self._save()
         self.ensure_active()
@@ -1967,7 +2000,9 @@ class ReviewLoop:
         panel._set_agent_status("Review loop · recording the changes...")
         new = conversation.messages[start:]
         self._record_usage("build" if state.round == 0 else "fix", state.builder_id, new)
-        found = checks_run(new, self.check_trees, panel._get_project_root())
+        found = checks_run(
+            new, self.check_trees, panel._get_project_root(), resolved=self.check_commands
+        )
         # Checks belong to the whole loop: a new phase cannot clear an earlier
         # failure. What it leaves of older passes is settled against the
         # final snapshot (``settle_checks``).
@@ -3232,7 +3267,9 @@ def combine_checks(checks: list[dict]) -> list[dict]:
                 else "invalidated"
                 if previous.get("invalidated")
                 else "incomplete"
-                if previous.get("changed_files") or previous.get("empty_suite")
+                if previous.get("changed_files")
+                or previous.get("empty_suite")
+                or previous.get("summary_missing")
                 else "passed"
                 if previous.get("passed")
                 else "failed"
@@ -3566,7 +3603,7 @@ def is_check(command: str) -> bool:
         )
     if inner:
         return is_check(shlex.join(inner))
-    if verification.runner(argv):
+    if verification.php_check(argv) or verification.runner(argv):
         return True
     if is_verification_command(command):
         return not any(word in {"format", "fmt"} for word in argv) and not any(
@@ -3727,6 +3764,9 @@ def _describe_check(command: str) -> tuple[str, str, str, list[list[str]]]:
         else:
             break
     service = json.dumps(context) if context else ""
+    php = verification.php_check(argv)
+    if php:
+        return php, "lint/type" if php == "pint" else "test", service, _check_targets(argv)
     words = [word for word in rest if not word.startswith("-")]
     if base in _SCRIPT_TOOLS:
         words = words[1:2] if words[:1] in (["run"], ["run-script"]) else words[:1]
@@ -3821,17 +3861,36 @@ def _check_identity(directory, command):
     return hashlib.sha256(json.dumps([directory, command]).encode()).hexdigest()
 
 
-def check_command(call):
+def _resolve_check(call, root=None):
+    """Keep the original label, resolve the effective runner before snapshotting."""
+    from polyglot_ai.core.review.compose_checks import default_command
+
     if not call or call.function_name != "shell_exec":
-        return ""
+        return "", ""
     try:
-        command = str(json.loads(call.arguments or "{}").get("command") or "")
-    except (ValueError, AttributeError):
-        return ""
-    return command if is_check(command) else ""
+        args = json.loads(call.arguments or "{}")
+        command = str(args.get("command") or "")
+        words = shlex.split(command)
+    except (ValueError, TypeError, AttributeError):
+        return "", ""
+    if is_check(command):
+        return command, command
+    plain = _without_variables(words) if words else None
+    if not root or not plain or any(w.startswith("COMPOSE_FILE=") for w in words):
+        return "", ""
+    inner = default_command(root, args.get("workdir") or ".", plain)
+    if inner and is_check(shlex.join(inner)):
+        effective = shlex.join([*words, *inner])
+        if is_check(effective):
+            return command, effective
+    return "", ""
 
 
-def checks_run(messages, trees=None, root=None) -> list[dict]:
+def check_command(call, root=None):
+    return _resolve_check(call, root)[0]
+
+
+def checks_run(messages, trees=None, root=None, *, resolved=None) -> list[dict]:
     from polyglot_ai.core.security import redact_secrets_in_content
 
     calls = {
@@ -3845,7 +3904,11 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
         if message.role != "tool":
             continue
         call = calls.get(message.tool_call_id)
-        command = check_command(call)
+        command, effective = (
+            resolved[call.id]
+            if call and resolved is not None and call.id in resolved
+            else _resolve_check(call, root)
+        )
         if not command:
             if (
                 call
@@ -3872,14 +3935,17 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
         # Store only redacted labels and fingerprints in the check report.
         # Deduplicate by their full values, never by the shortened display label.
         directory = str(json.loads(call.arguments).get("workdir") or ".")
-        identity = _check_identity(directory, command)
+        identity = _check_identity(
+            directory, command if command == effective else [command, effective]
+        )
         label = _short_command(command)
         if len(label) > 200:
             label = label[:119] + "…" + label[-80:]
         if directory != ".":
             label = f"[{redact_secrets_in_content(directory)[:100]}] {label}"
-        tool, kind, service, targets = _describe_check(command)
-        mode = _verification_mode(command)
+        tool, kind, service, targets = _describe_check(effective)
+        mode = _verification_mode(effective)
+        output = verification.plain_output(output)
         observations = verification.observations(mode, output, root) if not failed else []
         # The exit code decides whether a check passed. Output the app can't read
         # earns no credit towards the plan, but is no failure either.
@@ -3888,7 +3954,20 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
             passed = bool(observations)
         elif mode in ("functional", "browser"):
             kind = "test"
-        empty_suite = passed and kind == "test" and verification.ran_nothing(output)
+        summary = ""
+        details = {}
+        if not failed and tool in ("artisan", "phpunit", "pest", "pint"):
+            summary, count = verification.php_summary(tool, output)
+            passed = summary == "passed"
+            if count:
+                details["php_tests"] = count
+            if summary == "incomplete":
+                details["summary_missing"] = True
+        empty_suite = (
+            summary == "empty"
+            if summary
+            else (not failed and kind == "test" and verification.ran_nothing(output))
+        )
         if empty_suite:
             passed = False
         checks.append(
@@ -3902,6 +3981,7 @@ def checks_run(messages, trees=None, root=None) -> list[dict]:
                 "tool": hashlib.sha256(tool.encode()).hexdigest(),
                 "targets": targets,
                 "observations": observations,
+                **details,
                 "empty_suite": empty_suite,
                 "service": hashlib.sha256(service.encode()).hexdigest() if service else "",
                 "exit": code if code is not None else "unknown" if failed else 0,
@@ -4421,6 +4501,10 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
     elif state.unproven and state.waiting_for_user:
         accept = "Accept " + ", ".join(state.unproven)
         actions = [("Accept without evidence", lambda: resume_loop(panel, state, answer=accept))]
+    elif state.paused_for_verification:
+        actions = [
+            ("Retry verification", lambda: resume_loop(panel, state, retry_verification=True))
+        ]
     elif state.paused_for_checks:
         actions = [("Approve anyway", lambda: resume_loop(panel, state, waive_checks=True))]
     if state.can_accept_risk:
