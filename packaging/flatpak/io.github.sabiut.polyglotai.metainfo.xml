@@ -29,6 +29,30 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.60" date="2026-12-26">
+      <description>
+        <p>The loop understands tests run through Docker Compose. For a
+        command such as docker compose run --rm e2e, it looks up what
+        the service runs in your Compose file, Dockerfile and
+        package.json, without running anything to find out. A script
+        named test:e2e that runs unit tests earns unit test credit
+        only.</p>
+        <p>Laravel checks are recognised: php artisan test, PHPUnit,
+        Pest and Pint in check mode. A check needs a real passed count.
+        An empty suite stays outstanding, skipped tests are not counted
+        as passed, and a run with no readable summary is shown as
+        verification incomplete.</p>
+        <p>When a planned step such as a browser check is still missing
+        after approval, the builder gets one extra attempt to run it,
+        and Retry verification lets you ask again. A retry can inspect
+        the project and run recognised checks only. If the files
+        changed, the loop asks for a new review first.</p>
+        <p>The report separates commands that passed from planned steps
+        that were proved. Missing steps keep it below level 4 and show
+        Local verification as incomplete. Security results from earlier
+        files are labelled as such.</p>
+      </description>
+    </release>
     <release version="0.18.59" date="2026-12-26">
       <description>
         <p>Reviews recover when a request is too large. If the provider
