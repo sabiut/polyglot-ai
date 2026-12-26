@@ -12036,3 +12036,91 @@ async def test_laravel_template_security_gate_and_pending_report(qtbot, project,
         assert "Secret scan · Pending · awaiting template inspection" in text
         assert "Security review · Pending · awaiting template inspection" in text
         assert "Merge readiness · Blocked" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "middle,empty",
+    [
+        ("FAILURES!", False),
+        ("Tests: 1, Assertions: 0, Failures: 1.", False),
+        ("No tests executed!", True),
+        ("Tests: 0 passed", True),
+    ],
+)
+async def test_php_summary_survives_shell_redaction_and_clipping(tmp_path, middle, empty):
+    import shlex
+    import sys
+    from polyglot_ai.core.ai import tool_results
+    from polyglot_ai.core.ai.tools.shell_tools import shell_exec
+    from polyglot_ai.core.sandbox import Sandbox
+
+    (tmp_path / "runner.py").write_text(
+        "print('build log\\n' * 700)\n"
+        f"print({middle!r})\n"
+        "print('after\\n' * 1500)\n"
+        "print('OK (25 tests, 30 assertions)')\n"
+    )
+    output = await shell_exec(
+        Sandbox(tmp_path), {"command": shlex.join([sys.executable, "runner.py"])}
+    )
+    assert middle not in output and "25 tests" in output
+    # The registry reconstructs the text after redaction.
+    result = _coverage_check("vendor/bin/phpunit", tool_results.like(str(output), output))
+    assert result["exit"] == 0 and result["output_truncated"]
+    assert not result["passed"] and result["empty_suite"] is empty
+    assert "php_tests" not in result
+
+
+@pytest.mark.parametrize("length", [80, 1600])
+@pytest.mark.parametrize(
+    "cmd,summary,expected",
+    [
+        ("pytest", "25 passed in 0.23s", "25 passed"),
+        ("python manage.py test", "Ran 13 tests in 0.3s\nOK", "13 tests run"),
+        ("npx playwright test", "7 passed", "7 passed"),
+    ],
+)
+def test_runner_count_and_unit_survive_saved_excerpt(cmd, summary, expected, length):
+    from polyglot_ai.core.review import loop_verification as v
+    from polyglot_ai.core.sandbox import _bounded_output
+
+    padding = "cleanup\n" * length
+    output = _bounded_output((padding + summary + "\n" + padding).encode())
+    check = _coverage_check(cmd, output)
+    assert expected not in check["output"]
+    state = LoopState(chat_review_loop.LoopConfig(), "task", last_tree="new", checks=[check])
+    restored = LoopState.from_json(state.to_json())
+    assert f"C1 ({expected})" in v.summary(restored)
+    assert v.test_count(dict(check, passed=False)) == 0
+
+
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        (".venv-a/bin/pytest", ".venv-b/bin/pytest"),
+        (".venv/bin/python -m pytest", "python -m pytest"),
+        ("pytest", "pytest ."),
+        ("env APP_ENV=testing pytest", "env APP_ENV=local pytest"),
+    ],
+)
+def test_reporting_keeps_distinct_test_runners_separate(left, right):
+    from polyglot_ai.core.review import loop_verification as v
+
+    checks = [_coverage_check(cmd, "4 passed") for cmd in (left, right)]
+    state = LoopState(chat_review_loop.LoopConfig(), "task", last_tree="new", checks=checks)
+    text = v.summary(LoopState.from_json(state.to_json()))
+    assert "C1 (4 passed), C2 (4 passed)" in text
+    assert "same suite" not in text and state.checks_ok()
+
+
+def test_legacy_checks_without_runner_identity_stay_separate():
+    from polyglot_ai.core.review import loop_verification as v
+
+    check = _coverage_check("pytest", "4 passed")
+    for field in ("suite_id", "reported_tests", "tests_run"):
+        check.pop(field)
+    state = LoopState(
+        chat_review_loop.LoopConfig(), "task", last_tree="new", checks=[check, dict(check)]
+    )
+    assert "C1 (4 passed), C2 (4 passed)" in v.summary(LoopState.from_json(state.to_json()))

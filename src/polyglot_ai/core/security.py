@@ -374,6 +374,35 @@ def redact_sensitive_output(text: str, max_length: int | None = 10_000) -> str:
     return result
 
 
+_KEY_BOUNDARY = re.compile(f"(?P<begin>{_KEY_HEAD})|{_KEY_END}")
+
+
+def redact_command_output(text: str, aws_argv=None) -> str:
+    """Remove whole key blocks before shortening output, even with wrapped log prefixes."""
+    if "-----BEGIN" in text:
+        # Scan once. Do not depend on the body alphabet or a maximum key length.
+        pieces = []
+        start = None
+        cursor = 0
+        for boundary in _KEY_BOUNDARY.finditer(text):
+            if boundary["begin"]:
+                if start is None:
+                    start = boundary.start()
+            elif start is not None:
+                pieces.append(text[cursor:start])
+                cursor = boundary.end()
+                pieces.append("[SECRET_REDACTED]" + "\n" * text.count("\n", start, cursor))
+                start = None
+        if pieces:
+            text = "".join(pieces) + text[cursor:]
+    text = redact_sensitive_output(text, max_length=None)
+    if aws_argv is not None:
+        from polyglot_ai.core import aws_redact
+
+        text = aws_redact.sanitize(text, aws_argv)
+    return redact_secrets_in_content(text)
+
+
 def redact_secrets_in_content(text: str) -> str:
     """Scan text for embedded secrets and redact them in-place.
 

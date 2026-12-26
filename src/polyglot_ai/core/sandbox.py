@@ -35,9 +35,34 @@ SHELL_OPERATORS = (";", "&&", "||", "`", "$(", "${", "|", ">>", ">", "<")
 OUTPUT_TRUNCATED = "... (output truncated)"
 
 
-def _bounded_output(stdout: bytes) -> str:
+class ProcessedOutput(str):
+    """Bounded text with non-text verification facts from the complete stream."""
+
+
+def _bounded_output(stdout: bytes, root=None, argv=()) -> str:
     """Keep startup diagnostics and final runner summaries within the same budget."""
     text = stdout.decode("utf-8", errors="replace") if stdout else ""
+    if len(text) <= 10_000:
+        return text
+    from polyglot_ai.core.review.loop_verification import runner_results
+    from polyglot_ai.core.security import redact_command_output
+
+    facts = runner_results(text, root)
+    aws_argv = next(
+        (
+            argv[i + 1 :]
+            for i, arg in enumerate(argv)
+            if str(arg).lower().replace("\\", "/").rsplit("/", 1)[-1] in ("aws", "aws.exe")
+        ),
+        None,
+    )
+    safe = redact_command_output(text, aws_argv)
+    result = ProcessedOutput(_excerpt(safe))
+    result.runner_results = facts
+    return result
+
+
+def _excerpt(text):
     if len(text) <= 10_000:
         return text
     # Do not turn a partial line into a runner result (e.g. 110 passed -> 10 passed).
@@ -409,6 +434,12 @@ class Sandbox:
         base_cmd = Path(parts[0]).name
         return base_cmd in DANGEROUS_COMMANDS
 
+    async def _command_output(self, stdout, argv):
+        # Only long output needs full-log scanning off the event loop.
+        if not stdout or len(stdout) <= 10_000:
+            return _bounded_output(stdout)
+        return await asyncio.to_thread(_bounded_output, stdout, self._root, argv)
+
     async def exec_argv(
         self,
         argv: list[str],
@@ -455,7 +486,8 @@ class Sandbox:
                 **_OWN_GROUP,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            return _bounded_output(stdout), proc.returncode or 0
+            output = await self._command_output(stdout, argv)
+            return output, proc.returncode or 0
         except asyncio.TimeoutError:
             await _kill_and_reap(proc)
             return f"Command timed out after {timeout}s", 1
@@ -516,7 +548,8 @@ class Sandbox:
                 **_OWN_GROUP,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            return _bounded_output(stdout), proc.returncode or 0
+            output = await self._command_output(stdout, args)
+            return output, proc.returncode or 0
 
         except asyncio.TimeoutError:
             await _kill_and_reap(proc)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import re
 from pathlib import Path, PurePosixPath
@@ -418,6 +419,52 @@ def observations(mode: str, output: str, root=None) -> list[str]:
     return sorted(tags)
 
 
+@dataclass(frozen=True, slots=True)
+class RunnerResults:
+    """Facts extracted before clipping. Never retain command text or log fragments."""
+
+    php: tuple[str, int]
+    pint: tuple[str, int]
+    empty: bool
+    failed: bool
+    count: int
+    ran: bool
+    workflow: tuple[str, ...]
+    browser: tuple[str, ...]
+    healthy: bool
+
+    def observations(self, mode):
+        if mode in ("compose", "migrations"):
+            return [mode]
+        if mode == "services" and self.healthy:
+            return ["runtime"]
+        if mode == "functional":
+            return list(self.workflow)
+        if mode == "browser":
+            return list(self.browser)
+        return []
+
+
+def runner_results(output, root=None):
+    """Use the execution result when available, or parse a complete legacy message."""
+    saved = getattr(output, "runner_results", None)
+    if isinstance(saved, RunnerResults):
+        return saved
+    text = plain_output(output)
+    count, ran = _reported_tests(text)
+    return RunnerResults(
+        php_summary("phpunit", text),
+        php_summary("pint", text),
+        ran_nothing(text),
+        failed_test_summary(text),
+        count,
+        ran,
+        tuple(observations("functional", text)),
+        tuple(observations("browser", text)),
+        bool(text.lstrip().startswith(("{", "[")) and observations("services", text, root)),
+    )
+
+
 def snapshot(state):
     """The files being reported, which can differ from the last reviewed files."""
     return state.pause_tree or state.pending_tree or state.last_tree
@@ -683,15 +730,27 @@ def test_count(check):
         return 0
     if "php_tests" in check:
         return check["php_tests"]
-    if re.search(r"\b(?:[1-9]\d* (?:failed|errors?)|FAIL(?:ED)?)\b", check.get("output", "")):
-        return 0
+    if "reported_tests" in check:
+        return check["reported_tests"]
+    return _reported_tests(check.get("output", ""))[0]
+
+
+def _ran_unit(check):
+    if "reported_tests" in check:
+        return check.get("tests_run", False)
+    return _reported_tests(check.get("output", ""))[1]
+
+
+def _reported_tests(text):
+    if re.search(r"\b(?:[1-9]\d* (?:failed|errors?)|FAIL(?:ED)?)\b", text):
+        return 0, False
     summaries = re.findall(
         r"\b(?:([1-9]\d{0,8}) passed|Ran ([1-9]\d{0,8}) tests?|OK \(([1-9]\d{0,8}) tests?)\b",
-        check.get("output", ""),
+        text,
     )
     if not summaries:
-        return 0
-    return int(next(filter(None, summaries[-1])))
+        return 0, False
+    return int(next(filter(None, summaries[-1]))), bool(summaries[-1][1])
 
 
 def evidence_rows(state):
@@ -927,17 +986,18 @@ def _evidence_groups(label, refs, checks):
         key = ref
         if (
             label == "Regression tests"
-            and all(c.get(k) for k in ("directory_id", "tool", "targets", "tree"))
+            and all(c.get(k) for k in ("directory_id", "tool", "targets", "tree", "suite_id"))
             and "service" in c
         ):
             key = (
                 c["tree"],
                 c["directory_id"],
+                c["suite_id"],
                 c["service"],
                 c["tool"],
                 tuple(tuple(t) for t in c["targets"]),
                 test_count(c),
-                bool(re.search(r"\bRan \d+ tests?\b", c.get("output", ""))),
+                _ran_unit(c),
             )
         groups.setdefault(key, []).append(ref)
     return groups.values()
@@ -972,7 +1032,7 @@ def summary(state, *, show_count=True) -> str:
             count = test_count(check) if not primary or label == LABELS[primary] else 0
             if count:
                 # Django's "Ran N tests" can include skips. Report the run count.
-                ran = re.search(r"\bRan \d+ tests?\b", check["output"])
+                ran = _ran_unit(check)
                 unit = f"test{'s' if count != 1 else ''} run" if ran else "passed"
                 if len(group) > 1:
                     details.append(

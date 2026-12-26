@@ -891,6 +891,16 @@ def _valid_check(item):
                 and re.fullmatch(r"[a-f0-9]{64}", item["original_identity"])
             )
         )
+        and (
+            "suite_id" not in item
+            or (
+                isinstance(item["suite_id"], str)
+                and re.fullmatch(r"[a-f0-9]{64}", item["suite_id"])
+            )
+        )
+        and type(item.get("reported_tests", 0)) is int
+        and 0 <= item.get("reported_tests", 0) <= 999_999_999
+        and type(item.get("tests_run", False)) is bool
         and type(item.get("php_tests", 1)) is int
         and 1 <= item.get("php_tests", 1) <= 999_999_999
         and type(item.get("check_id", 1)) is int

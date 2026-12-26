@@ -3794,6 +3794,21 @@ def _check_targets(argv: list[str]) -> list[list[str]]:
     return targets
 
 
+def _suite_id(command):
+    """Keep executable paths, environment wrappers and explicit selection arguments.
+
+    Only normalize container launch flags. Coverage matching deliberately uses
+    broader equivalences and cannot establish that two runs are the same suite.
+    """
+    argv = shlex.split(command)
+    plain = _without_variables(argv)
+    sub, inner = _container_command(plain)
+    if sub in ("run", "exec") and inner:
+        prefix = argv[: -len(inner)]
+        argv = [w for w in prefix if w not in _NEUTRAL_CONTAINER_FLAGS] + inner
+    return _scope_hash(argv)
+
+
 def _describe_check(command: str) -> tuple[str, str, str, list[list[str]]]:
     """Tool, kind, execution context and target fingerprints for a recognized check."""
     context = []
@@ -4064,10 +4079,9 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
             label = f"[{redact_secrets_in_content(directory)[:100]}] {label}"
         tool, kind, service, targets = _describe_check(effective)
         mode = _verification_mode(effective)
+        facts = verification.runner_results(output, root)
         output = verification.plain_output(output)
-        observations = (
-            verification.observations(mode, output, root) if not failed and not unresolved else []
-        )
+        observations = facts.observations(mode) if not failed and not unresolved else []
         # The exit code decides whether a check passed. Output the app can't read
         # earns no credit towards the plan, but is no failure either.
         passed = not failed
@@ -4078,21 +4092,23 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
         summary = ""
         details = {}
         if not failed and tool in ("artisan", "phpunit", "pest", "pint"):
-            summary, count = verification.php_summary(tool, output)
+            summary, count = facts.pint if tool == "pint" else facts.php
             passed = summary == "passed"
             if count:
                 details["php_tests"] = count
             if summary == "incomplete":
                 details["summary_missing"] = True
+        if kind == "test":
+            details["suite_id"] = _suite_id(effective)
+            if not failed and not summary:
+                details.update(reported_tests=facts.count, tests_run=facts.ran)
         empty_suite = (
-            summary == "empty"
-            if summary
-            else (not failed and kind == "test" and verification.ran_nothing(output))
+            summary == "empty" if summary else (not failed and kind == "test" and facts.empty)
         )
         if empty_suite:
             passed = False
         expanded = command != effective and is_check(command)
-        if (unresolved or expanded) and kind == "test" and verification.failed_test_summary(output):
+        if kind == "test" and facts.failed:
             passed = False
             observations = []
             details.clear()

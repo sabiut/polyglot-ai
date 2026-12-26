@@ -441,3 +441,30 @@ def test_long_output_boundary_and_partial_line():
     single = _bounded_output(b"x" * 15000 + b" 11 passed")
     assert len(single) <= 10_000 and single.endswith(OUTPUT_TRUNCATED)
     assert "passed" not in single
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv", [True, False])
+@pytest.mark.parametrize("offset", [3500, 10000])
+async def test_redact_multiline_secrets_before_clipping(sandbox, argv, offset):
+    import shlex
+
+    script = sandbox.validate_path("runner.py")
+    script.write_text(
+        f"print('log\\n' * {offset // 4})\n"
+        "print('-----BEGIN PRIVATE KEY-----')\n"
+        "print('ZmFrZQ==\\n' * 180)\n"
+        "print('PRIVATE_TEST_MARKER')\n"
+        "print('-----END PRIVATE KEY-----')\n"
+        "print('done\\n' * 1000)\n"
+        "print('Tests: 4 passed')\n"
+    )
+    args = [sys.executable, "runner.py"]
+    if argv:
+        output, code = await sandbox.exec_argv(args, user_approved=True)
+    else:
+        output, code = await sandbox.exec_command(shlex.join(args), user_approved=True)
+    assert code == 0 and len(output) <= 10000
+    assert output.rstrip().endswith("Tests: 4 passed")
+    assert "PRIVATE_TEST_MARKER" not in output and "ZmFrZQ" not in output
+    assert "PRIVATE_TEST_MARKER" not in repr(vars(output))

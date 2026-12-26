@@ -4119,3 +4119,23 @@ def test_setup_scan_inherited_or_dynamic_directory(repo, source, body):
         assert published.references(repo, ["api/.env.example"], revision) == [
             f"api/.env.example (referenced by {source})"
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message,expected", [("No tests executed!", "incomplete"), ("FAILURES!", "failed")]
+)
+async def test_clean_copy_checks_complete_output_before_clipping(repo, message, expected):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "check.py",
+        "print('build\\n'*1100)\n"
+        f"print({message!r})\n"
+        "print('done\\n'*1800)\nprint('OK (5 tests, 8 assertions)')\n",
+    )
+    _git(repo, "add", "check.py")
+    _git(repo, "commit", "-qm", "long log")
+    sha = _git(repo, "rev-parse", "HEAD")
+    cmd = f'"{ship.Path(sys.executable).as_posix()}" check.py'
+    assert await published.clean_check(repo, sha, cmd, lambda: True) == expected

@@ -114,24 +114,12 @@ async def shell_exec(sandbox, args: dict) -> str:
     # Allowlisted commands like ``cat``, ``grep -r``, ``git log -p`` and
     # ``printenv`` routinely surface secrets from file contents, env
     # vars, or history. Redact before the output reaches the LLM
-    # provider (and its logs), mirroring the MCP tool-result path. A
-    # generous cap keeps legitimate build/test output intact while
-    # still stripping credential-shaped strings.
-    from polyglot_ai.core.security import (
-        redact_secrets_in_content,
-        redact_sensitive_output,
-    )
+    # provider. Long results were already redacted before clipping.
+    from polyglot_ai.core.security import redact_command_output
 
-    if output:
-        output = redact_sensitive_output(output, max_length=200_000)
-        aws_argv = _aws_command(command)
-        if aws_argv is not None:
-            # The same AWS answer must not say more by this route than
-            # through the aws_cli tool.
-            from polyglot_ai.core import aws_redact
-
-            output = aws_redact.sanitize(output, aws_argv)
-        output = redact_secrets_in_content(output)
+    facts = getattr(output, "runner_results", None)
+    if output and facts is None:
+        output = redact_command_output(output, _aws_command(command))
     result = output if output else "(no output)"
     if returncode != 0:
         result += f"\n[exit code: {returncode}]"
@@ -139,7 +127,10 @@ async def shell_exec(sandbox, args: dict) -> str:
         return not_started(result, returncode)
     from polyglot_ai.core.ai.tool_results import ToolContent, ToolFailure
 
-    return ToolFailure(result, returncode) if returncode != 0 else ToolContent(result)
+    content = ToolFailure(result, returncode) if returncode != 0 else ToolContent(result)
+    if facts is not None:
+        content.runner_results = facts
+    return content
 
 
 def _extract_real_url(ddg_url: str) -> str:

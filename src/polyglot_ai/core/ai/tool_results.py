@@ -71,8 +71,12 @@ def like(text: str, original: str) -> str:
     """``text``, made from ``original``, with what that said about the call."""
     kind = type(original)
     if isinstance(original, ToolFailure):
-        return kind(text, original.exit_code)
-    return kind(text) if issubclass(kind, str) and kind is not str else text
+        result = kind(text, original.exit_code)
+    else:
+        result = kind(text) if issubclass(kind, str) and kind is not str else text
+    if hasattr(original, "runner_results"):
+        result.runner_results = original.runner_results
+    return result
 
 
 def exit_code(result: str) -> int | None:
