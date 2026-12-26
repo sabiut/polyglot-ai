@@ -1432,20 +1432,42 @@ class ReviewLoop:
         if not await self.checkout_ready():
             raise _CheckoutChanged(self.checkout_error)
 
+    async def _retry_changed(self, expected):
+        if not expected or await self.tracker.snapshot() == expected:
+            return False
+        state = self.state
+        state.phase, state.phase_started = Phase.REVIEW.value, False
+        state.retry_in_progress = False
+        state.pending_tree = ""
+        state.waiting_for_user = False
+        await self._note_files()
+        state.finish(
+            Stop.CHANGED,
+            "Files changed since approval. Review the updated files before retrying verification.",
+        )
+        return True
+
     async def execute(self, call, arguments):
         self.ensure_active()
+        from .chat_panel import _REVIEW_TOOLS
+
+        if self.state.checks_only and call.function_name not in _REVIEW_TOOLS | {"shell_exec"}:
+            return "Blocked by read-only workflow permissions."
         command = ""
         if call.function_name == "shell_exec":
             command, effective = await asyncio.to_thread(
                 _resolve_check, call, self.panel._get_project_root()
             )
             self.check_commands[call.id] = (command, effective)
-            if self.state.verification_only and not command:
+            if self.state.checks_only and not effective:
+                # This tool never ran. Do not record the refusal as a failed suite.
+                self.check_commands[call.id] = ("", "")
                 return "Blocked: verification only permits recognized checks."
         self.check_trees.pop(call.id, None)
         before = await self.tracker.snapshot() if command else None
         self.ensure_active()
-        from .chat_panel import _REVIEW_TOOLS
+        if self.state.retrying_verification and before and before != self.state.last_tree:
+            return "Blocked: files changed since approval. Review the updated files."
 
         if not await self.checkout_ready():
             return self.checkout_error
@@ -1552,6 +1574,10 @@ class ReviewLoop:
                             state.finish(*self._invalidate_audit())
                             return
                         self.ensure_active()
+                    state.retry_in_progress = state.retrying_verification
+                    retry_tree = state.last_tree if state.retry_in_progress else ""
+                    if await self._retry_changed(retry_tree):
+                        return
                     # A new builder pass can invalidate the previous report.
                     state.files = None
                     state.template_checks = []
@@ -1564,12 +1590,15 @@ class ReviewLoop:
                         # Don't snapshot or review a different branch on the way out.
                         state.finish(Stop.STOPPED, self.checkout_error)
                         return
+                    if await self._retry_changed(retry_tree):
+                        return
                     resuming = False
                     if stop:
                         await self._note_files()
                         state.finish(*stop)
                         return
                     state.phase_started = False
+                    state.retry_in_progress = False
                     state.phase = Phase.REVIEW.value
                     await self._save()
                 if state.phase != Phase.REVIEW.value:
@@ -2001,15 +2030,27 @@ class ReviewLoop:
         new = conversation.messages[start:]
         self._record_usage("build" if state.round == 0 else "fix", state.builder_id, new)
         found = checks_run(
-            new, self.check_trees, panel._get_project_root(), resolved=self.check_commands
+            new,
+            self.check_trees,
+            panel._get_project_root(),
+            resolved=self.check_commands,
+            settling=True,
         )
+        # A pass the app could not attribute to a runner only settles that
+        # command's own earlier failure. It is never kept as a check.
+        markers = [check for check in found if check.get("unconfirmed_pass")]
+        found = [check for check in found if not check.get("unconfirmed_pass")]
         # Checks belong to the whole loop: a new phase cannot clear an earlier
         # failure. What it leaves of older passes is settled against the
         # final snapshot (``settle_checks``).
         if not resuming:
             state.checks = [{**check, "earlier": True} for check in state.checks]
         verification.assign_ids(state.checks, found)
-        state.checks = combine_checks([*state.checks, *found])
+        state.checks = [
+            check
+            for check in combine_checks([*state.checks, *found, *markers])
+            if not check.get("unconfirmed_pass")
+        ]
         if state.round and found:
             state.evidence_verified = False
             for row in state.requirements:
@@ -3096,7 +3137,7 @@ def builder_instruction(panel: "ChatPanel") -> str:
     state = loop.state if loop is not None else None
     if state is None:
         return ""
-    if state.verification_only:
+    if state.checks_only:
         return (
             "\n[REVIEW LOOP] Run verification only. Do not edit source or commit. Report failures honestly. "
             + verification.instructions(state)
@@ -3230,6 +3271,45 @@ def combine_checks(checks: list[dict]) -> list[dict]:
     for check in checks:
         key = check.get("identity") or check["command"]
         previous = latest.get(key)
+        if previous and previous.get("unconfirmed_pass"):
+            # A marker holds no result of its own.
+            latest.pop(key)
+            previous = None
+        if check.get("unconfirmed_pass"):
+            # The same command, in the same place, now passes. That is as much
+            # as its earlier failure ever showed, so it settles that failure
+            # and nothing else: no pass is recorded and no evidence is earned.
+            if previous is None or (
+                previous.get("unresolved_runner") and not previous.get("invalidated")
+            ):
+                latest.pop(key, None)
+                latest[key] = check
+            continue
+        original = check.get("original_identity")
+        pending = latest.get(original)
+        if (
+            pending
+            and pending.get("unresolved_runner")
+            and not pending.get("invalidated")
+            and not pending.get("passed")
+            and check.get("passed")
+            and pending.get("kind") == check.get("kind")
+        ):
+            latest.pop(original)
+            if previous is None:
+                previous = pending
+                if "check_id" in pending:
+                    check = dict(check, check_id=pending["check_id"])
+            else:
+                # A previously known runner can also have its own history.
+                check = dict(
+                    check,
+                    attempts=[
+                        *pending.get("attempts", []),
+                        "incomplete" if pending.get("empty_suite") else "failed",
+                        *check.get("attempts", []),
+                    ],
+                )
         if (
             (check.get("runner_missing") or check.get("sandbox_blocked"))
             and previous
@@ -3862,8 +3942,12 @@ def _check_identity(directory, command):
 
 
 def _resolve_check(call, root=None):
-    """Keep the original label, resolve the effective runner before snapshotting."""
-    from polyglot_ai.core.review.compose_checks import default_command
+    """Return the original command and its verified runner.
+
+    An explicit check with an unresolved Compose service keeps its label
+    for failure tracking. An empty runner never authorizes a retry or a pass.
+    """
+    from polyglot_ai.core.review.compose_checks import default_command, resolve_run
 
     if not call or call.function_name != "shell_exec":
         return "", ""
@@ -3873,9 +3957,28 @@ def _resolve_check(call, root=None):
         words = shlex.split(command)
     except (ValueError, TypeError, AttributeError):
         return "", ""
-    if is_check(command):
-        return command, command
     plain = _without_variables(words) if words else None
+    if is_check(command):
+        if root and plain:
+            sub, inner = _container_command(plain)
+            if (
+                sub == "run"
+                and inner
+                and (
+                    PurePosixPath(plain[0]).name in ("docker-compose", "podman-compose")
+                    or plain[1:2] == ["compose"]
+                )
+            ):
+                if any(w.startswith("COMPOSE_FILE=") for w in words):
+                    return command, ""
+                prefix = plain[: -len(inner)]
+                resolved = resolve_run(root, args.get("workdir") or ".", prefix, inner)
+                if not resolved:
+                    return command, ""
+                if resolved != inner:
+                    effective = shlex.join([*words[: -len(inner)], *resolved])
+                    return command, effective if is_check(effective) else ""
+        return command, command
     if not root or not plain or any(w.startswith("COMPOSE_FILE=") for w in words):
         return "", ""
     inner = default_command(root, args.get("workdir") or ".", plain)
@@ -3887,10 +3990,11 @@ def _resolve_check(call, root=None):
 
 
 def check_command(call, root=None):
-    return _resolve_check(call, root)[0]
+    command, effective = _resolve_check(call, root)
+    return command if effective else ""
 
 
-def checks_run(messages, trees=None, root=None, *, resolved=None) -> list[dict]:
+def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False) -> list[dict]:
     from polyglot_ai.core.security import redact_secrets_in_content
 
     calls = {
@@ -3930,6 +4034,13 @@ def checks_run(messages, trees=None, root=None, *, resolved=None) -> list[dict]:
         outcome = tool_results.command_outcome(output)
         if outcome == "deferred":
             continue  # No execution, so don't replace any earlier evidence.
+        unresolved = not effective
+        if unresolved:
+            # Parse explicit negative evidence even on exit zero. A command
+            # that never started cannot supply a test result.
+            if outcome not in ("failed", "passed"):
+                continue
+            effective = command
         code = tool_results.exit_code(output)
         failed = outcome != "passed"
         # Store only redacted labels and fingerprints in the check report.
@@ -3946,7 +4057,9 @@ def checks_run(messages, trees=None, root=None, *, resolved=None) -> list[dict]:
         tool, kind, service, targets = _describe_check(effective)
         mode = _verification_mode(effective)
         output = verification.plain_output(output)
-        observations = verification.observations(mode, output, root) if not failed else []
+        observations = (
+            verification.observations(mode, output, root) if not failed and not unresolved else []
+        )
         # The exit code decides whether a check passed. Output the app can't read
         # earns no credit towards the plan, but is no failure either.
         passed = not failed
@@ -3970,6 +4083,30 @@ def checks_run(messages, trees=None, root=None, *, resolved=None) -> list[dict]:
         )
         if empty_suite:
             passed = False
+        expanded = command != effective and is_check(command)
+        if (unresolved or expanded) and kind == "test" and verification.failed_test_summary(output):
+            passed = False
+            observations = []
+            details.clear()
+            summary = "failed"
+        if unresolved:
+            if not failed and not empty_suite and summary != "failed":
+                counted = kind != "test" or verification.test_count(
+                    {"kind": "test", "passed": True, "output": output, **details}
+                )
+                if not (settling and passed and counted and (trees is None or call.id in trees)):
+                    continue
+                # Reported to the caller only to clear this command's own failure.
+                passed = False
+                observations = []
+                details = {"unconfirmed_pass": True}
+            details["unresolved_runner"] = True
+        elif expanded:
+            # Only link an explicit script retry if it demonstrates the
+            # requested workflow. A unit suite behind test:e2e is insufficient.
+            requested = _verification_mode(command)
+            if not requested or requested in observations:
+                details["original_identity"] = _check_identity(directory, command)
         checks.append(
             {
                 "identity": identity,
@@ -3986,7 +4123,10 @@ def checks_run(messages, trees=None, root=None, *, resolved=None) -> list[dict]:
                 "service": hashlib.sha256(service.encode()).hexdigest() if service else "",
                 "exit": code if code is not None else "unknown" if failed else 0,
                 "passed": passed and (trees is None or call.id in trees),
-                "changed_files": not failed and trees is not None and call.id not in trees,
+                "changed_files": not unresolved
+                and not failed
+                and trees is not None
+                and call.id not in trees,
                 "sandbox_blocked": outcome == "blocked",
                 "runner_missing": outcome == "start_error",
                 "start_error": outcome == "start_error",

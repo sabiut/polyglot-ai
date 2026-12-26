@@ -1176,3 +1176,56 @@ def test_compose_npm_script_is_read_only_from_the_directory_the_image_runs_in(
     assert (
         default_command(str(tmp_path), ".", ["docker", "compose", "run", "--rm", "e2e"]) == expected
     )
+
+
+@pytest.mark.parametrize("paused", [True, False])
+@pytest.mark.parametrize("reviewed", [True, False])
+def test_snapshot_selection_marks_old_security_results_as_historical(paused, reviewed):
+    state = _state()
+    state.config.security = "auto"
+    state.security = {"tree": state.last_tree, "needed": reviewed, "reviewed": reviewed, "files": 2}
+    state.finish(Stop.STOPPED)
+    old = report(state, {})
+    assert "Secret scan · Completed" in old
+    assert (
+        "Security review · Completed"
+        if reviewed
+        else "Security review · Skipped by automatic policy"
+    ) in old
+    if paused:
+        state.pause_tree = "changed"
+    else:
+        state.pending_tree = "changed"
+    text = report(LoopState.from_json(state.to_json()), {})
+    assert "Security verification · Incomplete" in text
+    assert "Secret scan · Incomplete" in text and "Security review · Incomplete" in text
+    assert "Earlier snapshot" in text
+    assert "Secret scan · Completed" not in text and "Security review · Completed" not in text
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "✔ No tests found message is rendered",
+        "✓ it shows 0 passed for empty results",
+        "Tests: 0 results are displayed",
+        "No tests executed warning is translated",
+    ],
+)
+def test_php_summary_empty_words_in_test_descriptions(description):
+    assert v.php_summary("phpunit", description + "\nOK (4 tests, 9 assertions)") == ("passed", 4)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "No tests executed!",
+        "  INFO  No tests found.",
+        "0 passed",
+        "Tests: 0 passed (0 assertions)",
+        "Tests: 0, Assertions: 0.",
+        "OK (0 tests, 0 assertions)",
+    ],
+)
+def test_php_summary_actual_empty_suite_wins(summary):
+    assert v.php_summary("phpunit", "7 passed\n" + summary + "\r\n") == ("empty", 0)

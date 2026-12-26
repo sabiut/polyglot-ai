@@ -7,6 +7,7 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 from pathlib import Path
 
 import yaml
@@ -44,6 +45,24 @@ def _words(value):
     return words
 
 
+def _may_copy_package(context, src):
+    """COPY merges a directory's immediate contents into the destination."""
+    if any(ch in src for ch in "$*?[") or src.endswith("package.json"):
+        return True
+    try:
+        source = _inside(context, context / src.lstrip("/"))
+        mode = source.stat().st_mode
+        if not stat.S_ISDIR(mode):
+            return not stat.S_ISREG(mode)
+        try:
+            (source / "package.json").lstat()
+        except FileNotFoundError:
+            return False
+        return True  # Includes symlinks, without following them.
+    except OSError:
+        return True  # Missing, outside the context or unreadable.
+
+
 def _image_stage(root, context, build):
     """Follow local FROM aliases and select the requested stage, never a later CMD."""
     from .template_references import docker_headers
@@ -61,7 +80,7 @@ def _image_stage(root, context, build):
     custom_shell = False
     # Where the image runs, and where the build context's root was copied to.
     # package.json is only known to be the context's own when the two agree.
-    workdir, copied = "/", frozenset()
+    workdir, copied = "/", {}
     for line in docker_headers(iter(text.splitlines()), []):
         if "<<" in line:
             return None
@@ -76,16 +95,31 @@ def _image_stage(root, context, build):
             found = True
             parent, stage = source.groups()
             cmd, entrypoint, custom_shell, workdir, copied = stages.get(
-                parent.lower(), ([], False, False, "/", frozenset())
+                parent.lower(), ([], False, False, "/", {})
             )
             if stage:
                 stage = stage.lower()
         elif instruction == "WORKDIR":
             workdir = posixpath.normpath(posixpath.join(workdir, value.strip().strip("\"'")))
         elif instruction in ("COPY", "ADD"):
-            words = [w for w in value.split() if not w.startswith("--")]
-            if len(words) == 2 and words[0] in (".", "./") and "--from" not in value:
-                copied = copied | {posixpath.normpath(posixpath.join(workdir, words[1]))}
+            # Only infer root scripts from a known context-root copy. A
+            # different package (including a subsequent overwrite) is ambiguous.
+            operands = re.sub(r"^(?:--\S+\s+)+", "", value)
+            words = json.loads(operands) if operands.startswith("[") else shlex.split(operands)
+            if len(words) < 2 or not all(isinstance(w, str) for w in words):
+                return None
+            dest = posixpath.normpath(posixpath.join(workdir, words[-1]))
+            named_package = posixpath.basename(dest) == "package.json"
+            if named_package:
+                dest = posixpath.dirname(dest)
+            # Copy on write since a later stage may inherit this mapping.
+            copied = copied.copy()
+            for src in words[:-1]:
+                src = posixpath.normpath(src)
+                if src in (".", "package.json", "package*.json") and "--from" not in value:
+                    copied[dest] = True
+                elif "--from" in value or named_package or _may_copy_package(context, src):
+                    copied[dest] = False
         elif instruction == "ENTRYPOINT":
             entrypoint = not re.fullmatch(r"\[\s*\]", value)
             cmd = []
@@ -121,7 +155,7 @@ def _package_command(root, folder, words):
     return script
 
 
-def _service(root, start, file, name):
+def _service(root, start, file, name, explicit):
     if file:
         manifest = _inside(root, start / file)
         if manifest.suffix not in _SUFFIXES:
@@ -138,19 +172,40 @@ def _service(root, start, file, name):
             if files or folder == root:
                 break
             folder = folder.parent
-        if len(files) != 1 or any(
-            (folder / (base + ".override" + ext)).exists() for base in _NAMES for ext in _SUFFIXES
-        ):
+        if not files:
+            # Preserve explicit runners in projects without local manifests.
+            return explicit or []
+        if len(files) != 1:
             return []
+        for base in _NAMES:
+            for ext in _SUFFIXES:
+                override = folder / (base + ".override" + ext)
+                if override.exists():
+                    if not explicit:
+                        return []
+                    extra = _manifest(root, override)
+                    if extra is None or name in extra.get("services", {}):
+                        return []
         manifest = files[0]
+    doc = _manifest(root, manifest)
+    if doc is None:
+        return []
+    spec = doc.get("services", {}).get(name)
+    if spec is None:
+        return explicit or []
+    return _service_command(root, manifest, spec, explicit)
+
+
+def _manifest(root, manifest):
     text = _read(root, manifest)
     # Alias-heavy documents and custom Compose tags require a real Compose evaluator.
     if any(isinstance(t, (yaml.tokens.AliasToken, yaml.tokens.TagToken)) for t in yaml.scan(text)):
-        return []
+        return None
     doc = yaml.safe_load(text)
-    if not isinstance(doc, dict) or "include" in doc:
-        return []
-    spec = doc.get("services", {}).get(name)
+    return doc if isinstance(doc, dict) and "include" not in doc else None
+
+
+def _service_command(root, manifest, spec, explicit):
     if (
         not isinstance(spec, dict)
         or "extends" in spec
@@ -165,28 +220,44 @@ def _service(root, start, file, name):
         return []
     folder = _inside(root, manifest.parent / context)
     command = spec.get("command")
-    # Compose command replaces CMD, but still supplies arguments to ENTRYPOINT.
-    if "build" in spec and spec.get("entrypoint") is None:
+    words = explicit or _words(command)
+    # Clearing ENTRYPOINT removes the image default, but npm still needs
+    # the selected stage's package mapping for a supplied script.
+    inherited = spec.get("entrypoint") is None
+    if "build" in spec and (inherited or words[:1] == ["npm"]):
         stage = _image_stage(root, folder, build)
-        if stage is None or stage[1]:
+        if stage is None or (inherited and stage[1]):
             return []
-        words = stage[0] if command is None else _words(command)
+        if not explicit and command is None and inherited:
+            words = stage[0]
         # The script is read from the context's package.json. Another file
         # decides what it runs when the Dockerfile copies the context root
         # somewhere the image does not run, or Compose moves the directory.
-        at_root = "working_dir" not in spec and (not stage[4] or stage[3] in stage[4])
+        _, _, _, workdir, copied = stage
+        at_root = (
+            not spec.get("volumes")
+            and not spec.get("volumes_from")
+            and "working_dir" not in spec
+            and "$" not in workdir
+            and (not copied or copied.get(workdir, False))
+        )
     else:
-        words = _words(command)
         at_root = False
-    if words[:1] == ["npm"]:
+    if words[:1] == ["npm"] and (not explicit or "build" in spec):
         return _package_command(root, folder, words) if at_root else []
     return words
 
 
 def default_command(root, workdir, argv):
-    """Resolve only a single attached Compose run with no explicit command."""
+    """Resolve a service default without running Compose."""
+    return resolve_run(root, workdir, argv)
+
+
+def resolve_run(root, workdir, argv, explicit=None):
+    """Validate both default and explicit commands against the same service."""
     if not root or not argv or os.environ.get("COMPOSE_FILE"):
         return []
+    argv = [posixpath.basename(argv[0]), *argv[1:]]
     if argv[:2] in (["docker", "compose"], ["podman", "compose"]):
         args = argv[2:]
     elif argv[0] in ("docker-compose", "podman-compose"):
@@ -206,8 +277,15 @@ def default_command(root, workdir, argv):
                 return []
             file = value
         args = args[1 if eq else 2 :]
-    if len(args) < 2 or any(
-        w not in ("--rm", "-T", "--build", "--no-deps", "--quiet-pull") for w in args[1:-1]
+    if len(args) < 2 or (
+        not explicit
+        and any(w not in ("--rm", "-T", "--build", "--no-deps", "--quiet-pull") for w in args[1:-1])
+    ):
+        return []
+    if (
+        explicit
+        and explicit[0] == "npm"
+        and any(w.partition("=")[0] in ("--workdir", "-w", "-v", "--volume") for w in args[1:-1])
     ):
         return []
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", args[-1]):
@@ -215,7 +293,7 @@ def default_command(root, workdir, argv):
     try:
         root = Path(root).resolve()
         start = _inside(root, root / workdir)
-        return _service(root, start, file, args[-1])
+        return _service(root, start, file, args[-1], explicit)
     except (
         OSError,
         ValueError,

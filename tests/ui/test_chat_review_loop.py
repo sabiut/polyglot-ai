@@ -11485,3 +11485,461 @@ async def test_laravel_manual_retry_includes_new_failure_and_browser(qtbot, proj
     assert "php artisan test" in prompt and "npx playwright test" in prompt
     assert "python smoke_test.py" not in prompt
     assert state.converged and len(reviewer.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "counts,passed",
+    [
+        ("Skipped: 5", 0),
+        ("Skipped: 3, Incomplete: 1, Risky: 1", 0),
+        ("Skipped: 1, Incomplete: 1, Risky: 1", 2),
+        ("Warnings: 1, Skipped: 2", 3),
+        ("Skipped: 6", 0),
+        ("Deprecations: 1, Notices: 2", 5),
+    ],
+)
+def test_laravel_phpunit_credits_only_completed_tests(counts, passed):
+    from polyglot_ai.core.review import loop_verification as v
+
+    output = f"OK, but there were issues!\nTests: 5, Assertions: 0, {counts}."
+    check = _coverage_check("vendor/bin/phpunit", output)
+    state = LoopState(chat_review_loop.LoopConfig(), "task", last_tree="new", checks=[check])
+    state = LoopState.from_json(state.to_json())
+    assert state.checks_ok() == bool(passed)
+    assert v.test_count(state.checks[0]) == passed
+    if not passed:
+        assert "Regression tests — passed" not in v.summary(state)
+    else:
+        assert f"({passed} passed)" in v.summary(state)
+
+
+@pytest.mark.parametrize("command", ["", " npx playwright test", " npm run test:e2e"])
+@pytest.mark.parametrize(
+    "entry,compose,allowed",
+    [
+        ('ENTRYPOINT ["npm","run","unit","--"]', "", False),
+        ('ENTRYPOINT ["echo"]', "    entrypoint: []\n", True),
+        ("", "    entrypoint: [echo]\n", False),
+        ("", "", True),
+    ],
+)
+def test_laravel_explicit_and_default_entrypoint_checks(tmp_path, command, entry, compose, allowed):
+    (tmp_path / "compose.yml").write_text(
+        "services:\n  e2e:\n    build: .\n    command: npx playwright test\n" + compose
+    )
+    (tmp_path / "Dockerfile").write_text(f"FROM node AS base\n{entry}\nFROM base\nCOPY . .\n")
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test:e2e": "playwright test"}}))
+    checks = _service_result(tmp_path, "docker compose run --rm e2e" + command, "7 passed")
+    assert bool(checks) == allowed
+    if allowed:
+        assert "browser" in checks[0]["observations"]
+
+
+@pytest.mark.parametrize(
+    "copies,allow",
+    [
+        ("COPY package.json package-lock.json ./\nCOPY e2e ./e2e", True),
+        ("COPY unit/package.json ./", False),
+        ("COPY . .\nCOPY unit/package.json /app/package.json", False),
+        ('COPY ["unit/package.json", "./"]', False),
+        ("COPY unit/ .", False),
+        ("COPY . .\nCOPY unit/package.json /app/unit/", True),
+    ],
+)
+def test_laravel_compose_package_copy_destination(tmp_path, copies, allow):
+    (tmp_path / "compose.yml").write_text("services:\n  e2e:\n    build: .\n")
+    (tmp_path / "Dockerfile").write_text(
+        f"FROM node\nWORKDIR /app\n{copies}\nCMD npm run test:e2e\n"
+    )
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test:e2e": "playwright test"}}))
+    (tmp_path / "package-lock.json").write_text("{}")
+    (tmp_path / "unit").mkdir()
+    (tmp_path / "unit/package.json").write_text(json.dumps({"scripts": {"test:e2e": "vitest run"}}))
+    for suffix in ("", " npm run test:e2e"):
+        checks = _service_result(tmp_path, "docker compose run --rm e2e" + suffix, "7 passed")
+        assert bool(checks) == allow
+    assert not _service_result(
+        tmp_path, "docker compose run -w /app/unit e2e npm run test:e2e", "7 passed"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["manual", "auto", "side_effect"])
+async def test_laravel_retry_permissions_and_approval_snapshot(qtbot, project, monkeypatch, mode):
+    observed = []
+
+    def shell(cmd):
+        observed.append(cmd)
+        if "playwright" in cmd:
+            if mode == "side_effect":
+                (project / "src/upload.py").write_text("changed by a test\n")
+            return "7 passed"
+        return "PASS runtime\nPASS functional"
+
+    retry = [
+        _write(4, "src/extra.py", "edited\n"),
+        _run_command(5, "echo something"),
+        _run_command(6, "npx playwright test"),
+        _say("Done."),
+    ]
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "python smoke_test.py"),
+            _say("Done."),
+            _say("Verified."),
+            _say("Checks complete."),
+            *([_say("Incomplete.")] if mode == "manual" else retry),
+        ],
+        [_verdict("approve")],
+        shell,
+        require_functional=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel, "Build a React frontend")
+    if mode == "manual":
+        assert state.paused_for_verification
+        (project / "src/upload.py").write_text("changed externally\n")
+        builder.script.extend(retry)
+        count = len(builder.requests)
+        _buttons(panel)["Retry verification"].click()
+        await asyncio.wait_for(panel._workflow_task, timeout=20)
+        assert len(builder.requests) == count
+    assert not (project / "src/extra.py").exists()
+    assert observed == ["python smoke_test.py"] + (
+        [] if mode == "manual" else ["npx playwright test"]
+    )
+    assert len(reviewer.requests) == 1
+    if mode == "auto":
+        assert state.converged
+    else:
+        assert state.stop == Stop.CHANGED and state.pause_tree != state.last_tree
+        assert "Review updated files" in _buttons(panel)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "docker compose run --rm api php artisan test",
+        "docker-compose run -T api vendor/bin/phpunit",
+        "docker compose run --rm api npx playwright test",
+    ],
+)
+def test_laravel_unresolved_compose_keeps_explicit_failure(tmp_path, command):
+    from polyglot_ai.core.ai import tool_results
+
+    manifest = tmp_path / "compose.yml"
+    manifest.write_text(
+        "services:\n  api:\n    image: app\n    environment: &env\n      APP_ENV: test\n  web:\n    image: app\n    environment: *env\n"
+    )
+    (failed,) = _service_result(tmp_path, command, "1 failed\n[exit code: 1]")
+    assert failed["exit"] == 1 and not failed["passed"] and not failed["observations"]
+    assert not _service_result(tmp_path, command, "7 passed")
+    assert not _service_result(tmp_path, command, tool_results.DeferredTool())
+    assert not chat_review_loop.check_command(_shell(1, command), tmp_path)
+    lint = _coverage_check("ruff check .", "All checks passed!", tree="final")
+    state = LoopState(
+        chat_review_loop.LoopConfig(),
+        "task",
+        last_tree="final",
+        checks=chat_review_loop.combine_checks([failed, lint]),
+    )
+    restored = LoopState.from_json(state.to_json())
+    assert restored.needs_checks() and not restored.checks_ok()
+    manifest.write_text("services:\n  api:\n    image: app\n")
+    (verified,) = _service_result(tmp_path, command, "7 passed")
+    restored.checks = chat_review_loop.combine_checks([*restored.checks, verified])
+    assert restored.checks_ok() and restored.checks[-1]["attempts"] == ["failed"]
+
+
+@pytest.mark.parametrize("source", ["unit.v2/", "unit.v2", '["unit.v2", "."]'])
+@pytest.mark.parametrize("prior", ["", "COPY . .\n"])
+def test_laravel_compose_dotted_directory_can_replace_package(tmp_path, source, prior):
+    (tmp_path / "compose.yaml").write_text("services:\n  e2e:\n    build: .\n")
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test:e2e": "playwright test"}}))
+    nested = tmp_path / "unit.v2"
+    nested.mkdir()
+    (nested / "package.json").write_text(json.dumps({"scripts": {"test:e2e": "vitest run"}}))
+    copy = source if source.startswith("[") else source + " ."
+    image = tmp_path / "Dockerfile"
+    image.write_text(f"FROM node\nWORKDIR /app\n{prior}COPY {copy}\nCMD npm run test:e2e\n")
+    for suffix in ("", " npm run test:e2e"):
+        assert not _service_result(tmp_path, "docker compose run --rm e2e" + suffix, "7 passed")
+    (tmp_path / "config.js").write_text("export default {}")
+    image.write_text("FROM node\nWORKDIR /app\nCOPY . .\nCOPY config.js .\nCMD npm run test:e2e\n")
+    (check,) = _service_result(tmp_path, "docker compose run --rm e2e", "7 passed")
+    assert "browser" in check["observations"]
+
+
+@pytest.mark.asyncio
+async def test_laravel_queued_message_keeps_retry_read_only(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_queue
+
+    observed = []
+    question = "Please keep me updated on the verification results."
+
+    async def message():
+        chat_queue.queue_message(panel, question)
+        return _say("Okay.")
+
+    async def attempted_edit():
+        state = panel._review_loop.state
+        observed.append(
+            (
+                state.reviewer_approved,
+                state.checks_only,
+                LoopState.from_json(state.to_json()).checks_only,
+            )
+        )
+        return _write(8, "src/extra.py", "edited\n")
+
+    commands = []
+    panel, builder, reviewer = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [
+            _run_command(2, "python smoke_test.py"),
+            _say("Done."),
+            _say("Verified."),
+            _say("Checks complete."),
+            message,
+            attempted_edit,
+            _run_command(9, "echo unexpected"),
+            _run_command(10, "npx playwright test"),
+            _say("Done."),
+        ],
+        [
+            _verdict("approve"),
+            _verdict(
+                "approve",
+                requirements=[
+                    dict(text="Build a React frontend", status="met", note="src/upload.py:1"),
+                    dict(text=question, status="met", note="src/upload.py:1"),
+                ],
+            ),
+        ],
+        lambda cmd: (
+            commands.append(cmd)
+            or ("7 passed" if "playwright" in cmd else "PASS runtime\nPASS functional")
+        ),
+        require_functional=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel, "Build a React frontend")
+    assert observed == [(False, True, True)]
+    assert not (project / "src/extra.py").exists()
+    assert commands == ["python smoke_test.py", "npx playwright test"]
+    assert state.answers == [question] and not state.retry_in_progress
+    assert state.converged, state.stop_detail
+    assert len(reviewer.requests) == 2 and question in str(reviewer.requests[-1]["messages"])
+
+
+def _ambiguous_compose(root):
+    manifest = root / "compose.yml"
+    manifest.write_text(
+        "services:\n  api:\n    build: .\n    environment: &shared\n      CI: '1'\n  worker:\n    image: node\n    environment: *shared\n"
+    )
+    return manifest
+
+
+@pytest.mark.parametrize(
+    "runner,output,empty",
+    [
+        ("php artisan test", "Tests: 1 failed, 7 passed (9 assertions)", False),
+        ("php artisan test", "Tests: 0 passed (0 assertions)", True),
+        ("vendor/bin/phpunit", "Tests: 3, Assertions: 0, Skipped: 3.", True),
+        ("vendor/bin/phpunit", "FAILURES!\nTests: 1, Assertions: 1, Failures: 1.", False),
+        ("vendor/bin/pest", "No tests executed!", True),
+        ("npx playwright test", "1 failed\n7 passed", False),
+        ("npm run test:e2e", "0 passed", True),
+        ("npm run test:e2e", "7 passed, 1 failed", False),
+    ],
+)
+def test_laravel_unresolved_compose_zero_exit_negative_evidence(tmp_path, runner, output, empty):
+    from polyglot_ai.core.ai.tool_results import ToolContent
+
+    _ambiguous_compose(tmp_path)
+    cmd = "docker compose run --rm api " + runner
+    (failure,) = _service_result(tmp_path, cmd, ToolContent(output))
+    assert failure["exit"] == 0 and not failure["passed"] and failure["empty_suite"] == empty
+    assert not failure["observations"] and failure["unresolved_runner"]
+    lint = _coverage_check("ruff check .", "All checks passed!", tree="final")
+    state = LoopState(
+        chat_review_loop.LoopConfig(),
+        "task",
+        last_tree="final",
+        checks=chat_review_loop.combine_checks([failure, lint]),
+    )
+    assert LoopState.from_json(state.to_json()).needs_checks()
+    assert not _service_result(tmp_path, cmd, ToolContent("7 passed"))
+    assert not _service_result(tmp_path, cmd, ToolContent("Starting service"))
+
+
+@pytest.mark.parametrize(
+    "output,attempt", [("1 failed\n[exit code: 1]", "failed"), ("0 passed", "incomplete")]
+)
+def test_laravel_unresolved_script_settled_only_by_verified_retry(tmp_path, output, attempt):
+    from polyglot_ai.core.review import loop_verification as v
+
+    manifest = _ambiguous_compose(tmp_path)
+    cmd = "docker compose run --rm api npm run test:e2e"
+    (failed,) = _service_result(tmp_path, cmd, output)
+    failed.update(tree="old", check_id=7)
+    state = LoopState(chat_review_loop.LoopConfig(), "task", last_tree="final", checks=[failed])
+    state = LoopState.from_json(state.to_json())
+    manifest.write_text("services:\n  api:\n    build: .\n  other:\n    build: .\n")
+    (tmp_path / "Dockerfile").write_text("FROM node\nWORKDIR /app\nCOPY package.json .\n")
+    pkg = tmp_path / "package.json"
+    pkg.write_text(json.dumps({"scripts": {"test:e2e": "npx playwright test"}}))
+    (tmp_path / "src").mkdir()
+    for other, folder in [(cmd.replace("api", "other"), "."), (cmd, "src")]:
+        (different,) = _service_result(tmp_path, other, "7 passed", folder)
+        assert len(chat_review_loop.combine_checks([failed, different])) == 2
+    (retry,) = _service_result(tmp_path, cmd, "7 passed")
+    assert (
+        retry["identity"] != failed["identity"] and retry["original_identity"] == failed["identity"]
+    )
+    v.assign_ids(state.checks, [retry])
+    state.checks = chat_review_loop.combine_checks([*state.checks, retry])
+    restored = LoopState.from_json(state.to_json())
+    assert restored.checks_ok() and len(restored.checks) == 1
+    assert restored.checks[0]["check_id"] == 7 and restored.checks[0]["attempts"] == [attempt]
+    # A known failing implementation must retain its own identity.
+    (known,) = _service_result(tmp_path, cmd, "1 failed\n[exit code: 1]")
+    pkg.write_text(json.dumps({"scripts": {"test:e2e": "vitest run unit"}}))
+    (unit,) = _service_result(tmp_path, cmd, "5 passed")
+    assert len(chat_review_loop.combine_checks([known, unit])) == 2
+    assert len(chat_review_loop.combine_checks([failed, unit])) == 2
+
+
+@pytest.mark.parametrize("source", ["src", "src.v2"])
+@pytest.mark.parametrize("instruction", ["COPY", "ADD"])
+def test_laravel_package_preserved_by_ordinary_directory_copy(tmp_path, source, instruction):
+    (tmp_path / "compose.yml").write_text("services:\n  api:\n    build: .\n")
+    (tmp_path / "Dockerfile").write_text(
+        f"FROM node\nWORKDIR /app\nCOPY package.json .\n{instruction} {source}/ .\nCMD npm run test:e2e\n"
+    )
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test:e2e": "playwright test"}}))
+    folder = tmp_path / source
+    cmd = "docker compose run --rm api"
+    assert not _service_result(tmp_path, cmd, "7 passed")
+    (folder / "nested").mkdir(parents=True)
+    (folder / "nested/package.json").write_text("{}")
+    (folder / "test.js").write_text("export default {}")
+    for suffix in ("", " npm run test:e2e"):
+        (check,) = _service_result(tmp_path, cmd + suffix, "7 passed")
+        assert "browser" in check["observations"]
+    (folder / "package.json").write_text(json.dumps({"scripts": {"test:e2e": "vitest run"}}))
+    assert not _service_result(tmp_path, cmd, "7 passed")
+
+
+_SAIL = (
+    "FROM ubuntu:24.04\nWORKDIR /var/www/html\n"
+    'COPY start-container /usr/local/bin/start-container\nENTRYPOINT ["start-container"]\n'
+)
+_SAIL_RUN = "docker compose run --rm laravel.test php artisan test"
+_SAIL_FAIL = "  FAIL  Tests\\Feature\\PayTest\n  Tests:    1 failed, 2 passed\n[exit code: 1]"
+_SAIL_PASS = "  PASS  Tests\\Feature\\PayTest\n  Tests:    3 passed (4 assertions)\n"
+
+
+def _phases(root, *phases, changed=()):
+    """Record each builder phase the way the loop does, and return its checks."""
+    from polyglot_ai.core.ai.models import Message
+    from polyglot_ai.ui.panels.chat_review_loop import combine_checks
+
+    kept, number = [], 0
+    for phase in phases:
+        messages, trees = [], {}
+        for command, output in phase:
+            number += 1
+            call = _shell(number, command)
+            call.arguments = json.dumps({"command": command})
+            messages += [
+                Message(role="assistant", content=None, tool_calls=[call]),
+                Message(role="tool", tool_call_id=call.id, content=output),
+            ]
+            if number not in changed:
+                trees[call.id] = "tree"
+        found = checks_run(messages, trees, root, settling=True)
+        kept = [
+            check for check in combine_checks([*kept, *found]) if not check.get("unconfirmed_pass")
+        ]
+    return kept
+
+
+@pytest.fixture
+def sail(tmp_path):
+    (tmp_path / "compose.yaml").write_text("services:\n  laravel.test:\n    build: .\n")
+    (tmp_path / "Dockerfile").write_text(_SAIL)
+    return tmp_path
+
+
+def test_unresolved_failure_is_settled_by_the_same_command_passing(sail):
+    # In one phase, and across a fix round.
+    assert _phases(sail, [(_SAIL_RUN, _SAIL_FAIL), (_SAIL_RUN, _SAIL_PASS)]) == []
+    assert _phases(sail, [(_SAIL_RUN, _SAIL_FAIL)], [(_SAIL_RUN, _SAIL_PASS)]) == []
+    # The pass itself is still no evidence and leaves no check behind.
+    assert _phases(sail, [(_SAIL_RUN, _SAIL_PASS)]) == []
+    assert not _service_result(sail, _SAIL_RUN, _SAIL_PASS)
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        # Not a pass the app can read.
+        (_SAIL_RUN, "done\n"),
+        (_SAIL_RUN, "  Tests:    0 passed\n"),
+        (_SAIL_RUN, "No tests executed!\n"),
+        (_SAIL_RUN, _SAIL_FAIL),
+        # A different command is a different check.
+        (_SAIL_RUN + " --filter=Other", _SAIL_PASS),
+        ("docker compose run --rm laravel.test vendor/bin/pint --test", "  PASS  .. 3 files\n"),
+    ],
+)
+def test_unresolved_failure_stays_without_a_counted_pass_of_that_command(sail, later):
+    checks = _phases(sail, [(_SAIL_RUN, _SAIL_FAIL)], [later])
+    failures = [c for c in checks if c.get("unresolved_runner")]
+    assert failures and not any(c["passed"] for c in failures)
+    assert not any(c.get("unconfirmed_pass") for c in checks)
+
+
+def test_unresolved_pass_that_changed_files_settles_nothing(sail):
+    checks = _phases(sail, [(_SAIL_RUN, _SAIL_FAIL)], [(_SAIL_RUN, _SAIL_PASS)], changed={2})
+    assert [c.get("unresolved_runner") for c in checks] == [True] and not checks[0]["passed"]
+
+
+def test_unresolved_pass_then_failure_keeps_the_failure(sail):
+    (check,) = _phases(sail, [(_SAIL_RUN, _SAIL_PASS), (_SAIL_RUN, _SAIL_FAIL)])
+    assert check["unresolved_runner"] and not check["passed"] and not check.get("attempts")
+
+
+def test_unconfirmed_pass_never_clears_a_resolved_failure(tmp_path):
+    (tmp_path / "compose.yaml").write_text("services:\n  laravel.test:\n    build: .\n")
+    (tmp_path / "Dockerfile").write_text("FROM php:8.3\nWORKDIR /app\nCOPY . .\n")
+    failed = _phases(tmp_path, [(_SAIL_RUN, _SAIL_FAIL)])
+    assert len(failed) == 1 and not failed[0].get("unresolved_runner")
+    # The service gains an entrypoint: the same text is now an unresolved command.
+    (tmp_path / "Dockerfile").write_text(_SAIL)
+    from polyglot_ai.ui.panels.chat_review_loop import combine_checks
+
+    marker = checks_run(*_messages_for(_SAIL_RUN, _SAIL_PASS), tmp_path, settling=True)
+    assert [c.get("unconfirmed_pass") for c in marker] == [True]
+    kept = [c for c in combine_checks([*failed, *marker]) if not c.get("unconfirmed_pass")]
+    assert kept == failed
+
+
+def _messages_for(command, output):
+    from polyglot_ai.core.ai.models import Message
+
+    call = _shell(1, command)
+    call.arguments = json.dumps({"command": command})
+    return (
+        [
+            Message(role="assistant", content=None, tool_calls=[call]),
+            Message(role="tool", tool_call_id=call.id, content=output),
+        ],
+        {call.id: "tree"},
+    )

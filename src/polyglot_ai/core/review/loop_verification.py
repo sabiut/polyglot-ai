@@ -240,9 +240,12 @@ def php_summary(tool, output):
             return "passed", 0
         return "incomplete", 0
     if re.search(
-        r"\b(?:no tests? (?:were )?(?:executed|found|ran)|0 passed|Tests?:\s*0\b|OK \(0 tests?)\b",
+        r"^[ \t]*(?:(?:INFO[ \t]+)?no tests? (?:were )?(?:executed|found|ran)[.!]?"
+        r"|(?:Tests?:[ \t]*)?0 passed(?:[ \t]+\(\d+ assertions?\))?"
+        r"|Tests?:[ \t]*0(?:, [A-Za-z ]+: \d+)*\.?"
+        r"|OK \(0 tests?, \d+ assertions?\))[ \t\r]*$",
         output,
-        re.I,
+        re.I | re.M,
     ):
         return "empty", 0
     for line in reversed(output.splitlines()):
@@ -253,7 +256,20 @@ def php_summary(tool, output):
             line,
         )
         if match:
-            return "passed", int(match[1] or match[2])
+            # PHPUnit reports the suite size, including tests without a passing
+            # result. Warnings and deprecations are events, not failed tests.
+            total = int(match[1] or match[2])
+            for amount in re.findall(
+                r", (?:Skipped|Incomplete|Risky|Risky tests): (\d+)", line, re.I
+            ):
+                if len(amount) > 9:
+                    return "incomplete", 0
+                total -= int(amount)
+            if total == 0:
+                return "empty", 0
+            if total < 0:
+                return "incomplete", 0
+            return "passed", total
         match = re.fullmatch(
             rf"(?:Tests:\s*)?(?:\d+ {_PEST_OTHER},\s*)*"
             rf"([1-9]\d{{0,8}}) passed(?:, \d+ {_PEST_OTHER})*"
@@ -294,6 +310,17 @@ def runner(argv: list[str]) -> str:
     if base == "pytest" and _pytest_workflow(rest):
         return "functional"
     return ""
+
+
+def failed_test_summary(output: str) -> bool:
+    """Only a runner summary, never a test title containing the word failed."""
+    return bool(
+        re.search(
+            r"(?im)^[ \t]*(?:Tests?:[ \t]*)?(?:\d+ (?:passed|skipped),[ \t]*)*"
+            r"[1-9]\d* (?:failed|errors?)(?:[ \t]*,.*|[ \t]+\([^)]*\))?[ \t\r]*$",
+            output,
+        )
+    )
 
 
 def ran_nothing(output: str) -> bool:

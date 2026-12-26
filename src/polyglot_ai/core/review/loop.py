@@ -397,6 +397,9 @@ class LoopState:
     checks_pause: bool = False
     verification_pause: bool = False
     browser_retry_tree: str = ""
+    # A follow-up can invalidate approval during a retry. It must never
+    # broaden tool permissions for that pass, even after a restart.
+    retry_in_progress: bool = False
     verification_plan: list[str] = field(default_factory=list)
     verification_only: bool = False
     evidence_verified: bool = False
@@ -602,6 +605,21 @@ class LoopState:
         )
 
     @property
+    def retrying_verification(self) -> bool:
+        """Only the targeted retry on approved files, not an ordinary fix round."""
+        return bool(
+            self.phase == Phase.FIX.value
+            and self.fix_reason == "checks"
+            and self.browser_retry_tree
+            and self.browser_retry_tree == self.last_tree
+            and (self.retry_in_progress or self.reviewer_approved)
+        )
+
+    @property
+    def checks_only(self) -> bool:
+        return self.verification_only or self.retrying_verification
+
+    @property
     def paused_for_verification(self) -> bool:
         return (
             self.stop == Stop.NEEDS_YOU
@@ -774,6 +792,7 @@ class LoopState:
             "checks_waived",
             "checks_pause",
             "browser_retry_tree",
+            "retry_in_progress",
             "verification_pause",
             "verification_plan",
             "verification_only",
@@ -865,6 +884,13 @@ def _valid_check(item):
             isinstance(item.get(k, ""), str)
             for k in ("identity", "directory_id", "kind", "output", "tool", "service")
         )
+        and (
+            "original_identity" not in item
+            or (
+                isinstance(item["original_identity"], str)
+                and re.fullmatch(r"[a-f0-9]{64}", item["original_identity"])
+            )
+        )
         and type(item.get("php_tests", 1)) is int
         and 1 <= item.get("php_tests", 1) <= 999_999_999
         and type(item.get("check_id", 1)) is int
@@ -900,6 +926,7 @@ def _valid_check(item):
                 "earlier",
                 "empty_suite",
                 "summary_missing",
+                "unresolved_runner",
                 "invalidated",
                 "reverified",
                 "require_count",
@@ -2821,7 +2848,9 @@ def approval_line(state: LoopState) -> str:
     runs = sum(1 + len(c.get("attempts", [])) for c in state.checks)
     if runs > len(state.checks):
         parts.insert(3, f"{runs} recorded attempts")
-    if checked := security.short(state):
+    if state.security.get("tree") == verification.snapshot(state) and (
+        checked := security.short(state)
+    ):
         parts.append(checked)
     shipped = state.shipped
     if shipped.get("commit"):
@@ -3115,24 +3144,17 @@ def report(
             from .loop_ship import withheld
 
             record = state.security
+            current_security = bool(record and record.get("tree") == verification.snapshot(state))
             scan = "Disabled" if state.config.security == "off" else "Incomplete"
-            if (
-                state.config.security != "off"
-                and record
-                and not record.get("scan_error")
-                and record.get("tree") == state.last_tree
-            ):
+            if state.config.security != "off" and current_security and not record.get("scan_error"):
                 scan = "Partial" if record.get("unscanned") else "Completed"
             review = (
                 "Disabled"
                 if state.config.security == "off"
                 else "Completed"
-                if record.get("reviewed") and record.get("tree") == state.last_tree
+                if current_security and record.get("reviewed")
                 else "Skipped by automatic policy"
-                if state.config.security == "auto"
-                and record
-                and record.get("tree") == state.last_tree
-                and not record.get("needed")
+                if state.config.security == "auto" and current_security and not record.get("needed")
                 else "Incomplete"
             )
             if security_status == "Completed" and review.startswith("Skipped"):
@@ -3252,6 +3274,8 @@ def report(
         )
 
     if checked := security.section(state):
+        if state.security.get("tree") != verification.snapshot(state):
+            checked = "Earlier snapshot · Recheck security on the current files.\n\n" + checked
         boundaries.append(("Security check", len(lines)))
         lines.append(checked)
     boundaries.append(

@@ -3276,7 +3276,7 @@ class ChatPanel(QWidget):
                 and (is_mcp or tool_call.function_name not in _REVIEW_TOOLS)
             ) or (
                 self._review_loop
-                and self._review_loop.state.verification_only
+                and self._review_loop.state.checks_only
                 and (is_mcp or tool_call.function_name not in _REVIEW_TOOLS | {"shell_exec"})
             ):
                 result = "Blocked by read-only workflow permissions."
@@ -4260,7 +4260,7 @@ class ChatPanel(QWidget):
         """
         if not model_catalog.supports_tools(model_id, provider_name):
             return None
-        verification_only = self._review_loop and self._review_loop.state.verification_only
+        verification_only = self._review_loop and self._review_loop.state.checks_only
         if self._workflow_read_only or verification_only:
             allowed = _REVIEW_TOOLS if self._workflow_read_only else _REVIEW_TOOLS | {"shell_exec"}
             return [
