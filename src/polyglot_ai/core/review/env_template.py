@@ -53,7 +53,7 @@ def _ordinary(key: str, value: str) -> bool:
         return value in {"localhost", "127.0.0.1", "0.0.0.0", "db", "postgres", "backend", "redis"}
     if key.endswith(("HOSTS", "ORIGINS")):
         return all(_LOCAL.fullmatch(part.strip()) for part in value.split(","))
-    if key in {"DEBUG", "DJANGO_DEBUG", "USE_TLS", "USE_SSL"}:
+    if key in {"DEBUG", "DJANGO_DEBUG", "APP_DEBUG", "USE_TLS", "USE_SSL"}:
         return value.lower() in {"true", "false", "0", "1", "yes", "no"}
     return key in {"POSTGRES_DB", "POSTGRES_USER", "DB_NAME", "DB_USER"} and bool(
         re.fullmatch("[a-zA-Z_][a-zA-Z_0-9-]{0,31}", value)
@@ -117,7 +117,11 @@ def validate(data: bytes) -> str:
             value = value[1:-1]
         if not _is_name(key):
             unsure.append(key)
-        elif not value or _PLACEHOLDER.fullmatch(value):
+        elif (
+            not value
+            or _PLACEHOLDER.fullmatch(value)
+            or (key == "APP_KEY" and value == "base64:change-me")
+        ):
             placeholders += 1
         elif _ordinary(key, value):
             ordinary += 1

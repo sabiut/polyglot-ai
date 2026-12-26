@@ -32,6 +32,28 @@ _OWN_GROUP: dict = {"start_new_session": True} if os.name == "posix" else {}
 SHELL_OPERATORS = (";", "&&", "||", "`", "$(", "${", "|", ">>", ">", "<")
 
 
+OUTPUT_TRUNCATED = "... (output truncated)"
+
+
+def _bounded_output(stdout: bytes) -> str:
+    """Keep startup diagnostics and final runner summaries within the same budget."""
+    text = stdout.decode("utf-8", errors="replace") if stdout else ""
+    if len(text) <= 10_000:
+        return text
+    # Do not turn a partial line into a runner result (e.g. 110 passed -> 10 passed).
+    head = text[:4000]
+    head = head.rpartition("\n")[0] if "\n" in head else head + "..."
+    remaining = 10_000 - len(head) - len(OUTPUT_TRUNCATED) - 2
+    tail = text[-remaining:]
+    if text[-remaining - 1] != "\n":
+        # Never expose a suffix without the context of its line (a key name,
+        # for example). Fall back to the original prefix for single-line logs.
+        tail = tail.partition("\n")[2]
+        if not tail:
+            return text[: 10_000 - len(OUTPUT_TRUNCATED) - 1] + "\n" + OUTPUT_TRUNCATED
+    return f"{head}\n{OUTPUT_TRUNCATED}\n{tail}"
+
+
 class CommandStartError(ToolFailure):
     """The runner could not start the process. Child output cannot produce this type."""
 
@@ -433,10 +455,7 @@ class Sandbox:
                 **_OWN_GROUP,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            output = stdout.decode("utf-8", errors="replace") if stdout else ""
-            if len(output) > 10000:
-                output = output[:10000] + "\n... (output truncated)"
-            return output, proc.returncode or 0
+            return _bounded_output(stdout), proc.returncode or 0
         except asyncio.TimeoutError:
             await _kill_and_reap(proc)
             return f"Command timed out after {timeout}s", 1
@@ -497,13 +516,7 @@ class Sandbox:
                 **_OWN_GROUP,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            output = stdout.decode("utf-8", errors="replace") if stdout else ""
-
-            # Truncate very long output
-            if len(output) > 10000:
-                output = output[:10000] + "\n... (output truncated)"
-
-            return output, proc.returncode or 0
+            return _bounded_output(stdout), proc.returncode or 0
 
         except asyncio.TimeoutError:
             await _kill_and_reap(proc)

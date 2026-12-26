@@ -899,7 +899,7 @@ def _valid_check(item):
         and isinstance(item.get("attempt_trees", []), list)
         and all(isinstance(t, str) for t in item.get("attempt_trees", []))
         and all(
-            a in ("passed", "failed", "not started", "invalidated", "incomplete")
+            a in ("passed", "failed", "not started", "invalidated", "incomplete", "truncated")
             for a in item.get("attempts", [])
         )
         and type(item.get("known_checks", 0)) is int
@@ -926,6 +926,7 @@ def _valid_check(item):
                 "earlier",
                 "empty_suite",
                 "summary_missing",
+                "output_truncated",
                 "unresolved_runner",
                 "invalidated",
                 "reverified",
@@ -1530,6 +1531,45 @@ def _unhealthy(check: dict) -> bool:
 _INCOMPLETE_SUMMARY = "verification incomplete (exit 0, unrecognized runner summary)"
 
 
+def _missing_summary(check):
+    if check.get("output_truncated"):
+        return "verification incomplete (output truncated, runner summary unavailable)"
+    return _INCOMPLETE_SUMMARY
+
+
+def _retry_note(check):
+    """Only compare attempts with known snapshots. No causality is inferred."""
+    if not check.get("passed"):
+        return ""
+    history = check.get("attempts", [])
+    trees = check.get("attempt_trees", [])
+    if len(trees) != len(history):
+        trees = [""] * len(history)
+    notes = []
+    for i, outcome in enumerate(history):
+        if outcome not in ("failed", "truncated"):
+            continue
+        if outcome == "truncated":
+            note = "Passed after previously truncated output"
+        else:
+            # Compare to the first subsequent success, even if the suite
+            # passed again after later edits.
+            j = history.index("passed", i + 1) if "passed" in history[i + 1 :] else len(history)
+            after = trees[j] if j < len(trees) else check.get("tree")
+            if not trees[i] or not after:
+                note = "Passed on retry (snapshot comparison unavailable)"
+            elif trees[i] == after:
+                note = (
+                    "Possible flaky test" if check.get("kind") == "test" else "Possible flaky check"
+                )
+                note += " (passed on unchanged files)"
+            else:
+                note = "Passed after file changes"
+        if note not in notes:
+            notes.append(note)
+    return " · ".join(notes)
+
+
 def checks_text(state: LoopState, *, outstanding_only=False) -> str:
     if not state.checks:
         return "(none were run)"
@@ -1549,7 +1589,7 @@ def checks_text(state: LoopState, *, outstanding_only=False) -> str:
             if c.get("changed_files")
             else "no tests ran"
             if c.get("empty_suite")
-            else _INCOMPLETE_SUMMARY
+            else _missing_summary(c)
             if c.get("summary_missing")
             else NOT_HEALTHY
             if _unhealthy(c)
@@ -1559,6 +1599,8 @@ def checks_text(state: LoopState, *, outstanding_only=False) -> str:
             if tree and c.get("tree") != tree
             else "passed"
         )
+        if note := _retry_note(c):
+            status += " · " + note
         lines.append(
             f"- {c.get('kind', 'check')} · "
             + (f"{ref} " if ref in current else "")
@@ -1596,7 +1638,7 @@ def checks_summary(state: LoopState, *, numbered=False) -> str:
         elif c.get("empty_suite"):
             parts.append(f"{c['command']} → no tests ran")
         elif c.get("summary_missing"):
-            parts.append(f"{c['command']} → {_INCOMPLETE_SUMMARY}")
+            parts.append(f"{c['command']} → {_missing_summary(c)}")
         elif _unhealthy(c):
             parts.append(f"{c['command']} → {NOT_HEALTHY}")
         elif not c.get("passed"):
@@ -1618,6 +1660,8 @@ def checks_summary(state: LoopState, *, numbered=False) -> str:
                 parts[-1] += f" · {len(attempts) + 1} runs"
         elif attempts:
             parts[-1] = parts[-1].replace(" → ", " → " + " → ".join(c["attempts"]) + " → ", 1)
+            if not numbered and (note := _retry_note(c)):
+                parts[-1] += " · " + note
     return ("\n- " if numbered else "; ").join(parts)
 
 
@@ -2750,6 +2794,8 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
             "Work is paused until you choose which argument to accept."
         )
     if state.stop == Stop.SECURITY:
+        if only_templates_left(state):
+            return f"{builder} built it in {rounds}. Approval is on hold pending local validation."
         return (
             f"{builder} built it in {rounds}. It isn't approved while the security problem is open."
         )
@@ -2896,6 +2942,36 @@ def _findings_table(state: LoopState) -> str:
     )
 
 
+def _security_progress(state):
+    """Explain which security steps have actually run on these files."""
+    if state.config.security == "off":
+        return "Disabled", "Disabled"
+    record = state.security
+    if not record or record.get("tree") != verification.snapshot(state):
+        if state.stop == Stop.SECURITY and only_templates_left(state):
+            return ("Pending · awaiting template inspection",) * 2
+        if not record:
+            return "Pending", "Pending"
+        return "Incomplete", "Incomplete"  # Only historical results available.
+    if record.get("scan_error"):
+        scan = "Failed" if state.scan_failed else "Skipped by user after failure"
+    else:
+        scan = "Partial" if record.get("unscanned") else "Completed"
+    if record.get("reviewed"):
+        review = "Completed"
+    elif record.get("review_failed"):
+        review = "Failed"
+    elif state.scan_failed:
+        review = "Pending · awaiting secret scan"
+    elif record.get("no_text"):
+        review = "Skipped · no reviewable text"
+    elif state.config.security == "auto" and not record.get("needed"):
+        review = "Skipped by automatic policy"
+    else:
+        review = "Incomplete"
+    return scan, review
+
+
 def security_summary(state):
     settled = {f"{f.file} — {f.body}" for f in security.accepted(state)}
     pending = any(
@@ -3032,6 +3108,8 @@ def needs_manual_review(state, *, require_checks=True):
 
 
 def stop_title(state: LoopState, stop: Stop | None) -> str:
+    if stop == Stop.SECURITY and only_templates_left(state):
+        return "Paused: environment template needs local inspection"
     if state.paused_for_verification:
         return "Paused: verification incomplete after reviewer approval"
     if state.paused_for_checks:
@@ -3073,7 +3151,14 @@ def report(
     ]
     if state.converged:
         lines.append(approval_line(state))
-    if state.stop_detail:
+    if stop == Stop.SECURITY and only_templates_left(state) and state.round < MAX_ROUNDS:
+        files = ", ".join(sorted({f.file for f in state.blocking()}))
+        lines.append(
+            f"Inspect {files} locally. Replace credentials with placeholders. "
+            "After correcting the template or updating the app, choose **Recheck templates** "
+            "to validate again and resume review. Keep values out of chat."
+        )
+    elif state.stop_detail:
         lines.append(state.stop_detail)
     if state.image_warning:
         lines.append(state.image_warning)
@@ -3143,20 +3228,7 @@ def report(
                     readiness = "Manual review needed"
             from .loop_ship import withheld
 
-            record = state.security
-            current_security = bool(record and record.get("tree") == verification.snapshot(state))
-            scan = "Disabled" if state.config.security == "off" else "Incomplete"
-            if state.config.security != "off" and current_security and not record.get("scan_error"):
-                scan = "Partial" if record.get("unscanned") else "Completed"
-            review = (
-                "Disabled"
-                if state.config.security == "off"
-                else "Completed"
-                if current_security and record.get("reviewed")
-                else "Skipped by automatic policy"
-                if state.config.security == "auto" and current_security and not record.get("needed")
-                else "Incomplete"
-            )
+            scan, review = _security_progress(state)
             if security_status == "Completed" and review.startswith("Skipped"):
                 security_status = "Scan only"
             eligible = len(state.approved) - len(withheld(state.approved))
@@ -3235,13 +3307,11 @@ def report(
             )
         if state.template_checks:
             lines.append("Environment templates\n\n- " + "\n- ".join(state.template_checks))
-        if any(
-            c.get("attempts") and "failed" in c["attempts"] and c.get("passed")
-            for c in state.checks
-        ):
-            lines.append(
-                "A failed check passed on retry. See Verification commands for the sequence. A successful retry alone does not rule out flakiness."
-            )
+        retries = [
+            f"{ref} · {note}" for ref, c in verification.numbered(state) if (note := _retry_note(c))
+        ]
+        if retries:
+            lines.append("Retry history\n\n- " + "\n- ".join(retries))
         boundaries.append(("Requirements and evidence", len(lines)))
         if verification.references_current(state) and verification.current(state):
             lines.append("Evidence references · See Verification commands for the numbered checks.")

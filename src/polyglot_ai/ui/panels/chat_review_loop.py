@@ -2170,6 +2170,8 @@ class ReviewLoop:
         if record["needed"] and not reviewed and not record.get("no_text"):
             result = await self._security_review(cumulative, touched)
             if isinstance(result, tuple):
+                if result[0] == Stop.FAILED:
+                    record["review_failed"] = True
                 return result
             reply = result
             if await self.tracker.snapshot() != tree:
@@ -2183,6 +2185,7 @@ class ReviewLoop:
         before = set(state.ledger)
         what_next = apply_security(state, scan, reply)
         if what_next == "unclear":
+            record["review_failed"] = True
             return (
                 Stop.FAILED,
                 "The security check objected without showing a problem. Run it again.",
@@ -3265,6 +3268,12 @@ def _replaces(new: dict, old: dict) -> bool:
     return old.get("kind") != "test" and _covers(new, old)
 
 
+def _attempt_trees(item):
+    attempts = item.get("attempts", [])
+    trees = item.get("attempt_trees", [])
+    return trees if len(trees) == len(attempts) else [""] * len(attempts)
+
+
 def combine_checks(checks: list[dict]) -> list[dict]:
     """Keep the latest results and require exact reruns for real test failures."""
     latest: dict[str, dict] = {}
@@ -3304,6 +3313,11 @@ def combine_checks(checks: list[dict]) -> list[dict]:
                 # A previously known runner can also have its own history.
                 check = dict(
                     check,
+                    attempt_trees=[
+                        *_attempt_trees(pending),
+                        pending.get("tree") or "",
+                        *_attempt_trees(check),
+                    ],
                     attempts=[
                         *pending.get("attempts", []),
                         "incomplete" if pending.get("empty_suite") else "failed",
@@ -3346,6 +3360,8 @@ def combine_checks(checks: list[dict]) -> list[dict]:
                 if previous.get("runner_missing") or previous.get("sandbox_blocked")
                 else "invalidated"
                 if previous.get("invalidated")
+                else "truncated"
+                if previous.get("summary_missing") and previous.get("output_truncated")
                 else "incomplete"
                 if previous.get("changed_files")
                 or previous.get("empty_suite")
@@ -3356,18 +3372,9 @@ def combine_checks(checks: list[dict]) -> list[dict]:
             )
             history = [*previous.get("attempts", []), outcome, *check.get("attempts", [])]
 
-            # Preserve snapshot boundaries without retaining previous output.
-            def snapshots(item):
-                attempts = item.get("attempts", [])
-                trees = item.get("attempt_trees", [])
-                return trees if len(trees) == len(attempts) else [""] * len(attempts)
-
-            trees = [*snapshots(previous), previous.get("tree") or "", *snapshots(check)]
-            check = dict(check, attempts=history[-32:])
-            if all(a == "passed" for a in history[-32:]):
-                check["attempt_trees"] = trees[-32:]
-            else:
-                check.pop("attempt_trees", None)
+            # Failures also need a snapshot to distinguish fixes from flaky reruns.
+            trees = [*_attempt_trees(previous), previous.get("tree") or "", *_attempt_trees(check)]
+            check = dict(check, attempts=history[-32:], attempt_trees=trees[-32:])
         latest.pop(key, None)
         latest[key] = check
     passes = []
@@ -3995,6 +4002,7 @@ def check_command(call, root=None):
 
 
 def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False) -> list[dict]:
+    from polyglot_ai.core.sandbox import OUTPUT_TRUNCATED
     from polyglot_ai.core.security import redact_secrets_in_content
 
     calls = {
@@ -4107,6 +4115,8 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
             requested = _verification_mode(command)
             if not requested or requested in observations:
                 details["original_identity"] = _check_identity(directory, command)
+        if OUTPUT_TRUNCATED in output.splitlines():
+            details["output_truncated"] = True
         checks.append(
             {
                 "identity": identity,
@@ -4622,7 +4632,8 @@ def _show_end(panel: "ChatPanel", state: LoopState) -> None:
         for finding in security.problems(state):
             panel._add_system_message(security_problem(finding, state))
         if state.round < MAX_ROUNDS:
-            actions = [("Send to the builder", lambda: resume_loop(panel, state))]
+            label = "Recheck templates" if only_templates_left(state) else "Send to the builder"
+            actions = [(label, lambda: resume_loop(panel, state))]
     elif stop == Stop.ROUND_CAP and state.config.max_rounds < MAX_ROUNDS:
         actions = [("One more round", lambda: resume_loop(panel, state, more=True))]
     elif stop == Stop.CHANGED:

@@ -384,6 +384,10 @@ def section(state) -> str:
         )
     elif record.get("no_text") is True:
         lines.append("Security review: not run. No changed file was available as text")
+    elif record.get("review_failed"):
+        lines.append("Security review **not finished**. The last attempt failed before a verdict.")
+    elif record.get("scan_error") and record.get("scan_skipped") != record["scan_error"]:
+        lines.append("Security review is waiting for the secret scan.")
     elif record.get("needed"):
         lines.append("Security review: **not finished**")
     else:

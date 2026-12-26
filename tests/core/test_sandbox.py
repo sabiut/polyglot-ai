@@ -406,3 +406,38 @@ def test_an_approved_container_exec_runs(sandbox, cmd):
 )
 def test_exec_is_let_through_only_as_that_subcommand(sandbox, cmd):
     assert sandbox.validate_command(cmd, user_approved=True)[0] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv", [True, False])
+@pytest.mark.parametrize("code", [0, 1])
+async def test_long_output_preserves_final_summary_and_status(sandbox, argv, code):
+    import shlex
+    from polyglot_ai.core.sandbox import OUTPUT_TRUNCATED
+
+    script = sandbox.validate_path("runner.py")
+    script.write_text(
+        "print('starting tests')\nprint('build progress\\n'*2000)\n"
+        "print('OK (25 tests, 123 assertions)')\n"
+        f"raise SystemExit({code})\n"
+    )
+    command = [sys.executable, "runner.py"]
+    if argv:
+        output, status = await sandbox.exec_argv(command, user_approved=True)
+    else:
+        output, status = await sandbox.exec_command(shlex.join(command), user_approved=True)
+    assert status == code and len(output) <= 10_000
+    assert output.startswith("starting tests") and output.count(OUTPUT_TRUNCATED) == 1
+    assert output.rstrip().endswith("OK (25 tests, 123 assertions)")
+
+
+def test_long_output_boundary_and_partial_line():
+    from polyglot_ai.core.sandbox import _bounded_output, OUTPUT_TRUNCATED
+
+    assert _bounded_output(b"x" * 10000) == "x" * 10000
+    result = _bounded_output(b"start\n" + b"x" * 15000 + b"11 passed\n1 failed\n")
+    assert OUTPUT_TRUNCATED in result and result.endswith("1 failed\n")
+    assert "passed" not in result
+    single = _bounded_output(b"x" * 15000 + b" 11 passed")
+    assert len(single) <= 10_000 and single.endswith(OUTPUT_TRUNCATED)
+    assert "passed" not in single

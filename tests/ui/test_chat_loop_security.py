@@ -263,11 +263,13 @@ async def test_a_check_cut_short_is_not_a_pass_and_resumes_alone(qtbot, project)
     assert state.stop == Stop.FAILED and not state.security["reviewed"]
     report = chat_review_loop.report(state, {})
     assert "The security check hasn't finished" in report and "**not finished**" in report
+    assert "Security review · Failed" in report
 
     await _press(panel, "Start security check")
 
     assert state.stop == Stop.APPROVED and state.round == 1
     assert len(reviewer.requests) == 4
+    assert "Security review · Completed" in chat_review_loop.report(state, {})
 
 
 @pytest.mark.asyncio

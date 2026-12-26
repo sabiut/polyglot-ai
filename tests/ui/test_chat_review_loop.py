@@ -5401,7 +5401,9 @@ def test_legacy_check_without_targets_requires_exact_rerun():
     new = _coverage_check("ruff check .")
     assert chat_review_loop.combine_checks([old, new]) == [old, new]
     exact = _coverage_check("ruff check backend")
-    assert chat_review_loop.combine_checks([old, exact]) == [dict(exact, attempts=["failed"])]
+    assert chat_review_loop.combine_checks([old, exact]) == [
+        dict(exact, attempts=["failed"], attempt_trees=[old["tree"]])
+    ]
 
 
 def test_coverage_metadata_does_not_store_unredacted_arguments():
@@ -6989,7 +6991,12 @@ async def test_resuming_rechecks_the_template_without_the_builder(
         state = await _run(panel, "Verify merge readiness")
     assert state.stop == Stop.SECURITY
     state = panel._saved_loop = LoopState.from_json(state.to_json())
-    assert chat_review_loop.resume_loop(panel, state)
+    chat_review_loop._show_end(panel, state)
+    text = chat_review_loop.report(state, {})
+    assert "environment template needs local inspection" in text
+    assert "Recheck templates" in text and ".env.example" in text
+    assert "Send to the builder" not in _buttons(panel)
+    _buttons(panel)["Recheck templates"].click()
     await asyncio.wait_for(panel._workflow_task, timeout=20)
     assert state.stop == (Stop.APPROVED if recognised else Stop.SECURITY)
     # The reviewer only because the app's result reads differently now.
@@ -11943,3 +11950,89 @@ def _messages_for(command, output):
         ],
         {call.id: "tree"},
     )
+
+
+@pytest.mark.parametrize(
+    "tree,note", [("old", "Passed after file changes"), ("new", "Possible flaky test")]
+)
+def test_laravel_failed_check_retry_retains_snapshots_without_output(tree, note):
+    cmd = "vendor/bin/phpunit"
+    first = _coverage_check(cmd, "private failure output\n[exit code: 1]", tree=tree)
+    last = _coverage_check(cmd, "OK (25 tests, 123 assertions)")
+    state = LoopState(
+        chat_review_loop.LoopConfig(),
+        "task",
+        last_tree="new",
+        checks=chat_review_loop.combine_checks([first, last]),
+    )
+    restored = LoopState.from_json(state.to_json())
+    assert restored.checks[0]["attempt_trees"] == [tree]
+    assert note in chat_review_loop.report(restored, {})
+    assert "private failure output" not in state.to_json()
+
+
+def test_laravel_truncated_phpunit_summary_and_retry():
+    from polyglot_ai.core.review import loop_verification as v
+    from polyglot_ai.core.sandbox import _bounded_output
+
+    cmd = "docker compose run --rm api vendor/bin/phpunit"
+    long_log = "building\n" * 2000
+    run = _coverage_check(
+        cmd, _bounded_output((long_log + "OK (25 tests, 123 assertions)\n").encode())
+    )
+    assert run["passed"] and v.test_count(run) == 25
+    assert run["output_truncated"]
+    clipped = _coverage_check(cmd, "building\n... (output truncated)")
+    state = LoopState(chat_review_loop.LoopConfig(), "task", last_tree="new", checks=[clipped])
+    assert "output truncated" in chat_review_loop.checks_summary(state) and state.needs_checks()
+    state.checks = chat_review_loop.combine_checks([clipped, run])
+    text = chat_review_loop.report(LoopState.from_json(state.to_json()), {})
+    assert "Passed after previously truncated output" in text and "flaky" not in text
+    assert state.checks_ok()
+
+
+def test_laravel_report_groups_identical_suite_only_and_preserves_citations(tmp_path):
+    from polyglot_ai.core.review import loop_verification as v
+
+    _laravel_stack(tmp_path)
+    base = "docker compose run --rm backend-test"
+    commands = [
+        base,
+        base.replace("run", "run --build"),
+        base + " php artisan test --filter Example",
+        "docker compose run --rm other php artisan test",
+    ]
+    checks = [_service_result(tmp_path, cmd, "Tests: 25 passed")[0] for cmd in commands]
+    v.assign_ids([], checks)
+    state = LoopState(chat_review_loop.LoopConfig(), "task", last_tree="final", checks=checks)
+    restored = LoopState.from_json(state.to_json())
+    summary = v.summary(restored)
+    assert "C1 + C2 (25 passed · same suite, 2 runs)" in summary
+    assert "C3 (25 passed)" in summary and "C4 (25 passed)" in summary
+    assert len(v.cited_checks(restored)) == 4 and restored.checks_ok()
+    assert "4/4" in summary
+    restored.checks[1]["php_tests"] = 24
+    assert "same suite" not in v.summary(restored)
+    restored.checks[1]["passed"] = False
+    assert not restored.checks_ok() and "C2" not in v.cited_checks(restored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placeholder", [True, False])
+async def test_laravel_template_security_gate_and_pending_report(qtbot, project, placeholder):
+    value = "base64:change-me" if placeholder else "base64:" + "A" * 43 + "="
+    (project / ".env.example").write_text(f"APP_DEBUG=false\nAPP_KEY={value}\n")
+    builder = _Model("claude_oauth", [_say("Ready.")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer, from_commit=True, security="auto")
+    state = await _run(panel, "Verify merge readiness")
+    text = chat_review_loop.report(state, {})
+    assert value not in text + state.to_json() + str(reviewer.requests)
+    if placeholder:
+        assert state.converged, state.stop_detail
+        assert "Secret scan · Completed" in text
+    else:
+        assert state.stop == Stop.SECURITY
+        assert "Secret scan · Pending · awaiting template inspection" in text
+        assert "Security review · Pending · awaiting template inspection" in text
+        assert "Merge readiness · Blocked" in text

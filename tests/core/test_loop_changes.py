@@ -945,3 +945,33 @@ async def test_template_is_local_validation_only(repo, tmp_path):
     state.patch_manifest = state.patch_coverage = changes.fingerprints()
     detail, limited = patch_status(LoopState.from_json(state.to_json()))
     assert not limited and "0/1 complete" in detail and "locally validated templates" in detail
+
+
+@pytest.mark.parametrize("flag", ["false", "TRUE", "0", "1"])
+def test_laravel_template_recognizes_only_the_key_placeholder_and_debug_boolean(flag):
+    from polyglot_ai.core.review import env_template as env
+
+    data = f'APP_KEY="base64:change-me"\nAPP_DEBUG={flag}\nPOSTGRES_PASSWORD=change-me\n'
+    summary = env.validate(data.encode())
+    assert env.clean(summary)
+    assert "placeholders 2, ordinary settings 1" in summary
+    assert "change-me" not in summary and "APP_KEY" not in summary
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "APP_KEY=base64:change-me-extra",
+        "API_KEY=base64:change-me",
+        "APP_KEY=base64:" + "A" * 43 + "=",
+        "APP_KEY=base64:change-me # trailing",
+        "APP_KEY=base64:change-me\nAPP_KEY=base64:change-me",
+        "APP_DEBUG=not-a-boolean-with-123",
+    ],
+)
+def test_laravel_template_keeps_unknown_keys_private(row):
+    from polyglot_ai.core.review import env_template as env
+
+    result = env.validate(row.encode())
+    assert result.startswith(env.CHECK)
+    assert row.partition("=")[2].splitlines()[0] not in result

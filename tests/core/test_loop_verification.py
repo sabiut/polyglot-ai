@@ -1229,3 +1229,61 @@ def test_php_summary_empty_words_in_test_descriptions(description):
 )
 def test_php_summary_actual_empty_suite_wins(summary):
     assert v.php_summary("phpunit", "7 passed\n" + summary + "\r\n") == ("empty", 0)
+
+
+@pytest.mark.parametrize(
+    "record,scan,review",
+    [
+        ({}, "Pending", "Pending"),
+        (
+            {"scan_error": "could not scan", "needed": True},
+            "Failed",
+            "Pending · awaiting secret scan",
+        ),
+        (
+            {"scan_error": "io", "scan_skipped": "io", "reviewed": True},
+            "Skipped by user after failure",
+            "Completed",
+        ),
+        ({"needed": True, "review_failed": True}, "Completed", "Failed"),
+        ({"needed": True, "no_text": True}, "Completed", "Skipped · no reviewable text"),
+        ({"needed": False}, "Completed", "Skipped by automatic policy"),
+        ({"needed": True, "reviewed": True, "unscanned": ["a"]}, "Partial", "Completed"),
+    ],
+)
+def test_security_progress_distinguishes_pending_failed_and_skipped(record, scan, review):
+    state = _state()
+    state.finish(Stop.FAILED)
+    state.security = dict(record, tree=state.last_tree) if record else {}
+    text = report(LoopState.from_json(state.to_json()), {})
+    assert f"Secret scan · {scan}  \n" in text
+    assert f"Security review · {review}  \n" in text
+
+
+@pytest.mark.parametrize(
+    "first,expected",
+    [
+        ("snapshot", "Possible flaky test (passed on unchanged files)"),
+        ("older", "Passed after file changes"),
+        ("", "snapshot comparison unavailable"),
+    ],
+)
+def test_retry_notes_use_the_first_subsequent_pass(first, expected):
+    state = _state()
+    state.checks = [
+        dict(
+            command="pytest",
+            kind="test",
+            passed=True,
+            tree="snapshot",
+            output="3 passed",
+            attempts=["failed", "passed"],
+            attempt_trees=[first, "snapshot"],
+        )
+    ]
+    text = report(LoopState.from_json(state.to_json()), {})
+    assert expected in text
+    assert ("flaky" in text) == (first == "snapshot")
+    state.checks[0].pop("attempt_trees")
+    legacy = report(LoopState.from_json(state.to_json()), {})
+    assert "snapshot comparison unavailable" in legacy and "flaky" not in legacy

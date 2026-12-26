@@ -915,6 +915,34 @@ def level(state) -> int:
     return 4
 
 
+def _evidence_groups(label, refs, checks):
+    """Group only completed regression runs with matching scope and counts.
+
+    The individual commands, approval gates and evidence IDs stay independent.
+    Legacy records without complete scope data are never inferred from labels.
+    """
+    groups = {}
+    for ref in refs:
+        c = checks[ref]
+        key = ref
+        if (
+            label == "Regression tests"
+            and all(c.get(k) for k in ("directory_id", "tool", "targets", "tree"))
+            and "service" in c
+        ):
+            key = (
+                c["tree"],
+                c["directory_id"],
+                c["service"],
+                c["tool"],
+                tuple(tuple(t) for t in c["targets"]),
+                test_count(c),
+                bool(re.search(r"\bRan \d+ tests?\b", c.get("output", ""))),
+            )
+        groups.setdefault(key, []).append(ref)
+    return groups.values()
+
+
 def summary(state, *, show_count=True) -> str:
     score = level(state)
     lines = [
@@ -932,7 +960,8 @@ def summary(state, *, show_count=True) -> str:
         lines.extend(["", "| Verification | Evidence |", "|---|---|"])
     for label, refs in rows:
         details = []
-        for ref in refs:
+        for group in _evidence_groups(label, refs, checks):
+            ref = group[0]
             check = checks[ref]
             goals = check.get("observations", [])
             # A browser run can also establish runtime and workflow coverage.
@@ -945,7 +974,12 @@ def summary(state, *, show_count=True) -> str:
                 # Django's "Ran N tests" can include skips. Report the run count.
                 ran = re.search(r"\bRan \d+ tests?\b", check["output"])
                 unit = f"test{'s' if count != 1 else ''} run" if ran else "passed"
-                details.append(f"{ref} ({count} {unit})")
+                if len(group) > 1:
+                    details.append(
+                        f"{' + '.join(group)} ({count} {unit} · same suite, {len(group)} runs)"
+                    )
+                else:
+                    details.append(f"{ref} ({count} {unit})")
             else:
                 details.append(ref)
         result = "passed" if refs else "not verified"
