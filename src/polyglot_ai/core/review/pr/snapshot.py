@@ -11,6 +11,7 @@ them itself.
 from __future__ import annotations
 
 import hmac
+import io
 import json
 import os
 import re
@@ -20,7 +21,10 @@ import stat
 import subprocess
 import threading
 import time
+import tokenize
 import unicodedata
+from collections import Counter
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,12 +38,46 @@ from polyglot_ai.core.review.pr.models import PullRequest
 MAX_BYTES = 2_000_000
 #: The whole copy. Past it, unchanged files are left out.
 MAX_TOTAL = 400_000_000
+# Never save a partial evidence index for a file. Missing data cannot prove novelty.
+MAX_PROOF_LINES = 50_000
 _FETCH_TIMEOUT = 600
 #: Network settings a computer may need to reach GitHub at all. The rest
 #: of the user's Git configuration stays out.
 _NETWORK = ("http.proxy", "http.sslBackend", "http.sslCAInfo", "http.sslCAPath")
-_LFS = b"version https://git-lfs.github.com/spec/"
+# Git LFS v1 and both historical version aliases accepted by git-lfs.
+_LFS_HEADERS = {
+    b"version https://git-lfs.github.com/spec/v1",
+    b"version https://hawser.github.com/spec/v1",
+    b"version http://git-media.io/v/2",
+}
 _SHA = re.compile(r"[0-9a-f]{40,64}")
+
+
+def _lfs_pointer(data: bytes | str) -> bool:
+    """Only a complete pointer represents unavailable content, never a URL prefix."""
+    if len(data) >= 1024:
+        return False
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if len(data) >= 1024 or not data.startswith(b"version "):
+        return False
+    # Git LFS accepts trailing blank lines. Apply the byte limit to the
+    # original blob and keep all non-whitespace suffixes for validation.
+    lines = data.rstrip().replace(b"\r\n", b"\n").split(b"\n")
+    if len(lines) < 3 or lines[0] not in _LFS_HEADERS:
+        return False
+    if not re.fullmatch(rb"oid sha256:[0-9a-f]{64}", lines[-2]):
+        return False
+    size = re.fullmatch(rb"size ([0-9]+)", lines[-1])
+    if not size or int(size[1]) > 2**63 - 1:
+        return False
+    priorities = set()
+    for line in lines[1:-2]:
+        extension = re.fullmatch(rb"ext-([0-9])-[\w.-]+ sha256:[0-9a-f]{64}", line)
+        if not extension or extension[1] in priorities:
+            return False
+        priorities.add(extension[1])
+    return True
 
 
 class Updated(TrackingError):
@@ -48,6 +86,106 @@ class Updated(TrackingError):
 
 class Stopped(Exception):
     pass
+
+
+# Consume quoted strings before looking for comment markers. Keep word
+# boundaries so that e.g. "return value" stays distinct from "returnvalue".
+_PART = re.compile(
+    r""""(?:\\.|[^"\\])*+"?|'(?:\\.|[^'\\])*+'?|`(?:\\.|[^`\\])*+`?"""
+    r"|<!--|/\*|//|--(?=\s|$)|\w+|\S"
+)
+_BLOCK_END = {"/*": "*/", "<!--": "-->"}
+
+
+def python_source(path: str) -> bool:
+    return path.lower().endswith((".py", ".pyi", ".pyw"))
+
+
+def _string_joins(text: str) -> set[int]:
+    """Physical lines joined by an escaped newline inside a non-raw literal."""
+    joins: set[int] = set()
+    raw_stack: list[bool] = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            kind = tokenize.tok_name[token.type]
+            if kind in ("FSTRING_START", "TSTRING_START"):
+                raw_stack.append("r" in token.string.lower())
+            elif kind in ("FSTRING_END", "TSTRING_END"):
+                raw_stack.pop()
+            elif kind == "STRING":
+                if re.match(r"(?i)[buf]*r", token.string):
+                    continue
+            elif kind not in ("FSTRING_MIDDLE", "TSTRING_MIDDLE") or (raw_stack and raw_stack[-1]):
+                continue
+            if token.start[0] != token.end[0]:
+                for offset, line in enumerate(token.string.split("\n")[:-1]):
+                    if (len(line) - len(line.rstrip("\\"))) % 2:
+                        joins.add(token.start[0] + offset)
+    except (tokenize.TokenError, SyntaxError):
+        # Incomplete excerpts can still contain complete string tokens.
+        pass
+    return joins
+
+
+def _source_rows(
+    text: str, python: bool, span: tuple[int, int] | None
+) -> Iterator[tuple[int, str, bool]]:
+    """Keep physical line coordinates. Partial literals cannot prove a fix."""
+    text = text.replace("\r\n", "\n")
+    joins = _string_joins(text) if python and "\\\n" in text else set()
+    lines = text.split("\n")
+    number = 1
+    while number <= len(lines):
+        if span and number > span[1]:
+            break
+        start = number
+        while number in joins:
+            number += 1
+        line = lines[number - 1]
+        if start != number:
+            line = "".join(row[:-1] for row in lines[start - 1 : number - 1]) + line
+        if not span or number <= span[1]:
+            yield start, line, number < len(lines)
+        number += 1
+
+
+def _code_rows(text: str, path: str, span: tuple[int, int] | None = None) -> Iterator[list[str]]:
+    """Comparison only. Exact source lines are still required for citations."""
+    python = python_source(path)
+    end = ""
+    # Match locate()'s line numbering. Read the prefix for block-comment
+    # state, but never credit a token outside the exact cited lines.
+    for number, line, has_newline in _source_rows(text, python, span):
+        parts = []
+        pos = 0
+        while pos < len(line):
+            if end:
+                stop = line.find(end, pos)
+                if stop < 0:
+                    break
+                pos = stop + len(end)
+                end = ""
+            match = _PART.search(line, pos)
+            if not match:
+                break
+            part = match[0]
+            pos = match.end()
+            # An unquoted Python backslash immediately before LF or CRLF
+            # joins physical lines. Keep the original citation coordinates.
+            if python and part == "\\" and has_newline and pos == len(line):
+                break
+            if part == "#" or (not python and part in ("//", "--")):
+                break
+            if not python and part in _BLOCK_END:
+                end = _BLOCK_END[part]
+                continue
+            parts.append(part)
+        if parts and (not span or number >= span[0]):
+            yield parts
+
+
+def comparison_code(text: str, path: str, span: tuple[int, int] | None = None) -> str:
+    return " ".join(" ".join(row) for row in _code_rows(text, path, span))
 
 
 @dataclass
@@ -71,6 +209,81 @@ class Snapshot:
     executables: set[str] = field(default_factory=set)
     transformed: set[str] = field(default_factory=set)
 
+    # Private post-image identities for matching pure moves across PR heads.
+    file_identities: dict[str, str] = field(default_factory=dict, repr=False)
+    head_paths: set[str] = field(default_factory=set, repr=False)
+
+    proof_lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
+    _line_key: bytes = field(default=b"", repr=False)
+
+    def code_marks(
+        self,
+        text: str,
+        *,
+        path: str,
+        limit: int = MAX_PROOF_LINES,
+        span: tuple[int, int] | None = None,
+    ) -> set[str] | None:
+        """Bounded token and adjacent-pair fingerprints. Never use a partial index."""
+        if _lfs_pointer(text):
+            return None
+        keys: set[str] = set()
+        previous = ""
+        for row in _code_rows(text, path, span):
+            # Baselines include pairs across line breaks so joining lines
+            # cannot manufacture evidence. A citation must show a new token
+            # or pairing within a line, not merely rearranged old statements.
+            if span:
+                previous = ""
+            if span and not any(c.isalnum() for token in row for c in token):
+                continue
+            for token in row:
+                if any(c.isalnum() for c in token):
+                    keys.add(token)
+                if previous:
+                    keys.add(previous + "\0" + token)
+                if len(keys) > limit:
+                    return None
+                previous = token
+        return {hmac.digest(self._line_key, key.encode(), "sha256")[:12].hex() for key in keys}
+
+    def has_new_code(
+        self,
+        path: str,
+        text: str,
+        span: tuple[int, int],
+        baselines: list[list[str]],
+        *,
+        compare_base: bool,
+    ) -> bool:
+        """Require complete, compatible comparisons for every relevant file."""
+        if not baselines or any(not marks or marks[0] != self.line_key_id for marks in baselines):
+            return False
+        candidates = self.code_marks(text, path=path, span=span)
+        if not candidates:
+            return False
+        for marks in baselines:
+            candidates.difference_update(marks)
+        if candidates and compare_base:
+            change = next((f for f in self.changes.files if f.path == path), None)
+            if not change:
+                return False
+            # Only an addition has no previous contents. An unreadable
+            # pre-image cannot be treated as a readable empty file.
+            if change.status != "added":
+                before = self.before_text(path)
+                if before is None:
+                    return False
+                old = self.code_marks(before, path=path)
+                if old is None:
+                    return False
+                candidates.difference_update(old)
+        return bool(candidates)
+
+    @property
+    def line_key_id(self) -> str:
+        return hmac.digest(self._line_key, b"\0index", "sha256")[:12].hex()
+
     def before_text(self, path: str) -> str | None:
         """A changed file as it was at the merge base, without its secrets."""
         old = next((f.old_path for f in self.changes.files if f.path == path and f.old_path), path)
@@ -93,7 +306,10 @@ class Snapshot:
 
     def _text(self, manifest: str, path: str) -> str | None:
         entry = json.loads(self.tracker._read(manifest)).get(path)
-        return self.tracker._read(entry[3]) if entry and entry[1] == "text" else None
+        if not entry or entry[1] != "text":
+            return None
+        text = self.tracker._read(entry[3])
+        return None if _lfs_pointer(text) else text
 
     def close(self) -> None:
         remove(self.folder)
@@ -391,7 +607,7 @@ def _gitlab_size(pr, git, changed, before, after, old, wanted):
                 break
             a = next(blobs) if left else b""
             b = next(blobs) if right else b""
-            if b"\0" in a or b"\0" in b or a.startswith(_LFS) or b.startswith(_LFS):
+            if b"\0" in a or b"\0" in b or _lfs_pointer(a) or _lfs_pointer(b):
                 pr.partial_stats = True
                 continue
             if not a or not b:
@@ -491,7 +707,7 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
     suspects: dict[str, dict[int, str]] = {}
     tracker = snapshot.tracker
     for name, data in zip(wanted, git.blobs(e[2] for e in wanted.values())):
-        pointer = data.startswith(_LFS) and len(data) < 1024
+        pointer = _lfs_pointer(data)
         if name in changed:
             entry = tracker._entry_from_bytes(name, data, after[name][0])
             entries[1][name] = entry
@@ -555,13 +771,34 @@ def _fetch(pr, folder, key, stop, url, protocol) -> Snapshot:
         if _shown(name) in shown
     ]
     old_names, new_names = ({_shown(n): n for n in tree} for tree in (before, after))
+    snapshot.head_paths = set(new_names)
+    copies = Counter(entry[2] for entry in after.values())
+    # The intermediate v5 index could include padded LFS pointers. Its
+    # fingerprints cannot distinguish those files from readable sources.
+    snapshot._line_key = hmac.digest(tracker._key, b"pr-fix-evidence-v6", "sha256")
+    remaining = MAX_PROOF_LINES
     for file in snapshot.changes.files:
         sides = (
             before.get(old_names.get(file.old_path or file.path)),
             after.get(new_names.get(file.path)),
         )
+        if (current := sides[1]) and copies[current[2]] == 1:
+            payload = json.dumps(["pr-file", *current[:3]]).encode()
+            snapshot.file_identities[file.path] = hmac.new(key, payload, "sha256").hexdigest()[:32]
         text = json.dumps([file.old_path, *(side and side[:3] for side in sides)])
         snapshot.versions[file.path] = hmac.new(key, text.encode(), "sha256").hexdigest()[:32]
+        entry = entries[1].get(file.path)
+        if entry and entry[1] == "text" and remaining:
+            check()
+            marks = snapshot.code_marks(
+                tracker._read(entry[3]), path=file.path, limit=remaining - 1
+            )
+            if marks is not None:
+                snapshot.proof_lines[snapshot.versions[file.path]] = [
+                    snapshot.line_key_id,
+                    *sorted(marks),
+                ]
+                remaining -= len(marks) + 1
     if pr.provider == "gitlab":
         pr.partial_stats |= bool(snapshot.skipped)
     snapshot.left_out = [_shown(name) for name in sorted(reasons) if name not in changed]

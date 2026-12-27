@@ -810,3 +810,80 @@ def test_context_delivery_notice_and_partial_page_are_not_saved_as_complete():
     tracker.tool(call, text, text)
     assert not tracker.missing()
     assert delivery("omitted", "omitted") == Delivery.COMPLETE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "issue"),
+    [
+        ("", "empty"),
+        ("{private", "malformed"),
+        ('{"summary":"private"}', "missing"),
+        ('{"verdict":"private"}', "invalid"),
+        ('{"verdict":"approve","findings":"private"}', "fields"),
+        (None, "tool_call"),
+    ],
+)
+async def test_security_verdict_correction_is_specific_and_private(text, issue):
+    chunk = (
+        _call(1, "file_read", path="private")
+        if text is None
+        else StreamChunk(delta_content=text, finish_reason="stop")
+    )
+    provider = _Reviewer([[chunk]])
+    ran, record = [], {}
+    result = await _review(provider, ran=ran, max_tool_rounds=0, security_record=record)
+    assert not ran and result.reply.verdict == "approve"
+    assert record["reply_issue"] == issue and record["corrections"] == 1
+    assert record["response_finish"] == ("tool_call" if text is None else "stop")
+    assert "private" not in json.dumps(record)
+    prompt = provider.requests[-1]["messages"][-1]["content"]
+    assert "changes_requested" in prompt and "findings" in prompt
+
+
+@pytest.mark.asyncio
+async def test_nested_verdict_in_security_summary_is_not_a_second_answer():
+    text = json.dumps(
+        {
+            "verdict": "approve",
+            "summary": 'Example {"verdict":"changes_requested"}',
+            "details": {"verdict": "changes_requested"},
+        }
+    )
+    provider = _Reviewer([[StreamChunk(delta_content=text, finish_reason="stop")]])
+    record = {}
+    result = await _review(provider, security_record=record)
+    assert len(provider.requests) == 1 and result.reply.verdict == "approve" and not record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"verdict":"changes_requested","verdict":"approve"}',
+        r'{"verdict":"approve","\u0076erdict":"changes_requested"}',
+        '{"verdict":"approve","findings":[{"title":"Issue"}],"findings":[]}',
+        '{"verdict":"approve","previous":[{"id":"F1","status":"open","status":"fixed"}]}',
+        '{"verdict":"approve","findings":[{"title":"Issue","severity":"high","severity":"low"}]}',
+    ],
+)
+async def test_ordinary_review_rejects_duplicate_keys_even_after_prose(bad):
+    provider = _Reviewer(
+        [[StreamChunk(delta_content="Review follows.\n" + bad, finish_reason="stop")]] * 2
+    )
+    result = await _review(provider)
+    assert result.reply is None and len(provider.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_ordinary_duplicate_retry_accepts_valid_final_object_after_prose():
+    replies = [
+        '{"verdict":"approve","verdict":"approve"}',
+        'Example {"id":"F1"}\nFinal review:\n' + BACKED,
+    ]
+    provider = _Reviewer(
+        [[StreamChunk(delta_content=text, finish_reason="stop")] for text in replies]
+    )
+    result = await _review(provider)
+    assert len(provider.requests) == 2
+    assert result.reply.findings[0]["title"] == "No limit"

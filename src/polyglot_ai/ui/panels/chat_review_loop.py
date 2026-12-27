@@ -54,6 +54,7 @@ from polyglot_ai.core.ai import model_resolver, tool_results
 from polyglot_ai.core.ai.context_budget import review_diff_chars
 from polyglot_ai.core.sandbox import env_command
 from polyglot_ai.core.review import loop_security as security
+from polyglot_ai.core.review.quotes import possible_duplicate
 from polyglot_ai.core.review import loop_verification as verification
 from polyglot_ai.core.review.loop import (
     DEPTH_ROUNDS,
@@ -2210,7 +2211,9 @@ class ReviewLoop:
             result = await self._security_review(cumulative, touched)
             if isinstance(result, tuple):
                 if result[0] == Stop.FAILED and not (
-                    record.get("coverage_gap") or record.get("evidence_gap")
+                    record.get("coverage_gap")
+                    or record.get("evidence_gap")
+                    or record.get("verdict_gap")
                 ):
                     record["review_failed"] = True
                 return result
@@ -2330,10 +2333,14 @@ class ReviewLoop:
         class Changed(Exception):
             pass
 
+        attempted = False
+
         async def guard():
+            nonlocal attempted
             self.ensure_active()
-            if plan.index and await self.tracker.snapshot() != tree:
+            if (attempted or plan.index) and await self.tracker.snapshot() != tree:
                 raise Changed
+            attempted = True
 
         async def ask(label, payload, received, before_correction):
             panel._set_agent_status(label)
@@ -2355,6 +2362,7 @@ class ReviewLoop:
                     result=result,
                     follow_up=lambda reply: evidence_request(reply, floor),
                     merge_correction=False,
+                    security_record=record,
                     before_correction=before_correction,
                     on_prompt=lambda text: received(text if request in text else ""),
                 )
@@ -2377,17 +2385,18 @@ class ReviewLoop:
                 Stop.CHANGED,
                 "Files changed during the security check. Review the updated files.",
             )
-        except ReviewerFailed as error:
-            if error.kind in LIMIT_KINDS:
+        except (ReviewerFailed, ValueError) as error:
+            if getattr(error, "kind", None) in LIMIT_KINDS:
                 return Stop.LIMIT, f"{reviewer}: {error.kind.replace('_', ' ')}."
-            return Stop.FAILED, f"The security check's request failed: {str(error)[:300]}"
+            return Stop.FAILED, engine.request_failure(record, error)
         except engine.Incomplete as error:
+            detail = str(error)
             if record.get("coverage_gap"):
-                return Stop.FAILED, (
-                    "Security review incomplete. Some required patches could not be delivered. "
-                    "Completed batches are saved. Continue the security review to retry the remaining patches."
-                )
-            return Stop.FAILED, str(error)
+                detail = "Security review incomplete. " + detail
+            if isinstance(error, engine.RetryBatch):
+                action = "Start audit" if audit else "Continue security review"
+                detail += f" Choose **{action}** to retry outstanding patches. Completed batches are saved."
+            return Stop.FAILED, detail
 
     async def _approved(self, cumulative) -> None:
         """Record what the reviewer approved, and ask the builder for a commit message.
@@ -4430,10 +4439,12 @@ def audit_card(state: LoopState, result) -> str:
     # The user chooses from these, so each is given in full: a title
     # alone doesn't say whether a finding is worth a change.
     for f in state.ledger.values():
-        where = f"{f.file}:{f.line}" if f.line else f.file
+        where = f.location
         detail = [
             f"**{f.id} · {f.severity}" + (f" · `{where}`" if where else "") + f"** — {f.title}"
         ]
+        if hint := possible_duplicate(f, state.ledger):
+            detail.append(hint.removeprefix(" · "))
         if f.body:
             detail.append(f.body)
         if f.reproduce:
@@ -4529,7 +4540,8 @@ def _add_audit_choice(panel: "ChatPanel", state: LoopState) -> None:
     layout.setSpacing(4)
     ticks: list[tuple[str, QCheckBox]] = []
     for finding in findings:
-        where = f"{finding.file}:{finding.line}" if finding.line else finding.file
+        where = finding.location
+        hint = possible_duplicate(finding, state.ledger)
         # A tick box cannot wrap its text, and the chat has no sideways
         # scrolling: one long title made the whole chat wider than its
         # view and pushed every button after it (Approve included) out of
@@ -4537,7 +4549,7 @@ def _add_audit_choice(panel: "ChatPanel", state: LoopState) -> None:
         tick = QCheckBox(f"{finding.id} [{finding.severity}]")
         tick.setObjectName("reviewLoopAuditFinding")
         tick.setChecked(finding.status == "open")
-        title = _TickLabel(finding.title + (f" — {where}" if where else ""), tick)
+        title = _TickLabel(finding.title + (f" — {where}" if where else "") + hint, tick)
         title.setObjectName("reviewLoopAuditFindingTitle")
         title.setTextFormat(Qt.TextFormat.PlainText)
         title.setWordWrap(True)
@@ -4551,6 +4563,7 @@ def _add_audit_choice(panel: "ChatPanel", state: LoopState) -> None:
                 part
                 for part in (
                     finding.body,
+                    hint.removeprefix(" · "),
                     f"Impact: {finding.impact}" if finding.impact else "",
                     f"Evidence: {finding.evidence}" if finding.evidence else "",
                     f"Suggested fix: {finding.suggestion}" if finding.suggestion else "",
@@ -4962,6 +4975,7 @@ def next_step(state: LoopState) -> tuple[str, str]:
             security.coverage_gap(state)
             or state.security.get("batches_done")
             or state.security.get("evidence_gap")
+            or security.verdict_gap(state)
         ):
             return (
                 "Continue security review",

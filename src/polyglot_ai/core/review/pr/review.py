@@ -23,7 +23,14 @@ from pathlib import Path
 
 from polyglot_ai.core.ai import tool_results
 from polyglot_ai.core.review import loop_security as security
-from ..quotes import compatible_sites, normalized, reconcile, locate, _SHORT_QUOTE, _NEAR
+from ..quotes import (
+    matches_finding,
+    normalized,
+    reconcile,
+    locate,
+    _SHORT_QUOTE,
+    _NEAR,
+)
 from polyglot_ai.core.review.loop import (
     DEPTH_TOOL_ROUNDS,
     LIMIT_KINDS,
@@ -34,7 +41,6 @@ from polyglot_ai.core.review.loop import (
     _severity,
     at_or_above,
     evidence_request,
-    fingerprint,
     normal_path,
 )
 from polyglot_ai.core.review.loop_changes import Changes
@@ -370,7 +376,7 @@ def approximate_span(quote: str, text: str, line: int | None) -> tuple[int, int]
     return best
 
 
-def check_quote(finding: PrFinding, snapshot: Snapshot) -> None:
+def check_quote(finding: PrFinding, snapshot: Snapshot, *, only_side: str | None = None) -> None:
     """Find the finding's quote in the code, and put its line right."""
     if finding.source == "scan":
         finding.quote = Quote.SCAN.value
@@ -379,7 +385,12 @@ def check_quote(finding: PrFinding, snapshot: Snapshot) -> None:
         finding.quote = Quote.NONE.value
         return
     found = []
-    texts = snapshot.after_text(finding.file) or "", snapshot.before_text(finding.file) or ""
+    # Fresh claims may describe either side. A carried claim must still be
+    # supported on its original side, even if the same line exists on both.
+    texts = (
+        "" if only_side == "before" else snapshot.after_text(finding.file) or "",
+        "" if only_side == "after" else snapshot.before_text(finding.file) or "",
+    )
     for side, text in zip(("after", "before"), texts):
         if span := locate(finding.evidence, text, finding.line):
             near = bool(finding.line and span[0] - 3 <= finding.line <= span[1] + 3)
@@ -423,28 +434,9 @@ def _finding(item: dict, source: str, known: set[str]) -> PrFinding:
         test=text("test"),
         category=(text("category", 40) or "other").lower(),
         source=source,
+        scan_fingerprint=item.get("key", "").rpartition(":")[2] if scan else "",
         raised=item.get("raised") is True,
     )
-
-
-def _same(a: PrFinding, b: PrFinding) -> bool:
-    """Said by both the review and the security check, or twice in one reply."""
-    if a.file != b.file or "scan" in (a.source, b.source):
-        return False
-    if not compatible_sites(a, b):
-        return False
-    if a.source == b.source:
-        # One model naming a problem in two places means two problems.
-        return (a.line, _code(a.title), a.evidence) == (
-            b.line,
-            _code(b.title),
-            b.evidence,
-        )
-    if fingerprint(a.file, a.title) == fingerprint(b.file, b.title):
-        return True
-    one, two = sorted((a.evidence, b.evidence), key=len)
-    both = security.CATEGORY in a.category and security.CATEGORY in b.category
-    return both and len(one) >= _SHORT_QUOTE and one in two
 
 
 def confirmation_scope(item):
@@ -483,27 +475,67 @@ def reconcile_pr(kept, other, *, followup=False):
                 setattr(kept, name, value)
         if other.category != "other" and kept.category != security.CATEGORY:
             kept.category = other.category
-    incoming = reconcile(kept, other)
+    # A fresh quote from the same reviewer can revise the old one. Between
+    # passes keep the narrower verified site, regardless of severity.
+    incoming = reconcile(kept, other, prefer_specific=not followup or kept.source != other.source)
     if incoming or (followup and other.verified and kept.source == other.source):
         kept.evidence, kept.side = other.evidence, other.side
         kept.line, kept.end_line = other.line, other.end_line
         kept.quote, kept.source = other.quote, other.source
-    revalidate_confirmation(kept, previous, other if followup else None)
+    revalidate_confirmation(kept, previous, other if followup or kept.follow else None)
 
 
 def merge(groups: list[list[PrFinding]]) -> list[PrFinding]:
     """One list with ids, the most serious first, each problem once."""
-    kept: list[PrFinding] = []
-    for finding in (f for group in groups for f in group):
-        twin = next((k for k in kept if _same(k, finding)), None)
-        if twin is None:
-            kept.append(finding)
-        elif at_or_above(Severity(finding.severity), Severity(twin.severity)):
-            reconcile_pr(finding, twin)
-            kept[kept.index(twin)] = finding
-        else:
+    groups_by_site: list[tuple[int, PrFinding]] = []
+
+    def span(item):
+        if not item.verified or not item.line or item.source == "scan":
+            return (float("inf"), 0)
+        return ((item.end_line or item.line) - item.line, item.line)
+
+    # A broad quote may describe either of two distinct sites. Establish
+    # narrow anchors first, then attach it once to the most specific match.
+    rows = [f for group in groups for f in group]
+    # At a given width, establish carried choices before fresh duplicates
+    # from another pass. Keep the same quote preference as FollowUp._match.
+    for index, finding in sorted(
+        enumerate(rows), key=lambda row: (span(row[1]), not row[1].follow)
+    ):
+        matches = [
+            (slot, first, twin)
+            for slot, (first, twin) in enumerate(groups_by_site)
+            if matches_finding(twin, finding)
+        ]
+        if matches:
+            quote = normalized(finding.evidence)
+            slot, first, twin = next(
+                (
+                    match
+                    for match in matches
+                    if match[2].follow and normalized(match[2].evidence) == quote
+                ),
+                matches[0],
+            )
+            # Preserve the usual severity tie-break for comparable reports.
+            # A wider verified excerpt cannot replace a specific anchor.
+            wider = twin.verified and finding.verified and span(twin) < span(finding)
+            # matches_finding already required consent for a carried item.
+            # Keep that object (draft, selection and history) while reconcile_pr
+            # independently chooses the strongest severity and narrowest proof.
+            if bool(twin.follow) != bool(finding.follow):
+                if finding.follow:
+                    twin, finding = finding, twin
+            elif not wider and at_or_above(Severity(finding.severity), Severity(twin.severity)):
+                twin, finding = finding, twin
             reconcile_pr(twin, finding)
-    kept.sort(key=lambda f: list(Severity).index(Severity(f.severity)))
+            groups_by_site[slot] = (min(first, index), twin)
+        else:
+            groups_by_site.append((index, finding))
+
+    # Keep original order for unrelated findings of the same severity.
+    groups_by_site.sort(key=lambda row: (list(Severity).index(Severity(row[1].severity)), row[0]))
+    kept = [item for _, item in groups_by_site]
     for number, finding in enumerate(kept, 1):
         finding.id = f"F{number}"
     return kept
@@ -517,14 +549,19 @@ def _with_first(first, second):
     if first is None or first is second:
         return second
 
-    def keys(item: dict) -> set:
-        file = str(item.get("file") or "")
-        quote = _evidence(item.get("evidence"))
-        return {(file, _code(str(item.get("title") or ""))), *([(file, quote)] if quote else [])}
+    # A quote can support multiple problems. Keep distinct claims until
+    # their locations are verified and normal duplicate grouping can run.
+    def key(item):
+        return (
+            item.get("file"),
+            item.get("title"),
+            _line(item.get("line")),
+            _evidence(item.get("evidence")),
+        )
 
-    said = set().union(*(keys(f) for f in second.findings))
+    said = {key(f) for f in second.findings}
     second.findings += [
-        f for f in first.findings if _evidence(f.get("evidence")) and not keys(f) & said
+        f for f in first.findings if _evidence(f.get("evidence")) and key(f) not in said
     ]
     second.summary, second.checked = first.summary, first.checked or second.checked
     return second
@@ -539,7 +576,9 @@ def parse_challenge(
     text: str, verdicts: tuple[str, ...] = ("confirmed", "rejected", "uncertain")
 ) -> Challenge | None:
     data = _last_json_object(text)
-    checks = data.get("checks") if data else None
+    if data is None:
+        return None
+    checks = data.get("checks")
     if not isinstance(checks, list):
         return None
     found = {}
@@ -622,6 +661,7 @@ class Reviewer:
         on_status: Callable[[str], None] | None = None,
     ) -> None:
         self.review, self.snapshot = review, snapshot
+        review.proof_lines = dict(snapshot.proof_lines)
         self.checkpoint = None
         self.tools = tools(all_tools)
         self._execute = execute
@@ -717,12 +757,20 @@ class Reviewer:
                 on_status=lambda text: self.on_status(f"{model.name} · {text}"),
                 result=result,
                 own_tools=("file_before",),
+                security_record=self.review.security if phase == "security" else None,
                 merge_correction=False,  # PR review reconciles quotes in _with_first.
                 **options,
             )
         except (ReviewerFailed, ValueError) as error:
             if result.reply is not None:
                 return result.reply  # only the question about evidence went unanswered
+            if phase == "security" and getattr(error, "kind", None) not in LIMIT_KINDS:
+                from .. import security_batches as engine
+
+                if getattr(error, "kind", None) != "context":
+                    raise ReviewStopped(
+                        engine.request_failure(self.review.security, error)
+                    ) from error
             if isinstance(error, ValueError):  # too long, or the provider refused its form
                 raise ReviewStopped(f"{model.name}: {str(error)[:300]}") from error
             if error.kind in LIMIT_KINDS:
@@ -738,7 +786,7 @@ class Reviewer:
                 {"phase": phase, "model": model.full_id, "in": tin, "out": tout}
                 for tin, tout in result.requests
             ]
-        if result.reply is None:
+        if result.reply is None and phase != "security":
             raise ReviewStopped(f"{model.name}'s reply had no result the app could read.")
         return result.reply
 
@@ -772,6 +820,8 @@ class Reviewer:
             before_correction=before_correction,
             on_delivery=None if source == "security" else self._delivered,
         )
+        if source == "security" and reply is None:
+            return None, []
         if source != "security":
             reply = _with_first(first[0] if first else None, reply)
         if not reply.findings and reply.verdict != "approve":
@@ -873,6 +923,7 @@ class Reviewer:
         from ..loop import ReviewReply
 
         snapshot, record = self.snapshot, self.review.security
+        self.review.file_identities = dict(snapshot.file_identities)
         previous = engine.checkpoint_fields(record)
         # Preserve snapshot-matched claims even if the local scan is cancelled.
         record.clear()
@@ -1030,6 +1081,8 @@ class Reviewer:
             verdict = await engine.run_batches(plan, ask, guard=guard, checkpoint=checkpoint)
         except (ReviewStopped, engine.Incomplete) as error:
             record["error"] = str(error)
+            if isinstance(error, engine.RetryBatch):
+                record["error"] += " Choose Review again to retry outstanding patches."
             return found
         items = await asyncio.to_thread(self._accept, verdict, "security")
         self.ensure_active()
@@ -1081,7 +1134,12 @@ class Reviewer:
             for f in batch:
                 if f.verdict == Verdict.REJECTED:
                     f.ticked = False  # it was ticked for the last version
-                elif f.verdict == Verdict.CONFIRMED and f.follow == "unclear" and f.verified:
+                elif (
+                    f.verdict == Verdict.CONFIRMED
+                    and f.follow == "unclear"
+                    and f.verified
+                    and not f.match_ambiguous
+                ):
                     f.follow, f.follow_note = "open", ""
         missed = [f.id for f in claims if not f.verdict]
         if missed:

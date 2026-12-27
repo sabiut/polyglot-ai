@@ -53,7 +53,8 @@ def fence(text: str) -> str:
 
 
 def verdict_of(f: PrFinding) -> str:
-    return "Found by the app" if f.source == "scan" else _VERDICTS[f.verdict]
+    verdict = "Found by the app" if f.source == "scan" else _VERDICTS[f.verdict]
+    return f"{verdict} · Ambiguous match, select manually" if f.match_ambiguous else verdict
 
 
 _FOLLOW = {
@@ -327,7 +328,7 @@ def details(review: PrReview, reviewer: str, challenger: str) -> str:
 
 
 def _location(f: PrFinding) -> str:
-    return f"`{f.where.replace('`', '')}`" + (" (removed code)" if f.side == "before" else "")
+    return f.draft_location + (" (removed code)" if f.side == "before" else "")
 
 
 def comment(f: PrFinding) -> str:

@@ -127,11 +127,48 @@ class PrFinding:
     proof: str = ""
     #: You left it out although the app had ticked it.
     declined: bool = False
+    #: Local scanner identity only. Never include in prompts, reports or posts.
+    scan_fingerprint: str = field(default="", repr=False)
+    # Last verified revisions of outstanding alerts -> this copy's keyed file version.
+    scan_origins: dict[str, str] = field(default_factory=dict, repr=False)
+    # Confirmation of a claim cannot decide which saved choice belongs to it.
+    match_ambiguous: bool = False
+    # Local keyed identity of the file at the last verified revision.
+    proof_file_id: str = field(default="", repr=False)
+    # Preserve the original version even if the verified path moves on retry.
+    proof_version: str = field(default="", repr=False)
+
+    # The verified span with its original comment context. Empty means no code.
+    proof_code: str | None = field(default=None, repr=False)
+    # True only when saved with continued literals checked against the full file.
+    proof_context: bool = field(default=False, repr=False)
+
+    def __post_init__(self):
+        if not isinstance(self.proof_code, str):
+            self.proof_code = None
+        if not isinstance(self.proof_version, str):
+            self.proof_version = ""
+        if (
+            self.source != "scan"
+            or not isinstance(self.scan_fingerprint, str)
+            or not re.fullmatch(r"[0-9a-f]{16}", self.scan_fingerprint)
+        ):
+            self.scan_fingerprint = ""
+        if (
+            not self.scan_fingerprint
+            or not isinstance(self.scan_origins, dict)
+            or not all(
+                isinstance(v, str) and re.fullmatch(r"[0-9a-f]{32}", v)
+                for v in self.scan_origins.values()
+            )
+        ):
+            self.scan_origins = {}
 
     @property
     def ticks_itself(self) -> bool:
         return (
             self.confirmed
+            and not self.match_ambiguous
             and not self.raised
             and self.verified
             and self.severity not in (Severity.LOW.value, Severity.INFO.value)
@@ -164,6 +201,58 @@ class PrFinding:
     @property
     def where(self) -> str:
         return f"{self.file}:{self.line}" if self.line else self.file
+
+    @property
+    def draft_location(self) -> str:
+        """The exact inline location used in editable Markdown comments."""
+        return _inline_location(self.where)
+
+    def relocate_draft(self, previous: str) -> None:
+        """Move the generated location without rewriting other references."""
+        if not self.edited or previous == self.where:
+            return
+        token = _inline_location(previous)
+        # Only a generated heading identifies the location slot. Older
+        # comments stripped backticks there, so check that line before
+        # looking for an exact reference elsewhere in the author's prose.
+        legacy = _inline_location(previous.replace("`", ""))
+        header, separator, body = self.edited.partition("\n\n")
+        if separator and _COMMENT_HEADING.fullmatch(header):
+            line = body.partition("\n")[0]
+            for location in (token, legacy):
+                if line in (location, location + " (removed code)"):
+                    self.edited = header + separator + self.draft_location + body[len(location) :]
+                    return
+        # A customized heading can leave the old shortened location next
+        # to a full historical reference. Neither is safe to rewrite.
+        if legacy != token and any(
+            line.strip() in (legacy, legacy + " (removed code)")
+            for line in self.edited.splitlines()
+        ):
+            return
+        # Custom wording can move the location inline. Leave genuinely
+        # ambiguous repetitions for the author to resolve.
+        matches = list(re.finditer(r"(?<!`)" + re.escape(token) + r"(?!`)", self.edited))
+        if len(matches) == 1:
+            match = matches[0]
+            self.edited = (
+                self.edited[: match.start()] + self.draft_location + self.edited[match.end() :]
+            )
+
+
+_COMMENT_HEADING = re.compile(
+    r"\*\*.*\*\* \((?:"
+    + "|".join(level.value for level in SEVERITY_ORDER)
+    + r")(?:, still open)?\)"
+)
+
+
+def _inline_location(where: str) -> str:
+    """Use a Markdown delimiter longer than every backtick run in the path."""
+    longest = max((len(run) for run in re.findall("`+", where)), default=0)
+    delimiter = "`" * (longest + 1)
+    pad = " " if longest else ""
+    return f"{delimiter}{pad}{where}{pad}{delimiter}"
 
 
 _PATH_LISTS = ("sent", "opened", "earlier", "partly", "unseen")
@@ -226,6 +315,10 @@ class PrReview:
     # Independent of both delivered coverage and the incremental review fingerprints.
     manifest: list[str] = field(default_factory=list)
 
+    file_identities: dict[str, str] = field(default_factory=dict, repr=False)
+    # Local only. Version -> keyed fingerprints of tokens and adjacent pairs.
+    proof_lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
+
     def to_json(self) -> str:
         return json.dumps({**asdict(self), "exact_quotes": True, "review_evidence_version": 3})
 
@@ -248,6 +341,19 @@ class PrReview:
         for key in ("coverage", "security", "versions"):
             if not isinstance(data.get(key), dict):
                 data[key] = {}
+        marks = data.get("proof_lines")
+        if not isinstance(marks, dict) or not all(
+            isinstance(lines, list)
+            and lines
+            and all(isinstance(mark, str) and re.fullmatch("[0-9a-f]{24}", mark) for mark in lines)
+            for lines in marks.values()
+        ):
+            data["proof_lines"] = {}
+        identities = data.get("file_identities")
+        if not isinstance(identities, dict) or not all(
+            isinstance(v, str) and re.fullmatch("[0-9a-f]{32}", v) for v in identities.values()
+        ):
+            data["file_identities"] = {}
         from ..security_batches import saved_record
 
         data["security"] = saved_record(data["security"])
@@ -279,7 +385,12 @@ class PrReview:
         for f in self.findings:
             # One from the last review stays as you left it, unless the second
             # model has now shown it to be wrong or its code can't be found.
-            kept = f.follow and f.ticked and f.verified and f.follow != "unclear"
+            kept = (
+                f.follow
+                and f.ticked
+                and f.verified
+                and (f.follow != "unclear" or f.match_ambiguous)
+            )
             f.ticked = bool(kept) or (f.ticks_itself and not f.declined)
 
     def has_coverage_record(self) -> bool:

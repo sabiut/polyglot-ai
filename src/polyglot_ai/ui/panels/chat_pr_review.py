@@ -529,7 +529,7 @@ class PrRun:
             await save(self.panel, review, self.conversation)
             if second:
                 await work.challenge(second)
-            stamp(review, earlier)
+            await asyncio.to_thread(stamp, review, earlier, snapshot=copy)
             review.tick_defaults()
         finally:
             await asyncio.to_thread(copy.close)
@@ -940,6 +940,7 @@ def _add_choice(panel: "ChatPanel", review: PrReview) -> None:
 
         def ticked(on: bool, finding=finding) -> None:
             finding.ticked = on
+            finding.declined = not on
             keep()
 
         tick.toggled.connect(ticked)

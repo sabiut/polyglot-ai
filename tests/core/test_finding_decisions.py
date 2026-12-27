@@ -884,3 +884,136 @@ def test_recurrence_independent_of_duplicate_priority(category, parked, severity
     stop = Stop.SECURITY if category == "security" else Stop.CIRCLES
     expected = ("done", stop) if severity == "high" else ("fix", "findings")
     assert decide_after_review(state) == expected
+
+
+def test_security_wording_variations_require_the_same_verified_span():
+    from polyglot_ai.core.review.loop import reconcile_candidates
+
+    row = dict(
+        category="security",
+        severity="medium",
+        file="docker-compose.yml",
+        line=32,
+        end_line=35,
+        side="after",
+        evidence="DATABASE_USER: postgres",
+        title="The application connects to PostgreSQL as the bootstrap superuser",
+    )
+    other = dict(
+        row, severity="high", title="Application connects using the PostgreSQL bootstrap superuser"
+    )
+    for pair in ([row, other], [other, row]):
+        merged = reconcile_candidates(pair, set())
+        assert len(merged) == 1 and merged[0]["severity"] == "high"
+    for change in (
+        dict(line=33),
+        dict(side="before"),
+        dict(evidence=""),
+        dict(end_line=36),
+        dict(evidence="DATABASE_USER: worker"),
+        dict(title="Application never connects using the PostgreSQL bootstrap superuser"),
+    ):
+        assert len(reconcile_candidates([row, dict(other, **change)], set())) == 2
+
+
+def test_unverified_audit_duplicate_stays_parked_and_requires_revalidation():
+    from polyglot_ai.core.review.loop import Finding, ledger_text, report
+
+    state = _state(security="always")
+    state.ledger["F6"] = Finding(
+        "F6",
+        "medium",
+        "docker-compose.yml",
+        32,
+        "The application connects to PostgreSQL as the bootstrap superuser",
+        category="security",
+        status="fixed",
+        side="after",
+        end_line=35,
+        evidence="DATABASE_USER: postgres",
+    )
+    state.ledger["F7"] = Finding(
+        "F7",
+        "medium",
+        "docker-compose.yml",
+        None,
+        "The Laravel application connects using the PostgreSQL bootstrap superuser",
+        category="security",
+        status="parked",
+        reported_line=9,
+        parked_because="no evidence given",
+    )
+    from polyglot_ai.core.review.loop_security import request
+
+    state = LoopState.from_json(state.to_json())
+    for text in (
+        ledger_text(state, for_reviewer=True),
+        report(state, {}),
+        request(state, "diff", "files", []),
+    ):
+        assert "Verified quote at docker-compose.yml:32-35" in text
+        assert "Unverified report at docker-compose.yml:9" in text
+        assert "Possible duplicate of F6 (fixed)" in text
+    assert state.ledger["F7"].status == "parked" and not state.ledger["F7"].verified
+    state.ledger["F6"].file = "other.yml"
+    assert "Possible duplicate" not in ledger_text(state, for_reviewer=True)
+
+
+@pytest.mark.parametrize("role", ["as", "using", "from"])
+def test_distinct_security_roles_at_one_location_remain_separate(role):
+    from polyglot_ai.core.review.loop import reconcile_candidates
+    from polyglot_ai.core.review.pr.followup import _said_before
+    from polyglot_ai.core.review.pr.review import merge
+    from polyglot_ai.core.review.pr.models import PrFinding, Quote
+
+    row = dict(
+        category="security",
+        severity="high",
+        file="service.py",
+        line=11,
+        side="after",
+        evidence="deliver(user, admin)",
+        title="Service sends credentials to admin",
+    )
+    other = dict(row, title=f"Service sends credentials {role} admin")
+    for a, b in [(row, other), (other, row)]:
+        assert len(reconcile_candidates([a, b], set())) == 2
+        for source in ("review", "security"):
+            first = PrFinding("", **a, source="security", quote=Quote.FOUND)
+            second = PrFinding("", **b, source=source, quote=Quote.FOUND)
+            assert not _said_before(first, second)
+            assert len(merge([[first], [second]])) == 2
+
+
+@pytest.mark.parametrize("workflow", ["build", "audit", "security"])
+@pytest.mark.parametrize("status", ["fixed", "withdrawn"])
+def test_reversing_actor_and_recipient_is_a_new_security_finding(workflow, status):
+    from polyglot_ai.core.review.loop import Finding
+    from polyglot_ai.core.review.quotes import matches_finding, same_source, consent_matches
+
+    state = _state(security="always", max_rounds=4)
+    state.round = 2
+    state.audit = workflow == "audit"
+    row = _hole(
+        category="security",
+        title="Admin sends credentials to user",
+        line=11,
+        end_line=11,
+        side="after",
+        evidence="send_credentials(user, admin)",
+    )
+    first = Finding("F1", status=status, **row)
+    state.ledger["F1"] = first
+    changed = dict(row, title="User sends credentials to admin")
+    second = Finding("F2", **changed)
+    assert first.fingerprint == second.fingerprint
+    for rule in (matches_finding, same_source, consent_matches):
+        assert not rule(first, second)
+        assert rule(first, Finding("F2", **row))
+    if workflow == "security":
+        assert apply_security(state, [], _reply(changed)) == "fix"
+    else:
+        apply_review(state, _reply(changed), {"a.py"})
+        assert not state.reopened
+    assert state.ledger["F1"].status == status
+    assert state.ledger["F2"].title == second.title

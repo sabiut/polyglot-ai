@@ -263,11 +263,14 @@ def request(state, changes_text: str, files: str, touched: list[str]) -> str:
         parts.append("The changes appear to touch: " + ", ".join(touched) + ".")
     known = [f for f in state.ledger.values() if f.category == CATEGORY]
     if known:
+        from .quotes import possible_duplicate
+
         parts.append(
             "Security findings so far (data). Check that the fixes hold:\n"
             + "\n".join(
-                f"{f.id} [{f.severity}] {f.file} — {f.title} — "
+                f"{f.id} [{f.severity}] {f.location} — {f.title} — "
                 + ("accepted by the user" if f.status == "accepted" else f.status)
+                + possible_duplicate(f, state.ledger)
                 for f in known
             )
         )
@@ -320,6 +323,13 @@ def short(state) -> str:
     if record.get("reviewed"):
         return "no security problems found"
     return "no secrets found"
+
+
+def verdict_gap(state):
+    return bool(
+        state.security.get("verdict_gap")
+        or state.stop_detail.startswith("The security check's reply had no verdict")
+    )
 
 
 def coverage_gap(state):
@@ -384,6 +394,8 @@ def section(state) -> str:
         )
     elif record.get("no_text") is True:
         lines.append("Security review: not run. No changed file was available as text")
+    elif verdict_gap(state):
+        lines.append("Security review **not finished**. A readable verdict is still required.")
     elif record.get("evidence_gap"):
         lines.append("Security review **not finished**. Evidence needs another check.")
     elif coverage_gap(state):

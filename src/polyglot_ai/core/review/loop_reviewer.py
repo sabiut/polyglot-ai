@@ -361,6 +361,7 @@ async def run_review(
     images: list | None = None,
     parse: Callable[[str], object | None] = parse_review,
     requirements: list[dict] | None = None,
+    security_record: dict | None = None,
     merge_correction: bool = True,
     before_correction: Callable[[ReviewReply], Awaitable[str]] | None = None,
     confirmed: dict[str, dict] | None = None,
@@ -569,7 +570,36 @@ async def run_review(
             if rounds >= max_tool_rounds:
                 messages.append({"role": "user", "origin": "app", "content": _VERDICT_NOW})
             continue
-        reply = None if calls else parse(text)
+        # Ordinary reviews accept the last JSON object. Security coverage
+        # requires one unambiguous answer, even when the last object approves.
+        multiple = False
+        if security_record is not None:
+            from .security_batches import invalid_reply, provisional_reply, security_objects
+
+            objects = list(security_objects(text))
+            multiple = len(objects) > 1 or any(obj.duplicate for obj in objects)
+        reply = None if calls or multiple else parse(text)
+        correction = _JSON_ONLY
+        if security_record is not None and reply is None:
+            reason = invalid_reply(security_record, text, calls, multiple=multiple)
+            correction = (
+                f"Security verdict error ({reason}). Reply with one JSON object only. "
+                'Use "verdict" ("approve" or "changes_requested") and a "findings" array. '
+                "Preserve every concern, including its title, file, severity and exact evidence. "
+                "Do not call tools or approve an incomplete review."
+            )
+            if multiple:
+                correction += (
+                    " Reconcile the conflicting answers into one verdict covering all findings."
+                )
+                # A conflicting evidence correction cannot fall back to the
+                # first verdict or earn a receipt on its behalf.
+                result.reply = None
+                first = None
+            # A forbidden tool call invalidates the verdict, not the accompanying
+            # text. Only independently checked claims can enter the checkpoint.
+            if before_correction and (claims := provisional_reply(objects)) and claims.findings:
+                correction += "\n" + await before_correction(claims)
         if reply is not None and verify_reply:
             await verify_reply(reply)
         if first is not None:
@@ -628,7 +658,9 @@ async def run_review(
             return result
         asked_for_json = True
         messages.append({"role": "assistant", "content": text or "(no reply)"})
-        messages.append({"role": "user", "origin": "app", "content": _JSON_ONLY})
+        if security_record is not None:
+            security_record["corrections"] = security_record.get("corrections", 0) + 1
+        messages.append({"role": "user", "origin": "app", "content": correction})
         # From here on a tool call is not answered: the verdict is due.
         rounds = max_tool_rounds
 
@@ -656,7 +688,7 @@ async def _one_reply(provider, model_id, system_prompt, messages, tools, max_tok
         acc.take(chunk)
     calls = acc.finished_calls()
     if not acc.whole or (not calls and acc.finish_reason != FINISH_STOP):
-        raise ReviewerFailed("Incomplete reviewer response. Resume to retry.")
+        raise ReviewerFailed("Incomplete reviewer response. Resume to retry.", "incomplete")
     return text, calls, usage
 
 

@@ -1,6 +1,8 @@
 """Match evidence against redacted source text for all review workflows."""
 
 import ast
+import difflib
+import re
 from dataclasses import replace
 
 from .loop import _code, _severity, SEVERITY_ORDER
@@ -37,13 +39,174 @@ def compatible_sites(a, b, *, nearby=_NEAR):
     return not (a.line and b.line) or abs(a.line - b.line) <= nearby
 
 
+def _security_terms(item):
+    if (
+        item.category != "security"
+        or not item.file
+        or getattr(item, "key", "")
+        or getattr(item, "requirement_id", "")
+    ):
+        return ()
+    words = tuple(
+        word
+        for word in re.findall(r"[\w.-]+", item.title.casefold().rstrip("."))
+        if word not in {"a", "an", "the"}
+    )
+    # Preserve the connection wording variant without treating destinations
+    # and identities as interchangeable throughout an arbitrary title.
+    for i, word in enumerate(words):
+        if (
+            word == "connects"
+            and words[i + 1 : i + 2] == ("to",)
+            and words[i + 3 : i + 4] == ("as",)
+            and i + 4 < len(words)
+        ):
+            return (*words[: i + 1], "using", words[i + 2], *words[i + 4 :])
+    return words
+
+
+def _ordered_title(item):
+    return tuple(re.findall(r"[\w.-]+", item.title.casefold().rstrip(".")))
+
+
+def _security_pair(a, b):
+    return any(
+        item.category == "security" or getattr(item, "source", "") == "security" for item in (a, b)
+    )
+
+
+def _same_title(a, b):
+    # Fingerprints ignore order and repeated words. That is unsafe when a
+    # subject, recipient, or negation can change the meaning of a claim.
+    return _ordered_title(a) == _ordered_title(b)
+
+
+def equivalent_security(a, b):
+    """Group wording variations only at the identical verified source span."""
+    if not (a.verified and b.verified and a.line and a.side and a.evidence):
+        return False
+    if (a.file, a.side, a.line, a.end_line or a.line, normalized(a.evidence)) != (
+        b.file,
+        b.side,
+        b.line,
+        b.end_line or b.line,
+        normalized(b.evidence),
+    ):
+        return False
+    terms = _security_terms(a)
+    return len(set(terms)) >= 4 and terms == _security_terms(b)
+
+
+def possible_duplicate(item, ledger):
+    """A prompt for revalidation only. Never transfer consent or close a finding."""
+    if item.status != "parked" or item.verified:
+        return ""
+    words = set(_security_terms(item)) - {"to", "as", "using"}
+    if len(words) < 4:
+        return ""
+    matches = []
+    for other in ledger.values():
+        if (
+            other.file != item.file
+            or not other.verified
+            or other.status not in ("open", "fixed", "disputed")
+        ):
+            continue
+        terms = set(_security_terms(other)) - {"to", "as", "using"}
+        common = words & terms
+        if len(common) >= 4 and len(common) >= 0.8 * len(words | terms):
+            matches.append(other)
+    if len(matches) != 1:
+        return ""
+    proof = matches[0]
+    hint = item.reported_line or item.line
+    reported = f"{item.file}:{hint}" if hint else f"{item.file} (line unknown)"
+    return (
+        f" · Possible duplicate of {proof.id} ({proof.status}). "
+        f"Verified quote at {proof.location}. Unverified report at {reported}. "
+        "Recheck independently before resolving."
+    )
+
+
+def _pr_evidence_matches(a, b):
+    """Verified excerpts must agree on every line of the narrower range."""
+    if not compatible_sites(a, b):
+        return False
+    if not (a.verified and b.verified):
+        return True
+    if not a.line or not b.line:
+        return False
+    outer, inner = sorted((a, b), key=lambda f: (f.line, -(f.end_line or f.line)))
+    if (inner.end_line or inner.line) > (outer.end_line or outer.line):
+        return False
+    lines = normalized(outer.evidence).splitlines()
+    offset = inner.line - outer.line
+    width = (inner.end_line or inner.line) - inner.line + 1
+    return (
+        bool(inner.evidence.strip())
+        and len(lines) == (outer.end_line or outer.line) - outer.line + 1
+        and normalized("\n".join(lines[offset : offset + width])) == normalized(inner.evidence)
+    )
+
+
+def _pr_duplicate(a, b):
+    if "scan" in (a.source, b.source) or not _pr_evidence_matches(a, b):
+        return False
+    if equivalent_security(a, b):
+        return True
+    if a.source == b.source:
+        return a.line == b.line and _same_title(a, b) and a.evidence == b.evidence
+    if _same_title(a, b):
+        return True
+    # Legacy, unlocated short labels from different passes can describe the
+    # same statement. Never use this fallback for verified claims or decisions.
+    return (
+        a.quote == b.quote == "none"
+        and bool(a.line)
+        and a.line == b.line
+        and a.category == b.category == "security"
+        and len(a.evidence) >= _SHORT_QUOTE
+        and a.evidence == b.evidence
+        and max(len(_ordered_title(a)), len(_ordered_title(b))) <= 2
+        and not (a.follow or b.follow)
+    )
+
+
 def matches_finding(a, b, *, allow_missing=False):
-    """Group similar reports. Decisions and recurrences use stricter matching."""
-    if a.fingerprint != b.fingerprint or a.file != b.file:
+    """Group duplicate reports within a review, without granting a decision."""
+    if a.file != b.file:
+        return False
+    if hasattr(a, "source"):
+        if a.follow and b.follow:
+            # A tie is flagged before the ordinary and security passes merge.
+            # Only their fresh, undecided copies may share a single warning.
+            # Carried rows have a revision even when no choice was made.
+            return (
+                all(
+                    item.match_ambiguous
+                    and item.follow == "unclear"
+                    and not (
+                        item.since or item.edited or item.ticked or item.declined or item.verdict
+                    )
+                    for item in (a, b)
+                )
+                and normalized(a.evidence) == normalized(b.evidence)
+                and consent_matches(a, b)
+            )
+        if a.follow or b.follow:
+            # A carried finding can acquire the source of its first duplicate.
+            # The same anchored claim still matches additional context from
+            # that pass, provided the stronger consent rule is satisfied.
+            old, new = (a, b) if a.follow else (b, a)
+            return consent_matches(old, new)
+        return _pr_duplicate(a, b)
+    if equivalent_security(a, b):
+        return True
+    if a.fingerprint != b.fingerprint:
         return False
     if a.key or b.key or a.requirement_id or b.requirement_id:
         return True
-    if not compatible_sites(a, b, nearby=30):
+    if not compatible_sites(a, b, nearby=30) or (_security_pair(a, b) and not _same_title(a, b)):
         return False
     if not (a.evidence and b.evidence):
         if allow_missing:
@@ -54,13 +217,30 @@ def matches_finding(a, b, *, allow_missing=False):
 
 
 def same_source(old, new, *, target=None):
-    """Require the same complete code, location and side for a binding decision."""
+    """Determine recurrence separately from grouping and user decisions."""
+    if hasattr(old, "source"):
+        if "scan" in (old.source, new.source) or not _pr_evidence_matches(old, new):
+            return False
+        one, two = sorted((old.evidence, new.evidence), key=len)
+        if _same_title(old, new):
+            return True
+        if _security_pair(old, new):
+            return equivalent_security(old, new)
+        # Non-security prose can be paraphrased in a follow-up. This never
+        # authorizes carrying an edited draft or a declined decision.
+        return (
+            len(one) >= _SHORT_QUOTE
+            and one in two
+            and difflib.SequenceMatcher(None, _code(old.title), _code(new.title)).ratio() >= 0.6
+        )
     if old.file != new.file or old.fingerprint != new.fingerprint:
         return False
     if old.key or new.key:
         return bool(old.key and old.key == new.key)
     if old.requirement_id or new.requirement_id:
         return bool(old.requirement_id and old.requirement_id == new.requirement_id)
+    if _security_pair(old, new) and not _same_title(old, new):
+        return False
     if target is None:
         target = old.line or old.reported_line
     if target != (new.line or new.reported_line):
@@ -87,6 +267,20 @@ def _decision_source(item):
 
 def consent_matches(old, new, moves=None):
     """Carrying a user's decision needs stronger proof than grouping reports."""
+    if hasattr(old, "source"):
+        # The previous quote has already been relocated on the new snapshot.
+        # An expanded quote may add context after the same anchored line.
+        if not (
+            old.verified
+            and new.verified
+            and old.line
+            and old.line == new.line
+            and old.title.casefold() == new.title.casefold()
+            and same_source(old, new)
+        ):
+            return False
+        one, two = sorted((normalized(old.evidence), normalized(new.evidence)), key=len)
+        return bool(one) and (one == two or two.startswith(one + "\n"))
     if old.file != new.file or old.fingerprint != new.fingerprint:
         return False
     if SEVERITY_ORDER.index(_severity(new.severity)) < SEVERITY_ORDER.index(
@@ -297,7 +491,7 @@ def reconcile(kept, other, *, prefer_specific=False):
     if incoming:
         kept.evidence, kept.side = other.evidence, other.side
         kept.line, kept.end_line = other.line, other.end_line
-        if prefer_specific:
+        if prefer_specific and hasattr(kept, "reported_line"):
             kept.reported_line = other.reported_line
     return incoming
 

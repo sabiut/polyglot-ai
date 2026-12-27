@@ -1712,12 +1712,16 @@ def checks_summary(state: LoopState, *, numbered=False) -> str:
 
 
 def ledger_text(state: LoopState, *, for_reviewer: bool = False) -> str:
+    from .quotes import possible_duplicate
+
     lines = []
     for f in state.ledger.values():
         if f.status in ("withdrawn", "parked") and not for_reviewer:
             continue
         where = f.location
         line = f"{f.id} [{f.severity}] {where} — {f.title} — {f.status}"
+        if for_reviewer:
+            line += possible_duplicate(f, state.ledger)
         if f.evidence_impact:
             line += "\n   " + verification.impact_text(f)
         if f.builder_fixed:
@@ -1746,15 +1750,17 @@ class ReviewReply:
 
 
 def _last_json_object(text: str) -> dict | None:
-    """The last JSON object in ``text``: the verdict comes after any prose."""
+    """Read the final decision after any prose, rejecting duplicate keys at any depth."""
+    from .security_batches import DecisionObject
+
     text = (text or "").strip().removesuffix("```").rstrip()
     for match in re.finditer(r"(?m)^\s*\{|(?<=\s)\{", text):
         try:
-            value = json.loads(text[match.start() :])
-        except ValueError:
+            value = json.loads(text[match.start() :], object_pairs_hook=DecisionObject)
+        except (ValueError, RecursionError):
             continue
-        if isinstance(value, dict):
-            return value
+        if isinstance(value, DecisionObject):
+            return None if value.duplicate else value
     return None
 
 
@@ -3201,6 +3207,8 @@ def _security_progress(state):
         scan = "Partial" if record.get("unscanned") else "Completed"
     if record.get("reviewed"):
         review = "Completed"
+    elif security.verdict_gap(state):
+        review = "Incomplete · unreadable verdict"
     elif record.get("evidence_gap"):
         review = "Incomplete · unverified evidence"
     elif security.coverage_gap(state):
@@ -3354,6 +3362,12 @@ def needs_manual_review(state, *, require_checks=True):
 
 
 def stop_title(state: LoopState, stop: Stop | None) -> str:
+    if stop == Stop.FAILED and security.verdict_gap(state):
+        return "Paused: security verdict unreadable"
+    if stop == Stop.FAILED and state.security.get("reply_issue") == "budget":
+        return "Paused: security request exceeds the input budget"
+    if stop == Stop.FAILED and state.security.get("reply_issue") in ("provider", "incomplete"):
+        return "Paused: security provider request interrupted"
     if stop == Stop.FAILED and state.security.get("evidence_gap"):
         return "Paused: security evidence needs another check"
     if stop == Stop.FAILED and security.coverage_gap(state):
@@ -3683,12 +3697,15 @@ def report(
         )
     parked = state.by_status("parked")
     if parked:
+        from .quotes import possible_duplicate
+
         lines.append(
             ("Listed, not suggested (" if audit_waiting else "Not sent back (")
             + ", ".join(sorted({f.parked_because for f in parked}))
             + "):\n"
             + "\n".join(
                 f"- {f.id} [{f.severity}] {f.location if f.side else f.file} — {f.title}"
+                + possible_duplicate(f, state.ledger)
                 for f in parked
             )
         )

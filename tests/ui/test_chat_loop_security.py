@@ -254,6 +254,8 @@ async def test_a_check_cut_short_is_not_a_pass_and_resumes_alone(qtbot, project)
         [
             _verdict("approve"),
             [StreamChunk(delta_content="I can't tell.", finish_reason="stop")],
+            _say("no verdict"),
+            _say("bad reply"),
             [StreamChunk(delta_content="Still can't.", finish_reason="stop")],
             _verdict("approve"),
         ],
@@ -263,12 +265,17 @@ async def test_a_check_cut_short_is_not_a_pass_and_resumes_alone(qtbot, project)
     assert state.stop == Stop.FAILED and not state.security["reviewed"]
     report = chat_review_loop.report(state, {})
     assert "The security check hasn't finished" in report and "**not finished**" in report
-    assert "Security review · Failed" in report
+    assert "Security review · Incomplete · unreadable verdict" in report
+    assert (
+        "Continue security review" in state.stop_detail and "Start audit" not in state.stop_detail
+    )
+    assert "4 unreadable replies" in report and "2 corrections" in report
+    assert "a request failed" not in report and "Still can't" not in state.to_json()
 
-    await _press(panel, "Start security check")
+    await _press(panel, "Continue security review")
 
     assert state.stop == Stop.APPROVED and state.round == 1
-    assert len(reviewer.requests) == 4
+    assert len(reviewer.requests) == 6
     assert "Security review · Completed" in chat_review_loop.report(state, {})
 
 
@@ -947,3 +954,130 @@ async def test_audit_cannot_borrow_verified_quote_from_another_line(qtbot, proje
     security, ordinary = state.ledger.values()
     assert security.category == "security" and not security.evidence and security.line is None
     assert (ordinary.category, ordinary.line, ordinary.severity) == ("bug", line, "low")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit", [True, False])
+async def test_security_recovers_automatically_on_a_fresh_request(qtbot, project, audit):
+    builder, reviewer = _models(
+        [] if audit else [_write(1, "src/views.py", VIEW), _say("Done.")],
+        ([loop_tests._audit_read()] if audit else [])
+        + [
+            _verdict("approve"),
+            _say("{private"),
+            _say("no verdict"),
+            _verdict("approve"),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await (loop_tests._audit(panel) if audit else _run(panel))
+    assert state.stop == (Stop.AUDIT if audit else Stop.APPROVED)
+    assert state.security["reviewed"] and state.security["fresh_retries"] == 1
+    assert len(_security_requests(reviewer)) == 3
+    assert "{private" not in str(_security_requests(reviewer)[-1]["messages"])
+    assert "{private" not in state.to_json()
+
+
+@pytest.mark.asyncio
+async def test_unreadable_audit_verdict_offers_start_audit_and_resumes(qtbot, project):
+    builder, reviewer = _models(
+        [], [loop_tests._audit_read(), _verdict("approve"), *[_say("invalid") for _ in range(4)]]
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await loop_tests._audit(panel)
+    assert state.stop == Stop.FAILED and state.security["verdict_gap"]
+    assert (
+        "Start audit" in state.stop_detail and "Continue security review" not in state.stop_detail
+    )
+    reviewer.script = [_verdict("approve")]
+    await _press(panel, "Start audit")
+    assert state.stop == Stop.AUDIT and state.security["reviewed"] and not builder.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit", [True, False])
+async def test_security_trailing_comment_cannot_erase_supported_finding(qtbot, project, audit):
+    claim = dict(HOLE, file="src/upload.py", evidence="retries = 0") if audit else HOLE
+    bad = (
+        json.dumps({"verdict": "changes_requested", "findings": [claim]})
+        + "\nCheck before merging."
+    )
+    builder, reviewer = _models(
+        [] if audit else [_write(1, "src/views.py", VIEW), _say("Done.")],
+        ([loop_tests._audit_read()] if audit else [])
+        + [_verdict("approve"), _say(bad), _verdict("approve")],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await (loop_tests._audit(panel) if audit else _run(panel))
+    assert state.stop == (Stop.AUDIT if audit else Stop.SECURITY)
+    assert [f.title for f in state.blocking()] == [claim["title"]]
+    assert len(_security_requests(reviewer)) == 2
+    assert "Check before merging." not in state.to_json()
+
+
+def test_audit_card_and_choice_label_show_duplicate_proof_and_unverified_hint(qtbot, project):
+    from types import SimpleNamespace
+    from polyglot_ai.core.review.loop import Finding, LoopConfig, ReviewReply
+
+    state = LoopState(LoopConfig(), "audit", audit=True, round=1, stop=Stop.AUDIT)
+    state.ledger["F6"] = Finding(
+        "F6",
+        "medium",
+        "docker-compose.yml",
+        32,
+        "The application connects to PostgreSQL as the bootstrap superuser",
+        category="security",
+        side="after",
+        end_line=35,
+        evidence="DATABASE_USER: postgres",
+    )
+    state.ledger["F7"] = Finding(
+        "F7",
+        "medium",
+        "docker-compose.yml",
+        None,
+        "The Laravel application connects using the PostgreSQL bootstrap superuser",
+        category="security",
+        status="parked",
+        reported_line=9,
+        parked_because="no evidence given",
+    )
+    state = LoopState.from_json(state.to_json())
+    panel = _panel(qtbot, project, *_models([], []), security="always")
+    card = chat_review_loop.audit_card(
+        state, SimpleNamespace(reply=ReviewReply("approve", "", [], [], ""), tool_log=[])
+    )
+    chat_review_loop._add_audit_choice(panel, state)
+    labels = panel.findChildren(QLabel, "reviewLoopAuditFindingTitle")
+    text = next(label.text() for label in labels if "Laravel" in label.text())
+    for shown in (card, text):
+        assert "Possible duplicate of F6" in shown
+        assert "Verified quote at docker-compose.yml:32-35" in shown
+        assert "Unverified report at docker-compose.yml:9" in shown
+    assert state.ledger["F7"].status == "parked" and not state.ledger["F7"].verified
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit", [True, False])
+@pytest.mark.parametrize("duplicate_key", [True, False])
+async def test_conflicting_security_verdicts_do_not_silently_approve(
+    qtbot, project, audit, duplicate_key
+):
+    claim = dict(HOLE, file="src/upload.py", evidence="retries = 0") if audit else HOLE
+    conflict = (
+        json.dumps({"verdict": "changes_requested", "findings": [claim]})
+        + '\n{"verdict":"approve"}'
+    )
+    if duplicate_key:
+        conflict = conflict.replace("}\n{", ",")
+    builder, reviewer = _models(
+        [] if audit else [_write(1, "src/views.py", VIEW), _say("Done.")],
+        ([loop_tests._audit_read()] if audit else [])
+        + [_verdict("approve"), _say(conflict), _verdict("approve")],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await (loop_tests._audit(panel) if audit else _run(panel))
+    assert state.stop == (Stop.AUDIT if audit else Stop.SECURITY)
+    assert len(_security_requests(reviewer)) == 2
+    assert [f.title for f in state.blocking()] == [claim["title"]]
+    assert state.security["reply_issue"] == "multiple"

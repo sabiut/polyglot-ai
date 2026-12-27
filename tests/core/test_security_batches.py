@@ -352,3 +352,161 @@ def test_rejected_audit_quotes_keep_distinct_hints_after_restart(second):
     items = list(LoopState.from_json(state.to_json()).ledger.values())
     assert [item.reported_line for item in items] == [1, second]
     assert all(item.status == "parked" and not item.line and not item.evidence for item in items)
+
+
+@pytest.mark.asyncio
+async def test_unreadable_group_splits_and_resumes_only_the_unfinished_child():
+    from polyglot_ai.core.review import security_batches as engine
+
+    paths = ["a.py", "b.php"]
+    changes = Changes(
+        [FileChange("added", path) for path in paths],
+        {path: added("password = 'placeholder'") for path in paths},
+    )
+    state = LoopState(LoopConfig(), "task", base_tree="a", last_tree="b", reviewer_id="model")
+    plan = Plan(state, changes, set(paths), 6000)
+    attempts = []
+    checkpoints = []
+
+    async def save():
+        checkpoints.append(state.to_json())
+
+    async def guard():
+        assert len(attempts) < 5
+
+    async def ask(label, payload, received, before_correction):
+        received(payload)
+        attempts.append(payload)
+        if len(attempts) in (3, 5):
+            return ReviewReply("approve", "", [], [], "")
+
+    with pytest.raises(engine.Incomplete, match="automatic retries"):
+        await engine.run_batches(plan, ask, guard=guard, checkpoint=save)
+    assert len(attempts) == 4
+    state = LoopState.from_json(checkpoints[-1])
+    assert state.security["verdict_gap"] and not engine.complete(state.security)
+    assert state.security["batches_done"] == 1
+    assert state.security["outstanding"] == ["b.php"]
+    again = Plan(state, changes, set(paths), 6000)
+    assert again.index == 1
+    result = await engine.run_batches(again, ask, guard=guard, checkpoint=save)
+    assert result.verdict == "approve" and engine.complete(state.security)
+    assert "b.php" in attempts[-1] and "a.py" not in attempts[-1]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_large_batch_has_global_retry_limit():
+    from polyglot_ai.core.review import security_batches as engine
+
+    state, plan = setup_plan("app.py", "password = 1\n" + "x" * 20000)
+    calls = []
+
+    async def ask(label, payload, received, before_correction):
+        calls.append(label)
+        received(payload)
+
+    async def guard():
+        assert len(calls) < 4
+
+    async def save():
+        pass
+
+    with pytest.raises(engine.Incomplete):
+        await engine.run_batches(plan, ask, guard=guard, checkpoint=save)
+    assert 2 <= len(calls) <= 4
+    assert plan.index == 0 and state.security["verdict_gap"]
+    assert state.security["fresh_retries"] == 1
+    assert 1 <= state.security["verdict_splits"] <= 2
+    assert not engine.complete({"verdict_gap": True, "reviewed": True})
+    assert not engine.valid_record({"invalid_replies": True})
+    assert "private" not in str(
+        engine.progress({"reply_issue": "private", "response_finish": "private"})
+    )
+
+
+@pytest.mark.asyncio
+async def test_rejected_call_keeps_only_supported_text_findings_after_approval():
+    from polyglot_ai.core.review import security_batches as engine
+    from tests.core.test_loop_reviewer import _Reviewer, _call, _review
+
+    state, plan = setup_plan("docker-compose.yml", "privileged: true")
+    claim = dict(
+        file="docker-compose.yml",
+        line=1,
+        title="Check container privileges",
+        severity="high",
+        evidence="privileged: true",
+    )
+
+    def validate(row):
+        return row["evidence"] == claim["evidence"]
+
+    plan.validate = plan.claims.validate = validate
+    call = _call(1, "file_read", path="private-tool-argument")
+    call.delta_content = json.dumps(
+        {"findings": [claim, dict(claim, evidence="unsupported text", title="Unsupported")]}
+    )
+    provider = _Reviewer([[call]])
+    ran = []
+    snapshots = []
+
+    async def save():
+        snapshots.append(state.to_json())
+
+    async def guard():
+        pass
+
+    async def ask(label, payload, received, before_correction):
+        received(payload)
+        result = await _review(
+            provider,
+            ran=ran,
+            max_tool_rounds=0,
+            security_record=state.security,
+            before_correction=before_correction,
+        )
+        return result.reply
+
+    verdict = await engine.run_batches(plan, ask, guard=guard, checkpoint=save)
+    assert not ran and len(provider.requests) == 2
+    assert state.security["reply_issue"] == "tool_call"
+    assert verdict.verdict == "changes_requested"
+    assert [row["title"] for row in verdict.findings] == [claim["title"]]
+    assert any(json.loads(s)["security"].get("retained") for s in snapshots[:-1])
+    assert all("private-tool-argument" not in s and "unsupported text" not in s for s in snapshots)
+
+
+@pytest.mark.asyncio
+async def test_small_group_resizes_on_context_rejection_and_resumes_only_remaining_file():
+    from polyglot_ai.core.review import security_batches as engine
+
+    paths = ["a.py", "b.php"]
+    changes = Changes(
+        [FileChange("modified", p) for p in paths], {p: "+" + "x" * 1100 for p in paths}
+    )
+    state = LoopState(LoopConfig(), "task", base_tree="a", last_tree="b", reviewer_id="model")
+    plan = Plan(state, changes, set(paths), 6000)
+    assert len(plan.queue) == 1 and len(plan.current.text) < engine.MIN_WIDTH
+    calls = []
+
+    async def guard():
+        assert len(calls) < 4
+
+    async def save():
+        pass
+
+    async def ask(label, payload, received, before_correction):
+        calls.append(payload)
+        if len(payload) > 2000 or len(calls) == 3:
+            raise engine.ResizeBatch
+        received(payload)
+        return ReviewReply("approve", "", [], [], "")
+
+    with pytest.raises(engine.RetryBatch):
+        await engine.run_batches(plan, ask, guard=guard, checkpoint=save)
+    assert state.security["outstanding"] == ["b.php"] and not engine.complete(state.security)
+    again = Plan(LoopState.from_json(state.to_json()), changes, set(paths), 6000)
+    assert again.index == 1 and not again.split()
+    result = await engine.run_batches(again, ask, guard=guard, checkpoint=save)
+    assert result.verdict == "approve" and engine.complete(again.record)
+    assert len(calls) == 4 and "a.py" not in calls[-1] and "b.php" in calls[-1]

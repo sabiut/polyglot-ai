@@ -356,11 +356,20 @@ async def test_a_review_is_kept_and_shown_again(qtbot, project, pull, asked, db,
     await _run(panel)
     conv_id = panel._current_conversation.id
     box = panel.findChildren(QCheckBox, "prReviewFinding")
+    first = next(b for b in box if b.text().startswith("F1"))
+    first.setChecked(False)
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    unchecked = PrReview.from_json(await db.get_pr_review(conv_id))
+    assert unchecked.findings[0].declined and not unchecked.findings[0].ticked
+    first.setChecked(True)
     next(b for b in box if b.text().startswith("F2")).setChecked(True)
     for _ in range(20):
         await asyncio.sleep(0.01)
     kept = PrReview.from_json(await db.get_pr_review(conv_id))
     assert kept.state == State.READY and [f.ticked for f in kept.findings] == [True, True]
+
+    assert not any(f.declined for f in kept.findings)
 
     # The pull request got new commits before the conversation was opened again.
     monkeypatch.setattr(github, "freshness", lambda pr: ("stale", "It has new commits."))

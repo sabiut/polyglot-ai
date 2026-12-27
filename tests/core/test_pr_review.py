@@ -1064,6 +1064,81 @@ def test_large_file_storage_is_named_as_not_shown(origin, fetch):
     assert fetch(origin).skipped == [{"path": "model.bin", "why": "kept in Git LFS"}]
 
 
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+@pytest.mark.parametrize(
+    "version",
+    [
+        "https://git-lfs.github.com/spec/v1",
+        "https://hawser.github.com/spec/v1",
+        "http://git-media.io/v/2",
+    ],
+)
+def test_pointer_examples_remain_reviewable(origin, fetch, provider, version):
+    header = f"version {version}\n"
+    oid = "oid sha256:" + "a" * 64 + "\n"
+    origin.write("guide.txt", header + "An ordinary example.\n")
+    origin.commit()
+    origin.branch()
+    files = {
+        "guide.txt": header + "More ordinary text.\n",
+        "prefix.txt": f"version {version}0\n" + oid + "size 9\n",
+        "missing.txt": header + oid,
+        "bad-id.txt": header + oid.replace("aaa", "XYZ", 1) + "size 1\n",
+        "negative.txt": header + oid + "size -1\n",
+        "overflow.txt": header + oid + "size 9223372036854775808\n",
+        "duplicate.txt": header + oid * 2 + "size 1\n",
+        "extension.txt": header + ("ext-0-foo sha256:" + "c" * 64 + "\n") * 2 + oid + "size 1\n",
+        "trailing.txt": header + oid + "size 1\nThis is an example.\n",
+    }
+    for path, body in files.items():
+        origin.write(path, body)
+    head = origin.commit()
+    pr = origin.pull()
+    if provider == "gitlab":
+        git(origin.root, "update-ref", "refs/merge-requests/7/head", head)
+        pr.provider = provider
+    copy = fetch(origin, pr)
+    assert not copy.skipped
+    assert copy.before_text("guide.txt") == header + "An ordinary example.\n"
+    for path, body in files.items():
+        assert copy.after_text(path) == body
+        assert (copy.root / path).is_file()
+        assert copy.versions[path] in copy.proof_lines
+    if provider == "gitlab":
+        assert not pr.partial_stats
+        assert pr.additions == sum(body.count("\n") for body in files.values()) - 1
+        assert pr.deletions == 1
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "", "\n\n", "\r\n\r\n"])
+def test_extended_lfs_pointer_stays_out_of_review_evidence(origin, fetch, ending):
+    origin.branch()
+    pointer = (
+        "version https://git-lfs.github.com/spec/v1\next-0-foo sha256:"
+        + "a" * 64
+        + "\noid sha256:"
+        + "b" * 64
+        + "\nsize 123"
+    )
+    if ending:
+        pointer = pointer.replace("\n", "\r\n" if ending.startswith("\r") else "\n") + ending
+    origin.write("model.txt", pointer)
+    origin.commit()
+    copy = fetch(origin)
+    assert copy.skipped == [{"path": "model.txt", "why": "kept in Git LFS"}]
+    assert not (copy.root / "model.txt").exists()
+    assert copy.after_text("model.txt") is None
+    assert copy.versions["model.txt"] not in copy.proof_lines
+
+
+def test_lfs_trailing_whitespace_keeps_size_and_structure_checks():
+    pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:" + b"a" * 64 + b"\nsize 8\n"
+    assert snapshots._lfs_pointer(pointer.ljust(1023, b"\n"))
+    assert not snapshots._lfs_pointer(pointer.ljust(1024, b"\n"))
+    assert not snapshots._lfs_pointer(pointer + b"\nexample\n\n")
+    assert not snapshots._lfs_pointer(pointer.replace(b"size 8", b"size -8") + b"\n")
+
+
 def test_the_copy_notifies_nobody_and_loads_nothing():
     body = "```\ncode @team\n```\nAsk @octocat or @org/team. ![x](http://e/p) <img src=http://e/p>"
     f = _f(ticked=True, body=body, suggestion="Use `@cached` here.")
@@ -1749,3 +1824,213 @@ def test_pr_verified_span_can_support_a_claim_on_its_last_line():
     (item,) = merge([[proof], [claim]])
     assert item.verified and item.severity == "critical"
     assert (item.line, item.end_line, item.evidence) == (1, 2, "first\nsecond")
+
+
+@pytest.mark.asyncio
+async def test_security_recovers_without_losing_supported_claims(changed, fetch):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    model = _model(json.dumps({"findings": [FOUND]}), "{broken private", _reply())
+    groups = await work.secure(model)
+    assert work.review.security["reviewed"] and work.review.security["fresh_retries"] == 1
+    assert groups[-1][0].quote == Quote.FOUND
+    assert "broken private" not in work.review.to_json()
+    assert "malformed JSON" in report._security(work.review)
+    assert "1 fresh retry" in report._security(work.review)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["error", "length"])
+async def test_security_transport_errors_never_split_or_save_raw_text(changed, fetch, finish):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    model = _model(StreamChunk(delta_content="private text", finish_reason=finish))
+    await work.secure(model)
+    record = work.review.security
+    assert record["reply_issue"] == ("provider" if finish == "error" else "incomplete")
+    assert "private text" not in work.review.to_json()
+    assert len(model.provider.requests) == 1 and not work.review.has_security_record()
+
+
+def test_security_review_groups_wording_variants_only_with_identical_verified_quotes():
+    def claim(title, severity, line, quote):
+        return PrFinding(
+            "",
+            severity,
+            "app.py",
+            line,
+            title,
+            category="security",
+            source="security",
+            evidence="db_user = admin",
+            quote=quote,
+        )
+
+    first = "Application connects to PostgreSQL as the bootstrap superuser"
+    second = "The application connects using the PostgreSQL bootstrap superuser"
+    for line, quote, count in [(5, Quote.FOUND, 1), (8, Quote.FOUND, 2), (5, Quote.NONE, 2)]:
+        merged = merge(
+            [[claim(first, "medium", 5, Quote.FOUND), claim(second, "high", line, quote)]]
+        )
+        assert len(merged) == count and merged[0].severity == "high"
+
+
+@pytest.mark.asyncio
+async def test_unreadable_pr_verdict_offers_review_again(changed, fetch):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    await work.secure(_model(*["not a verdict"] * 10))
+    saved = PrReview.from_json(work.review.to_json())
+    assert saved.security["verdict_gap"] and not saved.has_security_record()
+    text = report._security(saved)
+    assert "Review again" in text and "Continue security review" not in text
+    assert "Start audit" not in text
+
+
+@pytest.mark.asyncio
+async def test_trailing_comment_preserves_supported_claims_without_credit(changed, fetch):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    bad = (
+        json.dumps(
+            {
+                "verdict": "changes_requested",
+                "findings": [FOUND, dict(FOUND, title="Unsupported", evidence="never in snapshot")],
+            }
+        )
+        + "\nPlease check before merging."
+    )
+    stopped = _model(
+        bad, StreamChunk(delta_content="limit", finish_reason="error", error_kind="rate_limit")
+    )
+    await work.secure(stopped)
+    assert not work.review.has_security_record()
+    assert work.review.security["batches_done"] == 0
+    assert len(work.review.security["retained"]) == 1
+    assert "Please check before merging" not in work.review.to_json()
+    work.review = PrReview.from_json(work.review.to_json())
+    groups = await work.secure(_model(_reply()))
+    assert [item.title for item in groups[-1]] == [FOUND["title"]]
+    assert groups[-1][0].verified
+
+
+@pytest.mark.asyncio
+async def test_ordinary_pr_evidence_correction_keeps_distinct_claim_on_same_line(changed, fetch):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    other = dict(FOUND, title="Different concern")
+    found = await work.read(_model(_reply(FOUND, dict(other, evidence="")), _reply(other)))
+    assert {item.title for item in found} == {FOUND["title"], other["title"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_keys", [True, False])
+@pytest.mark.parametrize("approve_first", [True, False])
+async def test_conflicting_security_verdicts_preserve_quotes_until_clarified(
+    changed, fetch, approve_first, duplicate_keys
+):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    answers = [_reply(), _reply(FOUND)]
+    conflict = "\n".join(answers if approve_first else answers[::-1])
+    if duplicate_keys:
+        conflict = conflict.replace("}\n{", ",")
+    model = _model(conflict, _reply())
+    groups = await work.secure(model)
+    assert len(model.provider.requests) == 2
+    assert "Reconcile" in model.provider.requests[1]["messages"][-1]["content"]
+    assert [f.title for f in groups[-1]] == [FOUND["title"]]
+    assert groups[-1][0].verified and work.review.security["reviewed"]
+    assert "multiple security verdicts" in report._security(work.review)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_keys", [True, False])
+async def test_repeated_conflicts_never_earn_coverage_and_resume_with_all_claims(
+    changed, fetch, duplicate_keys
+):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    other = dict(FOUND, title="Separate issue", line=1, evidence="def pay(order):")
+    conflict = _reply(FOUND) + "\n" + _reply(other) + "\n" + _reply()
+    if duplicate_keys:
+        conflict = conflict.replace("}\n{", ",")
+    await work.secure(_model(*[conflict] * 10))
+    work.review = PrReview.from_json(work.review.to_json())
+    saved = work.review.security
+    assert saved["verdict_gap"] and saved["batches_done"] == 0 and not saved["receipts"]
+    assert not work.review.has_security_record() and len(saved["retained"]) == 2
+    groups = await work.secure(_model(*[_reply()] * 4))
+    assert {f.title for f in groups[-1]} == {FOUND["title"], other["title"]}
+
+
+@pytest.mark.asyncio
+async def test_conflict_during_evidence_correction_cannot_fall_back_to_original(changed, fetch):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    conflict = _reply(FOUND) + "\n" + _reply()
+    model = _model(
+        _reply(dict(FOUND, evidence="")),
+        conflict,
+        StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit"),
+    )
+    await work.secure(model)
+    assert len(model.provider.requests) == 3
+    record = work.review.security
+    assert record["batches_done"] == 0 and not work.review.has_security_record()
+    assert len(record["retained"]) == 1
+    work.review = PrReview.from_json(work.review.to_json())
+    groups = await work.secure(_model(_reply()))
+    assert groups[-1][0].title == FOUND["title"] and groups[-1][0].verified
+
+
+@pytest.mark.asyncio
+async def test_duplicate_field_in_claim_keeps_only_unambiguous_siblings(changed, fetch):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    other = dict(FOUND, title="Ambiguous claim")
+    reply = _reply(FOUND, other).replace(
+        '"Ambiguous claim"', '"Ambiguous claim", "title":"Last title"'
+    )
+    model = _model(reply, _reply())
+    groups = await work.secure(model)
+    assert len(model.provider.requests) == 2
+    assert [f.title for f in groups[-1]] == [FOUND["title"]]
+    assert work.review.security["reply_issue"] == "multiple"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"checks":[{"id":"F1","verdict":"rejected","verdict":"confirmed"}]}',
+        '{"checks":[{"id":"F2","id":"F1","verdict":"confirmed"}]}',
+        '{"checks":[],"checks":[{"id":"F1","verdict":"confirmed"}]}',
+        r'{"checks":[{"id":"F1","verdict":"confirmed","\u0076erdict":"rejected"}]}',
+    ],
+)
+def test_duplicate_challenge_keys_require_clarification(reply):
+    assert parse_challenge(reply) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrected", [True, False])
+async def test_challenger_cannot_auto_select_from_duplicate_keys(changed, fetch, corrected):
+    work = _work(fetch(changed), changed.pull())
+    work.review.findings = merge([await work.read(_model(_reply(FOUND)))])
+    bad = '{"checks":[{"id":"F1","verdict":"rejected","verdict":"confirmed"}]}'
+    second = _model(bad, _checks({"id": "F1", "verdict": "uncertain"}) if corrected else bad)
+    await work.challenge(second)
+    work.review.tick_defaults()
+    (item,) = work.review.findings
+    assert len(second.provider.requests) == 2
+    assert not item.ticked and not item.confirmed
+    assert item.verdict == ("uncertain" if corrected else "")
+    assert bool(work.review.challenge_error) != corrected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrected", [True, False])
+async def test_ordinary_pr_duplicate_keys_cannot_grant_coverage(changed, fetch, corrected):
+    work = _work(fetch(changed), changed.pull())
+    conflict = _reply(FOUND)[:-1] + ',"verdict":"approve","findings":[]}'
+    model = _model(conflict, _reply(FOUND) if corrected else conflict)
+    if corrected:
+        findings = await work.read(model)
+        assert [f.title for f in findings] == [FOUND["title"]]
+        assert work.review.has_coverage_record()
+    else:
+        with pytest.raises(ReviewStopped):
+            await work.read(model)
+        assert not work.review.has_coverage_record()
+    assert len(model.provider.requests) == 2
