@@ -29,6 +29,30 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.61" date="2026-12-27">
+      <description>
+        <p>Long test and build logs no longer hide the result. The loop
+        reads test counts, failures and empty suites from the complete
+        output before shortening it for display, and removes private
+        keys before the cut. The shortened log keeps its beginning and
+        its final complete lines.</p>
+        <p>The loop report has a retry history. A check that failed and
+        then passed on unchanged files is flagged as possibly flaky, and
+        one that passed after edits says so. Repeated runs of the same
+        regression suite share one count in the evidence table.</p>
+        <p>Security review runs in bounded batches with checkpoints, and
+        build loops, audits and GitHub and GitLab PR reviews share it.
+        Every PR review depth runs the local secret scan.</p>
+        <p>On Review again, a second model's verdict is kept only for an
+        unchanged finding in unchanged code checked by the same model.
+        Otherwise the verdict is cleared and the finding is checked
+        again.</p>
+        <p>Laravel templates: APP_DEBUG and the APP_KEY=base64:change-me
+        placeholder validate locally. A template awaiting inspection
+        offers Recheck templates and shows the security steps as
+        pending.</p>
+      </description>
+    </release>
     <release version="0.18.60" date="2026-12-26">
       <description>
         <p>The loop understands tests run through Docker Compose. For a
