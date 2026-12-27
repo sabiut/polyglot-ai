@@ -226,8 +226,8 @@ def test_accepting_one_risk_covers_only_that_code_at_that_severity():
         return apply_security(state, [], _reply({**first, **other})), state
 
     assert after()[0] == ""
-    # Quoted with more of the line, or moved by an edit above it: the same.
-    assert after(evidence="+    cursor.execute(query)\n     return rows", line=9)[0] == ""
+    # No snapshot proves that this is the same occurrence.
+    assert after(evidence="+    cursor.execute(query)\n     return rows", line=9)[0] == "fix"
     for other in (
         {"evidence": "cursor.execute(raw)", "line": 90},
         {"line": 90},
@@ -304,3 +304,134 @@ def test_an_unknown_setting_is_automatic_and_an_old_loop_loads():
     del data["security"], data["config"]["security"]
     loaded = LoopState.from_json(__import__("json").dumps(data))
     assert loaded.security == {} and security.section(loaded) == ""
+
+
+@pytest.mark.parametrize("fold", ["review", "security"])
+def test_accepted_risk_preserves_repository_path_case(fold):
+    state = _state()
+    first = _hole(
+        file="src/App.py", line=1, end_line=1, side="after", evidence="check_order(order)"
+    )
+    apply_security(state, [], _reply(first))
+    accept_risks(state, ["F1"], "local only")
+    assert apply_security(state, [], _reply(dict(first, file="./src/App.py"))) == ""
+    other = _reply(dict(first, file="src/app.py"))
+    if fold == "review":
+        apply_review(state, other, {"src/App.py", "src/app.py"})
+    else:
+        assert apply_security(state, [], other) == "fix"
+    assert state.ledger["F1"].status == "accepted"
+    assert [f.file for f in state.blocking()] == ["src/app.py"]
+
+
+@pytest.mark.parametrize("fold", ["review", "security"])
+@pytest.mark.parametrize("status", ["open", "parked"])
+def test_distinct_verified_site_survives_later_round(fold, status):
+    from polyglot_ai.core.review.loop import decide_after_review
+
+    state = _state(require_checks=False)
+    first = _hole(
+        category="security", line=1, end_line=1, side="after", evidence="check_order(order)"
+    )
+    apply_review(state, _reply(first), {"a.py"})
+    state.ledger["F1"].status = status
+    state.audit = status == "parked"
+    state.round = 2
+    other = dict(first, line=3, end_line=3, severity="critical", evidence="check_refund(refund)")
+    if fold == "review":
+        apply_review(state, _reply(other), {"a.py"})
+        assert decide_after_review(state) == ("fix", "findings")
+    else:
+        assert apply_security(state, [], _reply(other)) == "fix"
+    assert [(f.line, f.status, f.severity) for f in state.ledger.values()] == [
+        (1, status, "high"),
+        (3, "open", "critical"),
+    ]
+
+
+@pytest.mark.parametrize("fold", ["review", "security"])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("allow(user)", "disallow(user)"),
+        ('grant("a b")', 'grant("ab")'),
+        ("allow(user)", "allow(user) and allowed"),
+    ],
+)
+def test_consent_requires_unchanged_source_lines(fold, old, new):
+    state = _state()
+    first = _hole(category="security", line=1, end_line=1, side="after", evidence=old)
+    apply_security(state, [], _reply(first))
+    accept_risks(state, ["F1"], "exception")
+    state = LoopState.from_json(state.to_json())
+    state.round = 2
+    second = _reply(dict(first, evidence=new))
+    if fold == "review":
+        apply_review(state, second, {"a.py"})
+    else:
+        assert apply_security(state, [], second) == "fix"
+    assert [f.evidence for f in state.blocking()] == [new]
+
+
+def test_security_repeat_updates_severity():
+    state = _state()
+    apply_security(state, [], _reply(_hole()))
+    apply_security(state, [], _reply(_hole(severity="critical")))
+    assert [(f.id, f.severity) for f in state.blocking()] == [("F1", "critical")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [True, False])
+@pytest.mark.parametrize("audit", [True, False])
+async def test_only_proven_source_shift_preserves_consent(tmp_path, duplicate, audit):
+    from polyglot_ai.core.review.quotes import decision_moves
+    from polyglot_ai.core.review.loop import choose_findings
+
+    root = tmp_path / "project"
+    root.mkdir()
+    tracker = await ChangeTracker.open(root, tmp_path / ("a" * 32))
+    original = "cursor.execute(query)\nreturn rows\n"
+    path = root / "a.py"
+    path.write_text(original)
+    state = _state()
+    state.last_tree = await tracker.snapshot()
+    first = _hole(
+        category="security", line=1, end_line=1, side="after", evidence="cursor.execute(query)"
+    )
+    if audit:
+        state.audit = True
+        state.audit_tree = state.last_tree
+        apply_review(state, _reply(first), set())
+        choose_findings(state, [])
+    else:
+        apply_security(state, [], _reply(first))
+        accept_risks(state, ["F1"], "one exception")
+    state = LoopState.from_json(state.to_json())
+    path.write_text((original if duplicate else "# header\n# more\n") + original)
+    current = await tracker.snapshot()
+    moves = decision_moves(state, tracker, current)
+    assert moves == ({"F1": None} if duplicate else {"F1": 3})
+    state.round = 2
+    second = _reply(dict(first, line=3, end_line=3))
+    if audit:
+        apply_review(state, second, {"a.py"}, moves=moves)
+    else:
+        apply_security(state, [], second, moves=moves)
+    assert bool(state.blocking()) == duplicate
+
+
+def test_matching_suffix_in_another_function_does_not_prove_movement():
+    from types import SimpleNamespace
+    from polyglot_ai.core.review.quotes import decision_moves
+
+    state = _state()
+    apply_security(state, [], _reply(_hole(line=2, evidence="return allow(user)")))
+    accept_risks(state, ["F1"], "one exception")
+    snapshots = {
+        "t1": "def read(user):\n    return allow(user)\n",
+        "t2": "# permissions\ndef delete(user):\n    return allow(user)\n",
+        "t3": "# permissions\ndef read(user):\n    return allow(user)\n",
+    }
+    tracker = SimpleNamespace(snapshot_text=lambda tree: lambda path: snapshots[tree])
+    assert decision_moves(state, tracker, "t2") == {"F1": None}
+    assert decision_moves(state, tracker, "t3") == {"F1": 3}

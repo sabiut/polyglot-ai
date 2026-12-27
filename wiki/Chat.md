@@ -1215,6 +1215,18 @@ message back.
    look like tests by name or path. **Looked at** is the reviewer's own
    description. Neither guarantees that the reviewer covered the whole project.
 
+   With **Security check** enabled, the reviewer can take a second, read-only
+   look at the excerpts it inspected. **Automatic** selects security-related
+   excerpts and **Always** includes all inspected excerpts. Any findings join
+   your choices. Duplicate findings keep the highest severity and the
+   security classification, even when the ordinary audit reported them
+   first. Fixes receive their own security check after the build.
+
+   If the security pass stops, **Start audit** reopens the same inspected
+   files and resumes the remaining batches. The app keeps the earlier
+   findings. If the files have changed or can no longer be read, use
+   **Refresh audit** to review the current project.
+
 2. **Choose.** The app removes duplicate findings, puts the most severe
    first and keeps up to 6 for Quick, 12 for Standard or 20 for Deep.
    The report shows how many more were omitted. Findings at or above your
@@ -1280,7 +1292,43 @@ A problem goes back to the builder like any other finding, and the check runs ag
 
 If a problem is still there after the last round, or the two models call it settled and the check still finds it, the loop pauses for you. Only you can accept a risk, and you have to give a reason. Accepting one covers that code at that severity: the same kind of problem in another place, or a worse one, is asked about again. The reason is kept in the report and shown again before you commit. It isn't added to the pull request.
 
-The security reviewer needs its own copy of the relevant patches, even if the main reviewer already saw them. If any required patch is missing or incomplete after a retry, the review stays unfinished. When every changed file is binary or withheld, there is nothing to send: the check finishes, and the report says the security review was not run because no changed file was available as text. Click **Start security check** to retry that step without repeating the build. If the secret scan can't run, the loop pauses: choose **Scan again**, or **Continue without the scan**, which the report and the commit window then say. A loop started in an earlier version may not have what the scan needs, so only the second works there.
+The security reviewer gets its own copy of the relevant changes. Large changes are sent in batches. The report shows how many required files and batches are complete and lists outstanding paths. One large file can take several batches. A file counts as complete only when the reviewer has received all its parts and returned verdicts.
+
+If a batch is too large, the app retries it in smaller pieces. **Continue security review** resumes outstanding work after an interruption. The app checks that the files, reviewer and review settings still match. **Start security check** starts a fresh pass when there is no saved progress. Neither action requires repeating the build on unchanged files.
+
+If a review pauses, the report keeps local secret alerts and provisional findings visible. A delivered batch can still need evidence. The security reviewer must quote complete lines from the reviewed files. The app checks the redacted snapshots, including removed lines when reviewing a change. A matching quote confirms the code exists. You still need to assess the finding.
+
+**Continue security review** retries outstanding work. If one finding has a matching quote and another lacks evidence, the supported one stays open. A later approval alone cannot clear it. Resolving the issue, explicitly withdrawing it with a reason, or changing the reviewed snapshot can settle or invalidate it. The report records withdrawal reasons. For high and critical findings, a withdrawal also needs a different matching quote from the current code. A reply like `ok` leaves the finding open. Changing line endings or quoting just part of the same source range does not supply new evidence.
+
+The ordinary build reviewer and the security pass check security quotes against the reviewed files. The report uses the matching line range and marks evidence from before the change. If the ordinary reviewer quotes code that cannot be found, it can correct its answer before the builder receives instructions.
+
+If the reviewer approves while also reporting an unsupported high or critical security problem, the app asks for clarification. The reviewer must supply a verified quote for the same file and title at the original severity or higher. If it gave a line number, the new quote must cover that line. A lower severity or a quote from a different location leaves the question open. The reviewer can also explicitly withdraw the unsupported claim with an explanation. If it does neither, the loop pauses. Choose **Start review** to retry on the same files. The question survives a restart, and a later approval alone cannot clear it. The **Security clarifications** section of the saved report records the original concern, its identifier and severity, and either the verified location or the reason for withdrawal.
+
+When the same problem appears twice, the app keeps the highest severity, the security classification and the verified quote with its source location. During an audit, the app checks candidate quotations before merging them and checks the chosen evidence again before suggesting a fix. An ordinary review can supply missing evidence for an audit finding when the verified quote covers the original reported line in the same file. The app remembers that line through a restart and discards the rejected quote.
+
+File names are case-sensitive. Accepting a risk in `src/App.py` leaves a matching issue in `src/app.py` open. Across rounds, verified findings with the same title at separate locations or on different sides of a change stay separate. Leaving an audit finding out of the fix list does not dismiss a new finding elsewhere. Repeated findings keep their highest reported severity. The app checks parked findings again after combining the reports. For example, a finding that becomes a high-severity security issue can now block approval even if your general threshold is critical. If two audit quotes fail verification at different lines, both claims remain available for inspection.
+
+An accepted risk or a declined audit finding applies to the code you reviewed. A more severe finding, a changed quote or a second occurrence of the same code can require another decision. The app compares saved snapshots even when the line number stays the same. For example, if a new delete handler takes the place of a read handler, a decision about the read handler does not cover the delete handler. A simple line shift can keep your decision when the code matches uniquely. For Python, the app checks every function or class touched by the quote. If a quote begins with a comment and includes a function header on the next line, removing a login check inside that function requires a fresh decision, even when the quote itself stays unchanged. The app also checks preceding executable statements at module level. For example, removing a login check above an unchanged function can require a fresh decision about a line inside it. A comment above the function can move the quote without changing your decision. For other file formats, the app carries your decision forward only if the file at that path has unchanged contents and executable permissions. Even removing a blank line can change whether a shell script runs a login check. Changing a different file does not invalidate your decision. If the app cannot establish the match, it reviews the location separately.
+
+A repeated title or a partial quote alone cannot trigger **Going in circles**. For example, fixing a missing check in the order handler and then finding a missing check in the refund handler gives the builder a new issue to address. An ordinary finding can keep its ID if edits move the matching code a few lines. If a reviewer supplies both the exact quote from a fixed issue and a shorter or longer version, the exact match counts in either order. The report can show the shorter quote while the loop still recognises the confirmed recurrence. The returning finding must qualify for a fix on its own. If a related high-severity finding was open or parked, the combined finding can still need a fix. Its higher priority cannot make a low-severity or out-of-scope recurrence stop the loop. Reopening a fixed finding by ID follows the same stop rule when the original quote is still verified at its location. For an unverified finding, the reviewer must repeat the exact evidence. An ID alone cannot establish that a problem came back.
+
+The app checks older verified quotes against the current snapshot before combining findings. If a reviewer keeps a finding open or omits it, the finding can still block approval. The builder no longer receives the old quote as evidence if the code changed or the file could not be read. Reopening a fixed finding also triggers this check. The finding keeps its ID, and the builder receives the old quote only if it still matches. A new report can supply fresh evidence. The app keeps the original quote for a declined audit finding separately so it can recognise your choice after a restart.
+
+If two findings point to different lines and a third quote covers both, the loop keeps both locations. It uses the more specific quotes as evidence and merges the wider report with the first matching location. This also applies when the narrower reports are ordinary bugs and the wider one is a security concern. The app checks the competing quotes against the same snapshot, so their order does not change the number of findings. If a quote fails verification, the loop uses the reported line only to look for a matching finding after it has checked the other quotes. A rejected quote at another location stays separate.
+
+In an audit, the app ranks findings by severity after combining duplicates. If two distinct findings share a line, the more severe one still appears first. The checklist and the saved report use the same finding IDs.
+
+On a PR review or **Review again**, a verified quote covering lines 8–10 can support a matching report at line 10. A report at line 11 or without a line number stays separate and needs its own evidence.
+
+Switching reviewers on the same revision repeats the coverage check and keeps supported findings. Damaged saved progress is marked incomplete and requires a fresh check. If you switch from Deep to Standard, the paused report still counts the files required by the interrupted review, plus any newly required files. If the saved file list cannot be verified, the app includes all readable changes. Batch totals appear once the fresh check has a plan. If the app cannot restore a finding, resume the security check to review the files again. The app keeps the findings it can verify and starts coverage from the beginning. If that fresh check is interrupted, **Continue security review** resumes the new work. For example, if the first of two batches passed after recovery, only the second needs to run again on unchanged inputs.
+
+**Automatic** can also trigger on a manifest alone, including `go.work`, `Package.swift`, `pubspec.yaml`, `pnpm-workspace.yaml`, `Directory.Packages.props` and .NET project files.
+
+For supported lockfiles, the app adds a local dependency inventory to the review. When both snapshots are available it shows before and after counts, such as runtime and development packages in Composer or npm entries with install scripts. It also recognizes Python pylock variants, Swift Package.resolved and Go workspace checksums. Partial and unfamiliar lockfiles still receive diff review. This inventory does not check a live vulnerability database.
+
+When every targeted file is binary or withheld, the report explains why no text was available for model review. The local secret scan has a separate result. If it fails, choose **Scan again** or **Continue without the scan**. The report and commit window disclose a skipped scan.
+
+If checks run again after the reviewer has written the requirement notes, look for **Verification update** below those notes. It lists the passing check IDs for the current files while preserving the original assessment.
 
 With the check **Off**, a security problem the ordinary review finds is treated like any other finding, by what **Fix findings** is set to. A clean result means these checks found nothing, not that the code is secure. Vulnerable packages aren't looked up yet.
 
@@ -1635,7 +1683,11 @@ To use other models, change the two in the [loop's setup](#setting-it-up).
 | Security review | No | When the changes touch a known area | Always |
 | Second model | No | Medium findings and above | Every finding |
 
-New secrets are looked for at every depth.
+New secrets are looked for at every depth. Large GitHub and GitLab security reviews use the same batches as build loops. If a review is interrupted, choose **Review again**. The app repeats the local scan and reuses completed security batches only when the revision, reviewer, depth and review inputs still match. If a follow-up expands to cover the whole request, completed ranges stay credited and the reviewer receives the remaining files. A retry remembers smaller batch sizes even if the first request was interrupted before a verdict. Changing to Quick or Standard can skip a new model security pass. Previously verified findings on the same revision still appear in the review.
+
+If saved findings are damaged, use **Review again** at Deep depth to run a fresh security review. A shallower retry cannot reduce the list of files that must be rechecked. For example, if Deep covered application code and a package manifest, a Standard security pass must recheck both, even when only the manifest would normally trigger it. A scan alone cannot clear the warning. If the saved file list is missing or damaged, the app rechecks all readable changes.
+
+A pending secret scan or unverified security quote keeps the review incomplete. The report lists outstanding files and provisional findings. An unfinished pass cannot support approval. If a retry stops during the local scan, the report still counts saved findings as provisional while the app waits to recheck them.
 
 ### Reading the report
 
@@ -1651,6 +1703,8 @@ When the author has pushed changes, click **Review again** or type `/pr 142 agai
 
 - **What became of each finding.** *Still open*, *fixed* or *can't tell*. The author saying so isn't enough for *fixed*: the app must find the quoted code in a file that changed since, or see that the problem code is gone. The second model must agree too, except for a low finding whose code is gone (at Deep it always must). Quick has no second model, so there only a finding whose code is gone counts as fixed. Anything else is *can't tell* and stays in the report.
 - **Only what changed is read again.** Files that are the same as last time are skipped, if they were read then. Everything is read again when you choose a greater depth, or when nothing has changed.
+- **Switching the second model clears its earlier verdicts.** Your draft and selection preferences stay with the finding. The new model checks eligible findings at your selected depth, and the report credits only the model that checked them.
+- **Changes to a claim need a fresh check.** A different severity, category, description, impact, reproduction step or supporting quote clears the earlier second opinion. This includes a reviewer replacing a missing quote with evidence from the same file or a different file. The second model checks the updated finding when your review depth calls for it. Quick reviews leave it unchecked.
 - **Your choices are kept.** What you ticked, left out or reworded stays that way while the finding is open. Copied text says *still open*.
 
 `/pr 142` without `again` starts afresh. `/pr reviews` lists the ten pull requests you reviewed last, with a button that opens the latest review of each. Earlier ones are in the conversation list. Deleting a conversation deletes its review.

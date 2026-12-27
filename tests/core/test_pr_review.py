@@ -1457,11 +1457,12 @@ async def test_context_pr_security_requires_own_accepted_patch_pages(origin, fet
     await work.read(_model(_reply()))
     assert "upload.py" in work.review.coverage["sent"]
     calls = [("loop_changes", {"path": "upload.py", "offset": offset}) for offset in (0, 12000)]
-    model = _model(_reply(), *([calls] if read_patch else []), _reply())
-    model.budget = 1000
+    model = _model(_reply(), *([calls] if read_patch else []), *[_reply()] * 8)
+    model.budget = 4000
     await work.secure(model)
-    assert bool(work.review.security.get("reviewed")) == read_patch
-    assert bool(work.review.security.get("error")) != read_patch
+    record = work.review.security
+    assert record["reviewed"] and record["batches_done"] == record["batches_total"] > 1
+    assert work.review.has_security_record()
     assert "upload.py" in work.review.coverage["sent"]
 
 
@@ -1480,3 +1481,271 @@ async def test_a_deep_security_pass_with_no_readable_text_says_so(origin, fetch)
     record = work.review.security
     assert record["no_text"] is True and "error" not in record and "reviewed" not in record
     assert "no changed file was available as text" in report._security(work.review)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["same", "head", "model"])
+async def test_security_resume_requires_same_pr_snapshot(origin, fetch, change):
+    origin.branch()
+    origin.write("upload.py", "# first-batch\n" + "v=1\n" * 1600 + "# last-batch\n")
+    origin.commit()
+    work = _work(fetch(origin), origin.pull(), "deep")
+    model = _model(
+        _reply(dict(FOUND, file="upload.py", line=1, evidence="# first-batch")),
+        StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit"),
+    )
+    model.budget = 5000
+    await work.secure(model)
+    assert not work.review.has_security_record()
+    assert work.review.security["batches_done"] == 1
+    work.review = PrReview.from_json(work.review.to_json())
+    retry = _model(*[_reply()] * 6)
+    retry.budget = model.budget
+    if change == "head":
+        work.review.pr.head = "a" * 40
+    if change == "model":
+        retry.full_id = "p:new"
+    groups = await work.secure(retry)
+    # A new model must repeat coverage, but a supported finding on that
+    # same revision still needs an explicit decision.
+    if change in ("same", "model"):
+        assert groups[-1][0].quote == Quote.FOUND
+    else:
+        assert not groups[-1]
+    assert work.review.has_security_record()
+    assert ("first-batch" in str(retry.provider.requests[0]["messages"])) == (change != "same")
+    assert "last-batch" in str(retry.provider.requests[-1]["messages"])
+    work.review.security["outstanding"] = ["upload.py"]
+    assert not work.review.has_security_record()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quote", ["", "missing line"])
+async def test_unverified_security_quote_remains_outstanding(changed, fetch, quote):
+    from polyglot_ai.core.review.pr import report
+
+    work = _work(fetch(changed), changed.pull(), "deep")
+    bad = _reply(dict(FOUND, evidence=quote))
+    await work.secure(_model(bad, bad))
+    assert not work.review.has_security_record()
+    assert work.review.security["evidence_gap"] and work.review.security["batches_done"] == 0
+    text = report._security(work.review)
+    assert "unverified" in text and "security review done" not in text
+    groups = await work.secure(_model(_reply(FOUND)))
+    assert groups[-1][0].verified and work.review.has_security_record()
+
+
+def test_interrupted_pr_without_scan_cannot_report_clean():
+    from polyglot_ai.core.review.pr import report
+
+    review = _review(security={}, state=State.REVIEWING.value)
+    text = report._security(review)
+    assert "scan pending" in text and "no new secrets" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["", "does_not_exist()"])
+async def test_mixed_pr_security_preserves_verified_claim_across_restart(changed, fetch, invalid):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    mixed = _reply(FOUND, dict(FOUND, title="Missing evidence", evidence=invalid))
+    await work.secure(_model(mixed, mixed))
+    assert work.review.security["retained"] and not work.review.has_security_record()
+    work.review = PrReview.from_json(work.review.to_json())
+    groups = await work.secure(_model(_reply()))
+    assert work.review.has_security_record()
+    (item,) = groups[-1]
+    assert item.verified and item.title == FOUND["title"] and item.category == "security"
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["pending_findings", "pending_scan", "dependencies", "receipts", "splits", "areas", "retained"],
+)
+def test_malformed_review_progress_never_approves_or_breaks_report(key):
+    from polyglot_ai.core.review.pr import report
+
+    review = _review(
+        security=dict(
+            unscanned=[],
+            wanted=True,
+            reviewed=True,
+            batches_done=1,
+            batches_total=1,
+            required_files=1,
+            outstanding=[],
+            **{key: 1},
+        )
+    )
+    restored = PrReview.from_json(review.to_json())
+    assert not restored.has_security_record()
+    assert "invalid" in report.report(restored, "reader", "checker")
+    assert not restored.suggestion()[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", ["quick", "standard"])
+async def test_scan_only_retry_preserves_supported_finding(changed, fetch, depth):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    await work.read(_model(_reply()))
+    mixed = _reply(FOUND, dict(FOUND, title="Missing evidence", evidence="does_not_exist()"))
+    await work.secure(_model(mixed, mixed))
+    assert work.review.security["retained"]
+    work.review = PrReview.from_json(work.review.to_json())
+    work.review.depth = depth
+    work.secure_all = True
+    reader = _model()
+    groups = await work.secure(reader)
+    assert not reader.provider.requests
+    (item,) = groups[-1]
+    assert item.verified and item.title == FOUND["title"] and item.category == "security"
+    work.review.findings = [item]
+    work.review.state = State.READY.value
+    assert work.review.suggestion()[0] != "No problems found"
+    assert work.review.has_security_record()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_security_claim_cannot_be_skipped_by_quick_review(changed, fetch):
+    work = _work(fetch(changed), changed.pull(), "deep")
+    mixed = _reply(FOUND, dict(FOUND, title="Bad", evidence=""))
+    await work.secure(_model(mixed, mixed))
+    work.review.security["retained"].clear()
+    work.review.depth = "quick"
+    await work.secure(_model())
+    assert not work.review.has_security_record()
+    assert "Saved security findings" in report._security(work.review)
+    work.review.depth = "deep"
+    await work.secure(_model(_reply()))
+    assert work.review.has_security_record()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_local_scan_keeps_verified_claims(changed, fetch, monkeypatch):
+    import asyncio
+
+    work = _work(fetch(changed), changed.pull(), "deep")
+    mixed = _reply(FOUND, dict(FOUND, title="Missing", evidence=""))
+    await work.secure(_model(mixed, mixed))
+    saved = list(work.review.security["retained"])
+    assert saved
+
+    async def interrupt(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(type(work.snapshot.tracker), "new_secrets", interrupt)
+    with pytest.raises(asyncio.CancelledError):
+        await work.secure(_model())
+    restored = PrReview.from_json(work.review.to_json())
+    assert restored.security["retained"] == saved
+    assert not restored.has_security_record()
+    restored.state = State.STOPPED.value
+    text = report.report(restored, "reviewer", "challenger")
+    assert "1 provisional security finding" in text and "Findings | none" not in text
+    assert "Secret scan pending" in text and "awaiting revalidation" in text
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("severity", ["critical", "high", "low"])
+def test_reconcile_verified_security_proof_independently_of_severity(reverse, severity):
+    verified = _f(
+        source="security", category="security", evidence="checked source", end_line=2, side="before"
+    )
+    ordinary = _f(
+        severity, category="bug", quote=Quote.MISSING.value, evidence="invented source", raised=True
+    )
+    groups = [[verified], [ordinary]]
+    (item,) = merge(groups[::-1] if reverse else groups)
+    assert item.category == item.source == "security"
+    assert item.severity == ("critical" if severity == "critical" else "high")
+    assert item.verified and item.raised
+    assert (item.evidence, item.side, item.end_line) == ("checked source", "before", 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["finding", "manifest", "legacy"])
+async def test_security_recovery_cannot_shrink_deep_scope(origin, fetch, damage):
+    origin.branch()
+    origin.write("app.py", "def pay(order):\n    order.paid = True\n")
+    origin.write("requirements.txt", "django==5.1\n")
+    origin.commit()
+    work = _work(fetch(origin), origin.pull(), "deep")
+    await work.read(_model(_reply()))
+    mixed = _reply(FOUND, dict(FOUND, title="Missing", evidence=""))
+    await work.secure(_model(mixed, mixed))
+    saved = work.review.security
+    assert saved["required_paths"] == ["app.py", "requirements.txt"]
+    saved["retained"][0] = "{broken"
+    if damage == "manifest":
+        saved["required_paths"] = ["requirements.txt"]
+    elif damage == "legacy":
+        saved.pop("required_paths")
+        saved.pop("paths_digest")
+    work.review = PrReview.from_json(work.review.to_json())
+    work.review.depth = "standard"
+    await work.secure(_model())
+    assert work.review.security["recovery_required"] and not work.review.has_security_record()
+    work.review = PrReview.from_json(work.review.to_json())
+    paused = report._security(work.review)
+    assert paused.count("Saved security findings could not be verified") == 1
+    assert (
+        "0/2 required files" in paused
+        and "Outstanding patches · app.py, requirements.txt" in paused
+    )
+    assert "0/1 batches" not in paused
+    assert report._tally(work.review) != "none"
+    retry = _model(_reply(FOUND))
+    groups = await work.secure(retry)
+    prompt = str(retry.provider.requests[0]["messages"])
+    assert "order.paid = True" in prompt and "django==5.1" in prompt
+    assert work.review.has_security_record() and groups[-1][0].verified
+    assert "2/2 required files" in report._security(work.review)
+
+
+@pytest.mark.asyncio
+async def test_security_duplicates_in_nearby_functions_are_distinct(origin, fetch):
+    origin.branch()
+    origin.write(
+        "app.py",
+        "def pay(order):\n    order.paid = True\n\ndef refund(order):\n    order.refunded = True\n",
+    )
+    origin.commit()
+    work = _work(fetch(origin), origin.pull(), "deep")
+    claim = dict(FOUND, title="Missing ownership check")
+    ordinary = await work.read(
+        _model(_reply(dict(claim, category="security", line=5, evidence="order.refunded = True")))
+    )
+    groups = await work.secure(_model(_reply(claim)))
+    items = merge([*groups, ordinary])
+    assert {f.line for f in items} == {2, 5} and all(f.verified for f in items)
+
+
+@pytest.mark.parametrize("side,line,expected", [("before", 2, 2), ("after", 2, 1), ("after", 3, 2)])
+def test_verified_security_duplicates_require_same_revision_and_overlapping_range(
+    side, line, expected
+):
+    first = _f(source="security", category="security", end_line=2, evidence="first\nsecond")
+    second = _f(category="security", evidence="second", side=side)
+    second.line = line
+    assert len(merge([[first], [second]])) == expected
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("line", [None, 3, 10])
+def test_pr_missing_proof_cannot_borrow_a_different_site(reverse, line):
+    proof = _f("low", source="security", category="security", evidence="checked source", end_line=2)
+    claim = _f("critical", category="bug", evidence="missing()", quote=Quote.MISSING.value)
+    claim.line = line
+    groups = [[proof], [claim]]
+    merged = merge(groups[::-1] if reverse else groups)
+    assert merged == [claim, proof]
+    assert not claim.verified and proof.verified and proof.severity == "low"
+    assert _review(*merged).suggestion()[0] == "Comment"
+
+
+def test_pr_verified_span_can_support_a_claim_on_its_last_line():
+    proof = _f("low", source="security", category="security", evidence="first\nsecond", end_line=2)
+    claim = _f("critical", category="bug", quote=Quote.MISSING.value)
+    claim.line = 2
+    (item,) = merge([[proof], [claim]])
+    assert item.verified and item.severity == "critical"
+    assert (item.line, item.end_line, item.evidence) == (1, 2, "first\nsecond")

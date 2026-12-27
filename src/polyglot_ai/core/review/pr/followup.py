@@ -17,12 +17,12 @@ import copy
 import difflib
 import os
 
+from polyglot_ai.core.review.quotes import compatible_sites
 from polyglot_ai.core.review.loop import _code, _evidence, at_or_above, fingerprint, normal_path
 from polyglot_ai.core.review.models import Severity
 from polyglot_ai.core.review.pr.models import DEPTHS, PrFinding, PrReview, Quote, Verdict
 from polyglot_ai.core.review.pr.review import (
     _DATA_RULE,
-    _NEAR,
     _SHORT_QUOTE,
     Model,
     Reviewer,
@@ -35,6 +35,9 @@ from polyglot_ai.core.review.pr.review import (
     _same,
     approximate_span,
     check_quote,
+    confirmation_scope,
+    revalidate_confirmation,
+    reconcile_pr,
     locate,
     parse_challenge,
 )
@@ -94,6 +97,7 @@ class FollowUp:
     def __init__(self, earlier: PrReview, snapshot: Snapshot, review: PrReview) -> None:
         self.earlier, self.snapshot = earlier, snapshot
         now, then = snapshot.versions, earlier.versions
+        self.same_challenger = bool(review.challenger and review.challenger == earlier.challenger)
         self.now = revision(review)
         self.base = review.pr.merge_base
         self.renamed = {f.old_path: f.path for f in snapshot.changes.files if f.old_path}
@@ -129,7 +133,9 @@ class FollowUp:
         f.follow, f.follow_note = "unclear", ""
         # Left out by you, not by the rules: the next review doesn't tick it again.
         f.declined = f.declined or (old.ticks_itself and not old.ticked)
-        if f.verdict == Verdict.REJECTED and not self.changed:
+        if not self.same_challenger:
+            f.verdict, f.reason, f.counter_evidence = Verdict.UNCHECKED.value, "", ""
+        elif f.verdict == Verdict.REJECTED and not self.changed:
             f.follow = "kept"
         elif (
             f.verdict == Verdict.REJECTED  # what refuted it may be in another file
@@ -138,17 +144,24 @@ class FollowUp:
         ):
             f.verdict, f.reason, f.counter_evidence = Verdict.UNCHECKED.value, "", ""
         self._look_up(f)
+        if f.follow == "kept" and not f.verdict:
+            f.follow = "unclear"
         return f
 
-    def _look_up(self, f: PrFinding) -> None:
+    def _look_up(self, f: PrFinding, *, replacement=None) -> None:
         """Find its quote in the code as it is now. Your own text follows the line."""
+        previous = confirmation_scope(f)
         was, line = f.where, f.line
+        if replacement:
+            f.file, f.evidence, f.side = replacement
+            f.end_line = None
         check_quote(f, self.snapshot)
         if f.quote in (Quote.FOUND, Quote.MOVED):
             f.quote = Quote.FOUND.value  # it moved with the code, not by a model's mistake
             f.edited = f.edited.replace(f"`{was}`", f"`{f.where}`")
         else:
             f.line = line
+        revalidate_confirmation(f, previous)
 
     # ── What became of them ──
 
@@ -275,8 +288,7 @@ class FollowUp:
                 ).strip()
         elif item["verdict"] == "open":
             if quoted and not f.verified:
-                f.file, f.evidence, f.side = path, quote, "after"
-                self._look_up(f)
+                self._look_up(f, replacement=(path, quote, "after"))
             if f.verified:
                 f.follow = "open"
             else:
@@ -310,6 +322,15 @@ class FollowUp:
         """``found`` without what is already carried over."""
         fresh, used = [], []
         for f in found:
+            # Older records may provide just a line hint. Resolve the actual
+            # span before deciding whether nearby quotes are distinct sites.
+            if f.verified and f.source != "scan" and f.end_line is None:
+                check_quote(f, self.snapshot)
+                if not f.verified:
+                    # A title match cannot establish that missing code was
+                    # already covered by an earlier finding.
+                    fresh.append(f)
+                    continue
             twin = next((k for k in self.findings if k not in used and _said_before(k, f)), None)
             if twin is None:
                 if again := next((k for k in self.fixed if _said_before(k, f)), None):
@@ -319,16 +340,11 @@ class FollowUp:
                 fresh.append(f)
                 continue
             used.append(twin)
-            if not at_or_above(Severity(twin.severity), Severity(f.severity)):
-                # It has become worse, which the old words don't say.
-                twin.severity, twin.body, twin.impact = f.severity, f.body, f.impact
-                twin.reproduce, twin.suggestion, twin.test = f.reproduce, f.suggestion, f.test
+            reconcile_pr(twin, f, followup=True)
             if twin.follow in ("unclear", "kept") and f.verified:
                 # A rejection was about the code as it was then.
                 twin.verdict, twin.reason, twin.counter_evidence = "", "", ""
                 twin.follow, twin.follow_note = "open", "The reviewer found it again."
-                twin.evidence, twin.quote, twin.side = f.evidence, f.quote, f.side
-                twin.line, twin.end_line = f.line, f.end_line
         return fresh
 
     def scan(self, found: list[PrFinding], failed: bool, unscanned: list[str]) -> None:
@@ -375,12 +391,10 @@ def _said_before(old: PrFinding, new: PrFinding) -> bool:
     if old.file != new.file or "scan" in (old.source, new.source):
         return False
     one, two = sorted((old.evidence, new.evidence), key=len)
-    if old.verified and new.verified and one not in two:
+    if not compatible_sites(old, new) or (old.verified and new.verified and one not in two):
         return False  # both quotes are in the file, in two places
     if _same(old, new):
         return True
-    if old.line and new.line and abs(old.line - new.line) > _NEAR:
-        return False
     if fingerprint(old.file, old.title) == fingerprint(new.file, new.title):
         return True
     alike = difflib.SequenceMatcher(None, _code(old.title), _code(new.title)).ratio()

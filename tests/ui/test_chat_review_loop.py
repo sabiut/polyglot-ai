@@ -3931,22 +3931,34 @@ async def test_unsupported_critical_audit_finding_requires_opt_in(qtbot, project
 
 
 @pytest.mark.asyncio
-async def test_selected_scope_approval_retains_reviewer_verdict(qtbot, project):
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_selected_scope_approval_retains_reviewer_verdict(qtbot, project, replaced):
+    # The declined line stays at line 2. Only its surrounding context changes.
+    old = "def report():\n    log_event(payload)\n"
+    current = old.replace("report", "publish") if replaced else old
+    (project / "src/upload.py").write_text(old + "retries = 0\n", encoding="utf-8")
+    selected = dict(FINDING, line=3, evidence="retries = 0")
+    declined = dict(LOGS, line=2, evidence="log_event(payload)")
     builder = _Model(
-        "claude_oauth", [_write(1, "src/upload.py", "retries=1\n"), _say("STATUS: completed")]
+        "claude_oauth",
+        [_write(1, "src/upload.py", current + "retries = 1\n"), _say("STATUS: completed")],
     )
     reviewer = _Model(
         "openai_oauth",
         [
             _audit_read(),
-            _verdict(findings=[FINDING, LOGS]),
-            _verdict(findings=[LOGS], previous=[{"id": "F1", "status": "fixed"}]),
+            _verdict(findings=[selected, declined]),
+            _verdict(findings=[declined], previous=[{"id": "F1", "status": "fixed"}]),
         ],
     )
     panel = _panel(qtbot, project, builder, reviewer)
-    await _audit(panel)
+    await _audit(panel, max_rounds=1)
     _ticks(panel)["F2"].setChecked(False)
     state = LoopState.from_json((await _fix_selected(panel)).to_json())
+    if replaced:
+        assert state.stop == Stop.ROUND_CAP and not state.scoped_approval
+        assert [(f.id, f.line) for f in state.blocking()] == [("F3", 2)]
+        return
     assert state.stop == Stop.APPROVED and state.rounds[-1].verdict == "changes_requested"
     assert "still raises F2" in chat_review_loop.report(state, {})
     title, body, good = chat_review_loop.end_notification(state)
@@ -7053,7 +7065,15 @@ def test_failed_smoke_retry_keeps_history_without_reusing_failed_output():
 async def test_recheck_smoke_without_an_edit_before_template_question(qtbot, project, monkeypatch):
     command = "python3 scripts/smoke_test.py"
     outputs = iter(["failed assertion\n[exit code: 1]", "PASS runtime\nPASS functional"])
-    template = dict(FINDING, file=".env.example", title="Inspect template", category="security")
+    # The reviewer can cite the consuming code, never the private template.
+    (project / "settings.py").write_text('load_settings(".env.example")\n')
+    template = dict(
+        FINDING,
+        file="settings.py",
+        title="Inspect template",
+        category="security",
+        evidence='load_settings(".env.example")',
+    )
     smoke = dict(FINDING, file="scripts/smoke_test.py", title="Smoke failed")
     panel, _, reviewer = _checks_panel(
         qtbot,

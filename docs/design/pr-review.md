@@ -199,10 +199,11 @@ not a repository.
 
 ### Security check
 
-The loop's, unchanged in its rules: the app's own secret scan, then a
-security-only request when `areas()` finds something it knows. The request text
-needs a version for pull requests, because `loop_security.request` takes a
-`LoopState`.
+Every PR depth runs the local secret scan. Standard requests an independent
+security pass for recognized areas. Deep covers all reviewable text.
+GitHub and GitLab use the same batch engine as build loops and audits.
+PR prompts keep the isolated snapshot, untrusted-data boundaries and
+quote checks at the head and merge base.
 
 ### Evidence
 
@@ -228,8 +229,8 @@ not.
 It should be from another model family. The same family is allowed, with the
 warning the loop already gives.
 
-It gets the same snapshot and tools, and for each finding the claim, place and
-quote. It doesn't get the reviewer's severity, or which model made the claim, so
+It gets the same snapshot and tools, and for each finding the claim, location,
+reproduction steps, impact and quote. It doesn't get the reviewer's severity, or which model made the claim, so
 that it isn't led by either. It must look at the code before it answers, and
 replies with one of:
 
@@ -246,6 +247,27 @@ without an exact quote from the current head becomes **Uncertain**. A line that 
 The challenger may not add findings. That would need a challenge of its own, and
 the review would never end. If it fails or hits a limit, the review still
 finishes, and the findings say **Not checked by a second model**.
+
+On **Review again**, compare the current claim with the one the second
+model checked. A change in title, description, reproduction steps, impact,
+severity, category, source location or supporting evidence clears the old
+verdict, reason and counter-evidence. The usual depth rules determine
+whether the challenger runs again. Keep the user's draft and selection
+preferences separate from that verdict. An unchanged claim in unchanged
+code can retain its confirmation only when the saved and current challenger
+IDs match. A different or missing challenger ID clears confirmations,
+rejections, uncertainty and the associated explanations. Recheck eligible
+claims at the selected depth. The report must never credit the newly
+selected challenger with a previous model’s opinion.
+
+Use `confirmation_scope` and `revalidate_confirmation` when resolving
+saved quotes, replacing missing evidence during follow-up settlement,
+and merging claims. A replacement quote in another file needs a new
+opinion even if the earlier file was unchanged. An unverified quote
+becoming verified also changes the scope. The shared regression matrix
+in `tests/core/test_finding_decisions.py` checks both replacement paths
+and verifies that unchanged evidence avoids an extra model request when
+the same challenger remains selected.
 
 ### Which findings start ticked
 
@@ -297,7 +319,58 @@ The loop compares each original tool result with what reached the reviewer in an
 
 Audit coverage counts distinct current project files with at least one successfully delivered, nonempty read. A requested range can count, but the app must deliver that range intact.
 
-The security pass tracks its own deliveries. Automatic security checks require the reviewable patches that triggered them. **Always** in a loop and **Deep** in a PR review require all reviewable text patches in that pass. With tool rounds available, the app can ask once for missing patches and a fresh verdict. If evidence remains incomplete, the loop pauses or the PR report marks the security review incomplete. When every file the pass is for is binary, withheld or skipped, no request is sent: a retry could not deliver anything. The record carries `no_text`, the loop finishes the check with security status **Limited**, and both reports say that no changed file was available as text. The local secret scan has its own result.
+The security pass tracks its own deliveries. Automatic security checks require the reviewable patches that triggered them. **Always** in a loop and **Deep** in a PR review require all reviewable text patches in that pass. Tool calls can supply surrounding context. A security batch earns coverage only when its entire prompt reaches the model and it returns a usable verdict. When every target is binary, withheld or skipped, the report explains the limitation and the separate local secret scan retains its own result.
+
+### Shared security review engine
+
+`security_batches.prepare` builds a plan from the required redacted inputs.
+`run_batches` owns delivery, splitting, validation and checkpoints. Workflow
+adapters retain their own prompts, tools, cancellation and approval rules.
+
+The shared engine applies three checks in order.
+
+1. **Coverage.** Each required character range must reach an accepted request. Delivery of a batch that lacks a usable verdict is disclosed separately from completed coverage.
+2. **Evidence.** Check each redacted verdict before saving it and again on restore. The security pass checks each quote against complete source lines, even when the verdict says approve. Build reviews use the redacted before and after snapshots, including the old path of a rename. Audits use the inspected revision. PR reviews use the isolated head and merge base. The shared matcher accepts outer indentation and CRLF differences and requires a nearby line number for short quotes. Missing and approximate quotes leave the batch outstanding.
+3. **Completion.** Combine only validated findings. Require every batch to be complete, with no remaining paths, unresolved evidence or provisional alerts. The local scan and workflow-specific approval rules still apply. A finished security review may have open findings.
+
+- Build and fix loops review the cumulative changes. An objection that still lacks required evidence after clarification leaves its batch outstanding. The builder and approval workflow receive the combined findings only once the pass completes.
+- Audit first uses only intact, nonempty file excerpts delivered during the read-only audit as its batch inputs. Automatic selects relevant excerpts and Always selects all inspected excerpts. After an interruption the app restores the redacted ordinary verdict and reopens the original paths with the read-only tools. A digest binds those excerpts and the verdict to the original task, settings and snapshot. Changed or unavailable inputs require a fresh audit. These results join the list the user can choose from. They cannot certify subsequent changes or stand in for a secret scan.
+- PR review saves progress to the conversation. **Review again** repeats the local scan and can restore matching security batches independently of a finished ordinary review. Scope includes the host, repository, request number, head, merge base, snapshot pair, reviewer, depth and actual required patches. When retrying an incremental review requires full coverage, reconstruct the original ranges and their splits first, then pack the extra files separately. This keeps earlier receipts usable even when additional paths sort first. A missing scan record means pending. Restored findings go through the same quote checks as new findings.
+- Reports show local scan alerts and provisional findings while work is outstanding. Incomplete security evidence cannot authorize publication. Verification updates name passing checks separately when runtime health remains unconfirmed.
+
+#### Finding lifetime and restart behavior
+
+`SecurityClaims` owns findings and withdrawal decisions. The batch plan owns delivery receipts and split points. A verified security finding stays open on the same snapshot until a review explicitly resolves it or withdraws it with a reason. An empty approval cannot erase it. Verification confirms the quoted lines exist. The reviewer still has to assess the claim.
+
+- Save supported findings before asking for corrections. When only some quotes match, keep those findings independently of the unfinished batch. Store redacted fields, their checksums and snapshot identity. Recheck the quotes before reusing them. Retry the batch without granting it coverage in advance.
+- On retry, the reviewer sees stable S identifiers for retained findings. To withdraw one it returns its identifier, `withdrawn` status and a specific note in `previous`. A bare acknowledgement is insufficient. For high and critical findings require distinct evidence from the current revision in `file`, `line` and `evidence`. Compare quotations after normalizing CRLF and outer whitespace. Reject an identical quote, a range contained in the original current-file span or a quote available only in the earlier revision. Record the explanation in the report. Matching the quote does not prove the reasoning. The ordinary ledger and PR follow-up process continue to handle resolved findings after the pass.
+- Ordinary build reviews check security quotations before asking for a correction. Use the matched line range in the ledger and report, and mark evidence from the previous revision. An unsupported objection cannot become a builder instruction.
+- If an ordinary build approval includes an unsupported high or critical security claim, save a redacted question under a U identifier bound to the reviewed snapshot. Bind the identifier to a case-sensitive normalized path, Unicode-normalized title, original severity and reported line. A correction must quote the same location at equal or higher severity. An unspecified line allows a verified match in the same file under that title. The alternative is an explicit `previous` decision with the U identifier, `status: withdrawn` and a specific explanation. Preserve unresolved questions across retries and restarts. An empty approval cannot close one. Only a validated round can clear questions on unchanged files. U identifiers represent unsupported claims. Persist the identifier, redacted label and resolution in the clarification history when the review round is accepted. Previously saved IDs without location and severity data can still be addressed by explicit withdrawal. The stricter proof rule for verified findings still applies.
+- A different reviewer repeats coverage. Verified findings from the same snapshot still apply. A changed revision invalidates that checkpoint. Preserve split boundaries even when a provider stops before the first usable verdict. When a Quick or Standard follow-up skips the model security pass, recheck existing claims against the snapshot and include them in the PR findings. Do not credit a model pass that never ran.
+- Check the saved finding list as well as each individual finding. On damage keep recoverable findings, discard batch credit and require a fresh security pass. Keep the complete required path list and a snapshot-bound checksum independently of the first batch layout. Recovery uses the union of the original and newly required paths. If the list cannot be trusted, fall back to all readable changes. Unavailable required files prevent completion. A scan-only retry cannot clear the recovery warning. Mark the start of the fresh pass separately from its completion. If the pass stops again, allow matching receipts and splits from that fresh pass to resume. Keep approval blocked until the pass finishes.
+- While recovery is pending, show one recovery warning and mark findings as pending revalidation. Report the same set of outstanding files that a fresh retry would review, including when the depth changes. Discard old batch totals until the fresh plan exists.
+- Match ledger paths case-sensitively after normalization. Across rounds, an accepted risk or a parked audit decision applies only to the matching finding. A verified finding at another site gets its own ID. Keep an unsupported audit claim’s original line as a hint through revalidation and restart. Discard its rejected quote. A verified duplicate can supply proof only when the range includes the claimed line.
+- For changed Python files, compare the positions and syntax trees of every declaration that intersects the full quoted span, including decorators and guards. A quote starting with a comment can include a function header on a later line. Compare that function even when the quoted lines are unchanged. Include preceding executable module statements and surrounding control flow even for a quote inside a function or class. This catches removal of an earlier module-level guard. Ignore later unrelated module statements. Ignore comments and source coordinates in the tree comparison. A changed enclosing declaration or an ambiguous move prevents reuse of consent.
+- For other file formats, require the same file content fingerprint and executable bits at the same path in both saved snapshots. Compare these locally before reusing an accepted risk or declined audit choice. Redacted text may hide differences. Even a blank line can change shell continuation behavior. Missing or unreadable files cannot establish a match. Edits to other files leave the decision intact.
+- In build, audit and security rounds, resolve exact recurrences first. During a build, verify ordinary quotes that share a path and title fingerprint with a security report. Keep the existing file-wide validation in audits. Process competing line-specific claims before wider verified spans, breaking ties by location. An unverified claim can establish ordering without acquiring verified status. Only reorder overlapping spans, preserving audit priority at unrelated sites. Within each overlapping group, match rejected quotes last using their reported line hints. Carry the hint with the chosen evidence through audit reconciliation and restarts. A hint outside a verified span cannot acquire proof from that span. Keep the narrower proof when merging a wider duplicate. Use ledger insertion order for ties. After resolving audit duplicates, rank the remaining findings by severity and apply the depth limit. Preserve that order when assigning IDs and building the selection list. Two distinct multi-line quotes can overlap without describing the same issue.
+- Check fixed quotes against the new snapshot in case a reviewer reopens a finding by ID alone. Retain the prior source identity until reconciliation finishes. Record confirmation against the original finding ID when the snapshot confirms its quote or the reviewer repeats the exact finding. Apply the recurrence stop only if that finding still blocks approval. A narrower duplicate may supply the displayed quote without undoing the earlier confirmation. Carry the exact historical match through ordering. Classify the incoming report independently before merging any open, disputed or parked duplicate. Keep the recurrence decision separate from the combined priority. A merged finding may become actionable without triggering a recurrence stop. Only an independently eligible recurrence follows the surviving blocking ID. A status update with stale or missing proof does not establish recurrence. Preserve closed records as history. On reopening, clear the closure round and keep only matching or freshly supplied proof. After matching, expire any remaining stale quotes on open, disputed and parked findings, including when the reviewer only updates a status. Keep the finding and its priority. Store a declined audit’s original after-side quote separately for decision matching against the audit snapshot. Never use this historical field for current evidence or builder instructions.
+- Check `quotes.compatible_sites` before matching a PR finding by title or similar text, both on first review and on **Review again**. When only one quote is verified, its range must include the other report’s line. A missing line or a nearby line outside the range leaves the unverified report separate. The rule applies in either input order, before combining severity, confirmation or evidence.
+- Use `quotes.reconcile` after matching duplicates in the build ledger, audit, PR review and follow-up. Verified ranges must overlap on the same revision before they can be merged. Title similarity and line proximity alone are insufficient. A follow-up rechecks a legacy line hint against the snapshot when the matched range is missing. If the quote cannot be found, keep it separate for inspection. In audits, verify ordinary quotations that could supply evidence for a security finding before ranking them. Preserve the highest severity and security classification independently of the evidence choice. Keep the verified quote, revision and line range together. PR findings also retain the corresponding verification status and source. Recheck merged audit evidence against the snapshot before applying severity or depth limits.
+- If a PR retry stops before rebuilding previews, derive the provisional count from retained claims without exposing raw saved records. The local scan stays pending.
+- Validate saved progress before rendering or using it for approval. When its structure is invalid, show an incomplete security check and require a new pass. Older records without batching retain their existing completion rules.
+
+Use one coverage rule for all project types. Identify the required text patches, divide them into ranges, and require a delivered request with a readable verdict for every range. The ordinary review cannot supply coverage for this pass. A local dependency inventory helps the reviewer interpret a diff. It earns no coverage on its own.
+
+- Pack smaller changes together. Split large diffs at a line boundary where possible and label each range with its file and character positions. A single long line can span several requests.
+- Check that the accepted prompt still contains the complete batch. On a context rejection or lost delivery, split only the outstanding batch. Stop at the minimum size and report the outstanding paths if it still cannot be delivered. A provider limit pauses the loop without losing completed work.
+- Save completed batch identities and redacted findings. Reconstruct the plan from the current patches on resume. Reuse only a matching consecutive prefix for the same base, snapshot, reviewer, review settings and user instructions. Recheck the snapshot between batches and before approval. Keep findings from earlier batches even if later batches approve.
+- Report security coverage separately from ordinary patch coverage. Record passing checks run after the most recent review alongside the original requirement notes. A later verification result cannot replace reviewer approval.
+
+The dependency registry in `security_batches.is_dependency` selects manifests as well as lockfiles. A change to a Go workspace, Swift package, Dart pubspec, pnpm workspace, .NET project or central package file can trigger automatic review without an accompanying lockfile change. Inventory support is optional.
+
+Dependency inventory uses complete redacted snapshots where available and summarizes the before and after counts for modified lockfiles. Readers cover Composer, npm, Pipenv, Poetry, uv, PDM, Cargo, Python pylock variants, Swift Package.resolved and Go checksum files. No package names or sources are stored in the inventory. The raw redacted changes remain required.
+
+For a new framework, add a format reader only when it provides useful structured facts. Unrecognized lockfile formats and partial changes still go through full diff review. Test the same coverage, interruption, changed-input and approval rules with a recognized layout and an unfamiliar one. The shared regression cases live in `tests/core/test_security_batches.py` and `tests/ui/test_chat_loop_security.py`.
 
 ### Local verification in a build or fix loop
 
@@ -675,7 +748,7 @@ calls, reviewer and quote check, security check, challenger, then the report.
 - **A new finding is taken as an old one** only with a like title in the same
   place, and once. The same line alone isn't enough, nor is the same title about
   other code.
-- A security review that didn't finish last time covers everything this time.
+- An incomplete security pass requires the full applicable scope on the next review. Only verified batches with matching inputs may carry over.
 
 ## 14. Tests
 

@@ -172,9 +172,11 @@ def test_a_finding_said_again_is_not_counted_twice():
     assert list(state.ledger) == ["F1"]
 
 
-def test_fingerprints_ignore_case_order_and_punctuation():
-    assert fingerprint("a.py", "Retries never stop") == fingerprint("A.PY", "stop, never retries!")
-    assert fingerprint("a.py", "Retries never stop") != fingerprint("b.py", "Retries never stop")
+def test_fingerprints_preserve_path_case_but_normalize_title_case_order_and_punctuation():
+    original = fingerprint("a.py", "Retries never stop")
+    assert original == fingerprint("./a.py", "stop, never retries!")
+    assert original != fingerprint("A.PY", "Retries never stop")
+    assert original != fingerprint("b.py", "Retries never stop")
 
 
 def test_the_reviewer_confirms_fixes_and_may_withdraw():
@@ -1855,3 +1857,71 @@ def test_context_resume_page_offsets_survive_restore_and_are_validated():
     state.review_offsets = {"p": -10}
     with pytest.raises(ValueError):
         LoopState.from_json(state.to_json())
+
+
+@pytest.mark.parametrize("line", [13, 81])
+@pytest.mark.parametrize("evidence", ["while True:", ""])
+def test_declined_audit_does_not_hide_new_ordinary_bug(line, evidence):
+    state = _audited(
+        dict(_finding(), evidence=evidence), _finding(title="Other"), require_checks=False
+    )
+    other = next(f.id for f in state.ledger.values() if f.title == "Other")
+    choose_findings(state, [other])
+    state = LoopState.from_json(state.to_json())
+    outcome = _review(
+        state,
+        findings=[dict(_finding("critical", line=line), evidence="while refund.pending:")],
+        previous=[{"id": other, "status": "fixed"}],
+    )
+    assert outcome == ("fix", "findings")
+    assert [(f.id, f.line, f.severity) for f in state.blocking()] == [("F3", line, "critical")]
+    assert [f.line for f in state.ledger.values() if f.status == "parked"] == [12]
+
+
+def test_moved_ordinary_finding_with_matching_code_keeps_its_identity():
+    state = _state()
+    _review(state, findings=[_finding()])
+    _review(state, findings=[_finding(line=18)])
+    assert list(state.ledger) == ["F1"]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_same_title_elsewhere_is_not_a_reopened_fix(verified):
+    state = _state(max_rounds=5)
+    first = _finding()
+    if verified:
+        first.update(category="security", side="after", end_line=12)
+    _review(state, findings=[first])
+    state = LoopState.from_json(state.to_json())
+    second = dict(first, line=81, end_line=81, evidence="while refund.pending:")
+    assert _review(state, findings=[second], previous=[{"id": "F1", "status": "fixed"}]) == (
+        "fix",
+        "findings",
+    )
+    assert not state.reopened
+    assert state.ledger["F1"].status == "fixed"
+    assert state.ledger["F2"].line == 81
+    state = LoopState.from_json(state.to_json())
+    assert _review(state, findings=[first])[0] == "done"
+    assert state.reopened
+
+
+@pytest.mark.parametrize(("line", "severity"), [(26, "high"), (12, "critical"), (26, "critical")])
+def test_audit_choice_does_not_cover_another_site_or_worse_risk(line, severity):
+    state = _audited(_finding(), _finding(title="Other"), require_checks=False)
+    choose_findings(state, ["F2"])
+    outcome = _review(
+        state, findings=[_finding(severity, line=line)], previous=[{"id": "F2", "status": "fixed"}]
+    )
+    assert outcome == ("fix", "findings")
+    assert [(f.line, f.severity) for f in state.blocking()] == [(line, severity)]
+
+
+def test_chosen_ordinary_finding_keeps_highest_severity_and_handoff():
+    state = _audited(_finding("low"), max_rounds=5)
+    choose_findings(state, ["F1"])
+    _review(state, findings=[dict(_finding("critical"), body="New impact", suggestion="Fix now")])
+    _review(state, findings=[_finding("low")])
+    (item,) = state.blocking()
+    assert item.id == "F1" and item.chosen and item.severity == "critical"
+    assert item.body == "New impact" and item.suggestion == "Fix now"

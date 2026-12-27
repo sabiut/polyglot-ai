@@ -23,6 +23,7 @@ from pathlib import Path
 
 from polyglot_ai.core.ai import tool_results
 from polyglot_ai.core.review import loop_security as security
+from ..quotes import compatible_sites, normalized, reconcile, locate, _SHORT_QUOTE, _NEAR
 from polyglot_ai.core.review.loop import (
     DEPTH_TOOL_ROUNDS,
     LIMIT_KINDS,
@@ -49,9 +50,7 @@ from polyglot_ai.core.review.models import Severity
 from polyglot_ai.core.review.pr.models import PrFinding, PrReview, PullRequest, Quote, Verdict
 from polyglot_ai.core.review.pr.snapshot import Snapshot
 
-#: A short quote is found all over a file, so it only counts near its line.
-_SHORT_QUOTE = 12
-_NEAR = 15
+
 _MAX_BODY = 6_000
 _MAX_DISCUSSION = 24_000
 _OTHERWISE = "A finding without evidence is marked as such and is not suggested to the owner."
@@ -268,7 +267,12 @@ def _claim(f: PrFinding) -> str:
     lines = [f"{f.id}: {f.title}", f"Where: {f.where}"]
     lines += [
         f"{label}: {text}"
-        for label, text in (("Claim", f.body), ("When", f.reproduce), ("Quote", f.evidence))
+        for label, text in (
+            ("Claim", f.body),
+            ("When", f.reproduce),
+            ("Impact", f.impact),
+            ("Quote", f.evidence),
+        )
         if text
     ]
     return "\n".join(lines)
@@ -366,31 +370,6 @@ def approximate_span(quote: str, text: str, line: int | None) -> tuple[int, int]
     return best
 
 
-def locate(quote: str, text: str, line: int | None) -> tuple[int, int] | None:
-    """Match complete source lines, tolerating only outer indentation and CRLF."""
-    quote = quote.replace("\r\n", "\n").strip()
-    if not quote:
-        return None
-    rows = text.replace("\r\n", "\n").split("\n")
-    parts = quote.split("\n")
-    nearest = None
-    for index, row in enumerate(rows):
-        if row.strip() != parts[0].strip():
-            continue
-        if len(parts) > 1 and "\n".join(rows[index : index + len(parts)]).strip() != quote:
-            continue
-        number = index + 1
-        if nearest is None or (line and abs(number - line) < abs(nearest - line)):
-            nearest = number
-        if not line or number >= line:
-            break
-    if nearest is None or (
-        len(_code(quote)) < _SHORT_QUOTE and not (line and abs(nearest - line) <= _NEAR)
-    ):
-        return None
-    return nearest, nearest + len(parts) - 1
-
-
 def check_quote(finding: PrFinding, snapshot: Snapshot) -> None:
     """Find the finding's quote in the code, and put its line right."""
     if finding.source == "scan":
@@ -452,6 +431,8 @@ def _same(a: PrFinding, b: PrFinding) -> bool:
     """Said by both the review and the security check, or twice in one reply."""
     if a.file != b.file or "scan" in (a.source, b.source):
         return False
+    if not compatible_sites(a, b):
+        return False
     if a.source == b.source:
         # One model naming a problem in two places means two problems.
         return (a.line, _code(a.title), a.evidence) == (
@@ -459,13 +440,55 @@ def _same(a: PrFinding, b: PrFinding) -> bool:
             _code(b.title),
             b.evidence,
         )
-    if a.line and b.line and abs(a.line - b.line) > _NEAR:
-        return False
     if fingerprint(a.file, a.title) == fingerprint(b.file, b.title):
         return True
     one, two = sorted((a.evidence, b.evidence), key=len)
     both = security.CATEGORY in a.category and security.CATEGORY in b.category
     return both and len(one) >= _SHORT_QUOTE and one in two
+
+
+def confirmation_scope(item):
+    """Inputs an independent verdict belongs to, excluding the user's draft and ticks."""
+    return (
+        item.file,
+        item.side,
+        item.line,
+        item.end_line or item.line,
+        item.verified,
+        item.title,
+        item.body,
+        item.impact,
+        item.reproduce,
+        item.category,
+        item.severity,
+        normalized(item.evidence),
+    )
+
+
+def revalidate_confirmation(item, previous, incoming=None):
+    """A changed claim must go through the challenger again at the applicable depth."""
+    if previous != confirmation_scope(item) or (
+        incoming is not None and previous != confirmation_scope(incoming)
+    ):
+        item.verdict, item.reason, item.counter_evidence = "", "", ""
+
+
+def reconcile_pr(kept, other, *, followup=False):
+    """Keep a previous verdict only while its claim and supporting proof are unchanged."""
+    previous = confirmation_scope(kept)
+    kept.raised |= other.raised
+    if followup:
+        for name in ("title", "body", "impact", "reproduce", "suggestion", "test"):
+            if value := getattr(other, name):
+                setattr(kept, name, value)
+        if other.category != "other" and kept.category != security.CATEGORY:
+            kept.category = other.category
+    incoming = reconcile(kept, other)
+    if incoming or (followup and other.verified and kept.source == other.source):
+        kept.evidence, kept.side = other.evidence, other.side
+        kept.line, kept.end_line = other.line, other.end_line
+        kept.quote, kept.source = other.quote, other.source
+    revalidate_confirmation(kept, previous, other if followup else None)
 
 
 def merge(groups: list[list[PrFinding]]) -> list[PrFinding]:
@@ -476,10 +499,10 @@ def merge(groups: list[list[PrFinding]]) -> list[PrFinding]:
         if twin is None:
             kept.append(finding)
         elif at_or_above(Severity(finding.severity), Severity(twin.severity)):
-            finding.raised = finding.raised or twin.raised
+            reconcile_pr(finding, twin)
             kept[kept.index(twin)] = finding
         else:
-            twin.raised = finding.raised or twin.raised
+            reconcile_pr(twin, finding)
     kept.sort(key=lambda f: list(Severity).index(Severity(f.severity)))
     for number, finding in enumerate(kept, 1):
         finding.id = f"F{number}"
@@ -599,6 +622,7 @@ class Reviewer:
         on_status: Callable[[str], None] | None = None,
     ) -> None:
         self.review, self.snapshot = review, snapshot
+        self.checkpoint = None
         self.tools = tools(all_tools)
         self._execute = execute
         self.ensure_active = ensure_active or (lambda: None)
@@ -728,7 +752,7 @@ class Reviewer:
         *,
         resize_prompt=None,
         on_prompt=None,
-        security_delivery=None,
+        before_correction=None,
     ):
         """A reply and its findings, with their quotes looked up."""
         first = []
@@ -745,12 +769,16 @@ class Reviewer:
             follow_up=about_evidence,
             resize_prompt=resize_prompt,
             on_prompt=on_prompt,
-            on_delivery=security_delivery.delivery.tool if security_delivery else self._delivered,
-            request_missing=security_delivery.request_missing if security_delivery else None,
+            before_correction=before_correction,
+            on_delivery=None if source == "security" else self._delivered,
         )
-        reply = _with_first(first[0] if first else None, reply)
+        if source != "security":
+            reply = _with_first(first[0] if first else None, reply)
         if not reply.findings and reply.verdict != "approve":
             raise ReviewStopped(f"{model.name} asked for changes without naming any.")
+        # The security engine checks quotes on both new and restored batches.
+        if source == "security":
+            return reply, []
         return reply, await asyncio.to_thread(self._accept, reply, source)
 
     def _accept(self, reply, source: str) -> list[PrFinding]:
@@ -841,7 +869,37 @@ class Reviewer:
 
     async def secure(self, model: Model) -> list[list[PrFinding]]:
         """The app's secret scan, then a security review where one is worth it."""
+        from .. import security_batches as engine
+        from ..loop import ReviewReply
+
         snapshot, record = self.snapshot, self.review.security
+        previous = engine.checkpoint_fields(record)
+        # Preserve snapshot-matched claims even if the local scan is cancelled.
+        record.clear()
+        pr = self.review.pr
+        claim_scope = engine.digest(
+            [
+                "pr",
+                pr.host,
+                pr.provider,
+                pr.repository,
+                pr.number,
+                pr.head,
+                pr.merge_base,
+                snapshot.before,
+                snapshot.after,
+            ]
+        )
+
+        saved_scope = previous.get("claim_scope", claim_scope)
+        if saved_scope != claim_scope and previous.get("claim_digest") == engine.digest(
+            [saved_scope, previous.get("retained", [])]
+        ):
+            previous = {}
+        record.update(previous)
+        if "claim_digest" in previous and saved_scope != claim_scope:
+            record["recovery_required"] = engine.RECOVERY
+
         found: list[list[PrFinding]] = []
         self.on_status("Looking for secrets...")
         try:
@@ -865,55 +923,129 @@ class Reviewer:
         except Exception as error:
             record["scan_error"] = str(error)[:300] or type(error).__name__
         # What the last review didn't finish here isn't skipped for being unchanged.
-        changes = snapshot.changes if self.secure_all else self._fresh()
+        recovering = bool(record.get("recovery_required"))
+        changes = snapshot.changes if self.secure_all or recovering else self._fresh()
         record["areas"] = areas = await asyncio.to_thread(security.areas, changes)
         depth = self.review.depth
         record["wanted"] = depth == "deep" or (depth == "standard" and bool(areas))
-        if not record["wanted"]:
-            return found
-        record.pop("reviewed", None)
-        record.pop("error", None)
-        record.pop("no_text", None)
-        evidence = security.SecurityDelivery(
-            changes, all_paths=depth == "deep", skipped={item["path"] for item in snapshot.skipped}
-        )
-        if evidence.unreviewable:
-            # Nothing a model could read. Say so without spending a request.
-            record["no_text"] = True
-            return found
-        self.on_status(f"Security check · {model.name}...")
-        try:
 
-            def render(percent):
-                return request(
-                    self.review.pr,
-                    snapshot,
-                    evidence.render(model.budget * percent // 100),
-                    touched=areas,
-                    unchanged=() if self.secure_all else self.unchanged,
-                    known=self.known,
+        def supported(row):
+            item = _finding(row, "security", snapshot.changes.paths)
+            check_quote(item, snapshot)
+            if item.verified:
+                row.update(side=item.side, line=str(item.line), end_line=str(item.end_line))
+            return item.verified
+
+        skipped = {item["path"] for item in snapshot.skipped}
+        evidence = security.SecurityDelivery(changes, all_paths=depth == "deep", skipped=skipped)
+        # Never use a partial follow-up diff as the source of a recovery patch.
+        if recovering and record["wanted"]:
+            evidence.required = engine.recovery_scope(record, evidence.required, changes, skipped)
+            if not evidence.required or not evidence.required <= changes.paths.difference(
+                changes.non_text, skipped
+            ):
+                engine.pending_recovery(record, evidence.required, snapshot.changes, skipped)
+                record["error"] = engine.RECOVERY
+                return found
+        if not record["wanted"] or evidence.unreviewable:
+            if record["wanted"]:
+                record["no_text"] = True
+            # Even a scan-only follow-up must account for earlier verified claims.
+            claims = await asyncio.to_thread(engine.SecurityClaims, record, claim_scope, supported)
+            if claims.damaged or record.get("recovery_required"):
+                if claims.damaged:
+                    record.pop("fresh_pass", None)
+                claims.save(record)
+                engine.pending_recovery(record, evidence.required, snapshot.changes, skipped)
+                record["error"] = engine.RECOVERY
+                return found
+            if claims.rows:
+                carried = await asyncio.to_thread(
+                    self._accept,
+                    ReviewReply("changes_requested", "", [], list(claims.rows.values()), ""),
+                    "security",
                 )
+                for item in carried:
+                    item.category = security.CATEGORY
+                found.append(carried)
+            for key in engine.checkpoint_fields(record):
+                if key != "decisions":
+                    record.pop(key)
+            return found
 
-            _reply, items = await self._findings(
-                model,
-                "security",
-                "security",
-                security.system_prompt(subject="a pull request that another person wrote")
-                + "\n\nAlso:\n"
-                + _DATA_RULE,
-                render(100),
-                resize_prompt=render,
-                on_prompt=evidence.prompt,
-                security_delivery=evidence,
+        record["pending_scan"] = engine.previews(rows) if found else []
+        self.on_status(f"Security check · {model.name}...")
+        plan = await engine.prepare(
+            self.review,
+            changes,
+            evidence.required,
+            model.budget,
+            tracker=snapshot.tracker,
+            before=snapshot.before,
+            after=snapshot.after,
+            scope_id=engine.digest([claim_scope, model.full_id, depth]),
+            claim_scope=claim_scope,
+            expand=True,
+            validate=supported,
+            recovery_source=(snapshot.changes, skipped),
+        )
+
+        async def checkpoint():
+            if self.checkpoint:
+                await self.checkpoint()
+
+        async def guard():
+            self.ensure_active()
+
+        async def ask(label, payload, received, before_correction):
+            self.on_status(label)
+            message = request(
+                pr,
+                snapshot,
+                payload,
+                touched=areas,
+                unchanged=() if self.secure_all else self.unchanged,
+                known=self.known,
             )
-        except ReviewStopped as error:
-            # The review itself is done: say what is missing, and go on.
+            try:
+                reply, _ = await self._findings(
+                    model,
+                    "security",
+                    "security",
+                    security.system_prompt(subject="a pull request that another person wrote")
+                    + "\n\nAlso:\n"
+                    + _DATA_RULE,
+                    message,
+                    before_correction=before_correction,
+                    on_prompt=lambda text: received(text if message in text else ""),
+                )
+            except ReviewStopped as error:
+                if getattr(error.__cause__, "kind", None) == "context":
+                    raise engine.ResizeBatch from error
+                raise
+            self.ensure_active()
+            return reply
+
+        try:
+            verdict = await engine.run_batches(plan, ask, guard=guard, checkpoint=checkpoint)
+        except (ReviewStopped, engine.Incomplete) as error:
             record["error"] = str(error)
             return found
-        if problem := evidence.problem():
-            record["error"] = problem
-        else:
-            record["reviewed"] = True
+        items = await asyncio.to_thread(self._accept, verdict, "security")
+        self.ensure_active()
+        record["reviewed"] = True
+        for key in (
+            "receipts",
+            "splits",
+            "pending_findings",
+            "pending_scan",
+            "batch_paths",
+            "required_paths",
+            "paths_digest",
+            "retained",
+            "claim_digest",
+        ):
+            record.pop(key, None)
         for finding in items:
             finding.category = security.CATEGORY
         return [*found, items]

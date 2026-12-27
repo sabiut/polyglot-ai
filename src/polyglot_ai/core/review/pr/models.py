@@ -248,6 +248,9 @@ class PrReview:
         for key in ("coverage", "security", "versions"):
             if not isinstance(data.get(key), dict):
                 data[key] = {}
+        from ..security_batches import saved_record
+
+        data["security"] = saved_record(data["security"])
         if not _valid_coverage(data["coverage"], complete=False):
             data["coverage"] = {}
         if legacy or version != 3:
@@ -297,12 +300,14 @@ class PrReview:
         )
 
     def has_security_record(self) -> bool:
+        from ..security_batches import complete
+
         s = self.security
         return (
             isinstance(s, dict)
             and s.get("unscanned") == []
+            and complete(s)
             and not s.get("scan_error")
-            and not s.get("error")
             and (
                 (s.get("wanted") is False and self.depth != "deep")
                 or (

@@ -39,7 +39,7 @@ HOLE = {
     "line": 1,
     "title": "Any user can edit another user's task",
     "body": "The owner is not checked.",
-    "evidence": "Task.objects.get(id=request.GET['id'])",
+    "evidence": "task = Task.objects.get(id=request.GET['id'])",
 }
 VIEW = "task = Task.objects.get(id=request.GET['id'])\n"
 SAFE_VIEW = "task = Task.objects.get(id=request.GET['id'], owner=request.user)\n"
@@ -359,16 +359,14 @@ async def test_context_security_rejected_patch_requires_new_delivery(qtbot, proj
     )
     panel = _panel(qtbot, project, builder, reviewer, security="always")
     state = await _run(panel)
-    assert state.stop == Stop.FAILED and not state.security["reviewed"]
-    assert "Security review incomplete" in state.stop_detail
-    assert ["unique-marker" in str(r["messages"]) for r in _security_requests(reviewer)] == [
-        True,
-        False,
-        False,
-    ]
-    reviewer.script = [_verdict("approve")]
-    await _press(panel, "Start security check")
     assert state.stop == Stop.APPROVED and state.security["reviewed"] and state.round == 1
+    requests = _security_requests(reviewer)
+    # The rejected request does not count. Both smaller pieces must arrive.
+    assert len(requests) == 3
+    assert state.security["batches_done"] == state.security["batches_total"] == 2
+    assert "unique-marker" in str(requests[1]["messages"])
+    assert "unique-marker" not in str(requests[2]["messages"])
+    assert all("of 2" in str(r["messages"]) for r in requests[1:])
 
 
 @pytest.mark.asyncio
@@ -414,3 +412,538 @@ def test_unreviewable_is_only_when_every_target_is_unreadable():
     # Nothing triggered the automatic check: there is no pass to report on.
     assert not security.SecurityDelivery(mixed).unreviewable
     assert not security.SecurityDelivery(Changes(), all_paths=True).unreviewable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_finding", [True, False])
+async def test_batch_resume_skips_delivered_patches_and_preserves_findings(
+    qtbot, project, monkeypatch, with_finding
+):
+    from polyglot_ai.core.review import security_batches
+
+    monkeypatch.setattr(security_batches, "MAX_WIDTH", 4800)
+    err = StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit")
+    builder, reviewer = _models(
+        [
+            _write(1, "src/views.py", VIEW + "# first-batch\n" + "x" * 7200 + "\n# last-batch\n"),
+            _say("Done."),
+        ],
+        [
+            _verdict("approve"),
+            _verdict(findings=[HOLE]) if with_finding else _verdict("approve"),
+            [err],
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await _run(panel)
+    assert state.stop == Stop.LIMIT, state.stop_detail
+    assert state.security["batches_done"] == 1 and not state.security_done
+    report = chat_review_loop.report(state, {})
+    assert "1/2 batches" in report and "Outstanding patches · src/views.py" in report
+    if with_finding:
+        assert HOLE["title"] in report and "Findings: none" not in report
+        assert not state.ledger and "Provisional security findings" in report
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    chat_review_loop._show_end(panel, state)
+    reviewer.script = [_verdict("approve")]
+    await _press(panel, "Continue security review")
+    assert len(_security_requests(reviewer)) == 3
+    prompt = str(_security_requests(reviewer)[-1]["messages"])
+    assert "first-batch" not in prompt and "last-batch" in prompt
+    assert state.security_done and state.round == 1
+    assert "receipts" not in state.security
+    if with_finding:
+        assert state.stop == Stop.SECURITY and state.ledger["F1"].title == HOLE["title"]
+    else:
+        assert state.stop == Stop.APPROVED
+
+
+@pytest.mark.asyncio
+async def test_security_context_gap_is_not_a_failed_request(qtbot, project):
+    err = StreamChunk(finish_reason="error", error_kind="context", delta_content="private")
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", VIEW), _say("Done.")], [_verdict("approve"), [err]]
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="auto")
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and not state.security_done
+    report = chat_review_loop.report(state, {})
+    assert "Paused: security review incomplete" in report
+    assert "a request failed" not in report and "Security review · Failed" not in report
+    assert "0/1 required files" in report and "Merge readiness · Blocked" in report
+    reviewer.script = [_verdict("approve")]
+    await _press(panel, "Continue security review")
+    assert state.stop == Stop.APPROVED and state.round == 1
+
+
+@pytest.mark.asyncio
+async def test_local_alerts_remain_visible_when_security_pauses(qtbot, project):
+    err = StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit")
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", VIEW + LEAK), _say("done")], [_verdict("approve"), [err]]
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = LoopState.from_json((await _run(panel)).to_json())
+    assert state.stop == Stop.LIMIT and not state.security_done
+    report = chat_review_loop.report(state, {})
+    assert "Secrets: 1 found" in report and "Findings: none" not in report
+    assert "Local scan alerts" in report and KEY not in report and KEY not in state.to_json()
+
+
+@pytest.mark.asyncio
+async def test_unsupported_last_batch_is_the_only_one_repeated(qtbot, project, monkeypatch):
+    from polyglot_ai.core.review import security_batches
+
+    monkeypatch.setattr(security_batches, "MAX_WIDTH", 4800)
+    unsupported = _verdict(findings=[dict(HOLE, evidence="")])
+    builder, reviewer = _models(
+        [
+            _write(1, "src/views.py", VIEW + "# first-batch\n" + "x" * 7200 + "\n# last-batch\n"),
+            _say("done"),
+        ],
+        [_verdict("approve"), _verdict("approve"), unsupported, unsupported],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and state.security["batches_done"] == 1
+    assert state.security["outstanding"] == ["src/views.py"] and not state.ledger
+    reviewer.script = [_verdict("approve")]
+    await _press(panel, "Continue security review")
+    assert state.stop == Stop.APPROVED
+    prompt = str(_security_requests(reviewer)[-1]["messages"])
+    assert "first-batch" not in prompt and "last-batch" in prompt
+
+
+@pytest.mark.asyncio
+async def test_audit_reviews_only_inspected_excerpts_and_never_approves_a_build(qtbot, project):
+    builder, reviewer = _models(
+        [],
+        [
+            loop_tests._audit_read(),
+            _verdict("approve"),
+            _verdict(findings=[dict(HOLE, file="src/upload.py", evidence="retries = 0")]),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await loop_tests._audit(panel)
+    assert state.stop == Stop.AUDIT and not builder.requests
+    assert state.security["audit_scope"] and state.security["batches_done"] == 1
+    assert not state.security_done and state.ledger["F1"].category == "security"
+    assert "retries = 0" in str(_security_requests(reviewer)[0]["messages"])
+    assert (project / "src/upload.py").read_text() == "retries = 0\n"
+
+
+@pytest.mark.asyncio
+async def test_approval_with_unsupported_high_finding_retries_instead_of_sticking(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.core.review import security_batches
+
+    monkeypatch.setattr(security_batches, "MAX_WIDTH", 4800)
+    bad = _verdict("approve", findings=[dict(HOLE, evidence="")])
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", VIEW + "x" * 7200), _say("done")],
+        [_verdict("approve"), bad, bad],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and state.security["batches_done"] == 0
+    assert state.security["evidence_gap"] and not state.security_done
+    assert HOLE["title"] in chat_review_loop.report(state, {})
+    reviewer.script = [
+        _verdict("approve"),
+        _verdict(findings=[dict(HOLE, title="Style", severity="low")]),
+    ]
+    before = len(reviewer.requests)
+    await _press(panel, "Continue security review")
+    assert len(reviewer.requests) == before + 2
+    assert state.stop == Stop.APPROVED and state.security_done
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [True, False])
+async def test_interrupted_audit_preserves_original_scope_and_both_reviews(
+    qtbot, project, monkeypatch, changed
+):
+    from polyglot_ai.core.review import security_batches
+
+    monkeypatch.setattr(security_batches, "MAX_WIDTH", 4800)
+    path = project / "src/upload.py"
+    path.write_text("retries = 0\n" + "x = 1\n" * 1000 + "# private-end-marker\n")
+    (project / "src/plain.py").write_text("a=1\n")
+    err = [StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit")]
+    builder, reviewer = _models(
+        [],
+        [
+            loop_tests._audit_read(),
+            _verdict(findings=[loop_tests.FINDING]),
+            _verdict(findings=[dict(HOLE, file="src/upload.py", evidence="retries = 0")]),
+            err,
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="auto")
+    state = await loop_tests._audit(panel)
+    assert state.stop == Stop.LIMIT and state.security["batches_done"] == 1
+    assert "private-end-marker" not in state.to_json()
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    chat_review_loop._show_end(panel, state)
+    if changed:
+        path.write_text("changed\n")
+    reviewer.script = [_verdict("approve")]
+    before = len(reviewer.requests)
+    await _press(panel, "Start audit")
+    assert not builder.requests
+    if changed:
+        assert state.stop == Stop.CHANGED and not state.security
+        assert len(reviewer.requests) == before
+    else:
+        assert state.stop == Stop.AUDIT and len(reviewer.requests) == before + 1
+        assert {f.title for f in state.ledger.values()} == {
+            HOLE["title"],
+            loop_tests.FINDING["title"],
+        }
+        assert "private-end-marker" in str(reviewer.requests[-1]["messages"])
+        assert state.security["reviewed"] and not state.security_done
+        assert "audit_reply" not in state.security
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "withdrawal", [None, "", "ok", "The middleware already checks ownership.", "verified"]
+)
+async def test_supported_security_claim_survives_mixed_batch_and_restart(
+    qtbot, project, withdrawal
+):
+    (project / "src/middleware.py").write_text("require_owner(request.user, task)\n")
+    mixed = _verdict(findings=[HOLE, dict(HOLE, title="Missing evidence", evidence="")])
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", VIEW), _say("done")], [_verdict("approve"), mixed, mixed]
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and not state.security_done
+    assert len(state.security["retained"]) == 1
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    chat_review_loop._show_end(panel, state)
+    import re
+
+    claim_id = re.search(r"S[a-f0-9]{12}", str(reviewer.requests[-1]["messages"]))[0]
+    previous = (
+        [] if withdrawal is None else [dict(id=claim_id, status="withdrawn", note=withdrawal)]
+    )
+    if withdrawal == "verified":
+        withdrawal = "The middleware already checks ownership."
+        previous[0].update(
+            note=withdrawal,
+            file="src/middleware.py",
+            line=1,
+            evidence="require_owner(request.user, task)",
+        )
+    reviewer.script = [_verdict("approve", previous=previous)]
+    await _press(panel, "Continue security review")
+    assert claim_id in str(reviewer.requests[-1]["messages"])
+    if previous and previous[0].get("evidence"):
+        assert state.stop == Stop.APPROVED and not state.ledger
+        assert withdrawal in chat_review_loop.report(state, {})
+    else:
+        assert state.stop == Stop.SECURITY
+        assert [f.title for f in state.ledger.values()] == [HOLE["title"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit", [False, True])
+@pytest.mark.parametrize("quote", ["does_not_exist()", "retries", "retries  = 0"])
+async def test_unmatched_security_evidence_is_not_accepted(qtbot, project, audit, quote):
+    issue = dict(HOLE, file="src/upload.py", evidence=quote)
+    builder, reviewer = _models(
+        [_write(1, "src/upload.py", "retries = 1\n"), _say("done")],
+        ([loop_tests._audit_read()] if audit else [])
+        + [_verdict("approve"), _verdict(findings=[issue])],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await (loop_tests._audit(panel) if audit else _run(panel))
+    assert state.stop == Stop.FAILED and state.security["evidence_gap"]
+    assert not state.security_done and not state.ledger and not state.security["retained"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_severity", ["high", "critical"])
+async def test_duplicate_audit_preserves_security_priority(qtbot, project, first_severity):
+    claim = dict(HOLE, file="src/upload.py", evidence="retries = 0")
+    builder, reviewer = _models(
+        [],
+        [
+            loop_tests._audit_read(),
+            _verdict(findings=[dict(claim, category="bug", severity=first_severity)]),
+            _verdict(findings=[claim]),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", floor="critical")
+    state = await loop_tests._audit(panel)
+    assert state.stop == Stop.AUDIT and len(state.ledger) == 1
+    (problem,) = state.blocking()
+    assert problem.category == "security" and problem.severity == first_severity
+    assert problem.evidence == "retries = 0"
+
+
+@pytest.mark.asyncio
+async def test_audit_mixed_security_findings_survive_interrupted_correction(qtbot, project):
+    claim = dict(HOLE, file="src/upload.py", evidence="retries = 0")
+    err = [StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit")]
+    builder, reviewer = _models(
+        [],
+        [
+            loop_tests._audit_read(),
+            _verdict("approve"),
+            _verdict(findings=[claim, dict(claim, title="Missing", evidence="")]),
+            err,
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await loop_tests._audit(panel)
+    assert state.stop == Stop.LIMIT and state.security["retained"]
+    reviewer.script = [_verdict("approve")]
+    await _press(panel, "Start audit")
+    assert state.stop == Stop.AUDIT and not builder.requests
+    assert [f.title for f in state.blocking()] == [claim["title"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit", [True, False])
+async def test_damage_requires_explicit_fresh_security_pass(qtbot, project, audit):
+    claim = dict(HOLE, file="src/upload.py", evidence="retries = 0") if audit else HOLE
+    mixed = _verdict(findings=[claim, dict(claim, title="Missing", evidence="")])
+    builder, reviewer = _models(
+        [] if audit else [_write(1, "src/views.py", VIEW), _say("done")],
+        ([loop_tests._audit_read()] if audit else []) + [_verdict("approve"), mixed, mixed],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await (loop_tests._audit(panel) if audit else _run(panel))
+    state.security["retained"][0] = "{broken"
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    chat_review_loop._show_end(panel, state)
+    reviewer.script = [_verdict("approve")]
+    button = "Start audit" if audit else "Continue security review"
+    await _press(panel, button)
+    assert state.stop == Stop.FAILED and not state.security_done
+    assert "Saved security findings" in chat_review_loop.report(state, {})
+    assert state.security["batches_done"] == 0 and reviewer.script
+    await _press(panel, button if audit else "Start security check")
+    assert not reviewer.script and not state.security.get("recovery_required")
+    assert state.stop == (Stop.AUDIT if audit else Stop.APPROVED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dedicated", [False, True])
+async def test_security_location_comes_from_snapshot(qtbot, project, dedicated):
+    claim = dict(HOLE, line=9000, evidence=VIEW + "save(task)")
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", "# header\n" + VIEW + "save(task)\n"), _say("done")],
+        ([_verdict("approve")] if dedicated else []) + [_verdict(findings=[claim])],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await _run(panel)
+    assert state.ledger, (state.stop, state.stop_detail, _texts(panel)[-1][:300])
+    finding = LoopState.from_json(state.to_json()).ledger["F1"]
+    assert (finding.line, finding.end_line, finding.side) == (2, 3, "after")
+    assert "src/views.py:2-3" in chat_review_loop.report(state, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("severity", ["high", "critical"])
+async def test_ordinary_security_quote_cannot_be_invented(qtbot, project, severity):
+    claim = dict(HOLE, evidence="does_not_exist()", severity=severity)
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", VIEW), _say("done")],
+        [_verdict(findings=[claim]), _verdict(findings=[claim])],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and not state.ledger
+    assert len(reviewer.requests) == 2 and "no evidence" in state.stop_detail
+    assert not state.blocking()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_audit_duplicate_cannot_supply_invented_security_evidence(qtbot, project, reverse):
+    fake = dict(HOLE, file="src/upload.py", evidence="fabricated_line()")
+    rows = [fake, dict(fake, category="bug", side="after", end_line=1)]
+    builder, reviewer = _models(
+        [],
+        [
+            loop_tests._audit_read(),
+            _verdict(findings=rows[::-1] if reverse else rows),
+            _verdict("approve"),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", floor="critical")
+    state = await loop_tests._audit(panel)
+    assert state.stop == Stop.AUDIT and not state.blocking()
+    (item,) = state.ledger.values()
+    assert item.status == "parked" and item.category == "security" and not item.evidence
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("severity", ["high", "critical"])
+@pytest.mark.parametrize("resolution", ["quote", "withdraw", "omit", "bare"])
+async def test_unsupported_approval_requires_resolution_across_restart(
+    qtbot, project, severity, resolution
+):
+    fake = dict(HOLE, severity=severity, evidence="invented_code()")
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", VIEW), _say("done")],
+        [_verdict("approve", findings=[fake]), _verdict("approve")],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and not state.ledger and not _security_requests(reviewer)
+    (key,) = state.security_questions
+    assert key in str(reviewer.requests[-1]["messages"])
+    assert HOLE["title"] in chat_review_loop.report(state, {})
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    chat_review_loop._show_end(panel, state)
+    if resolution == "quote":
+        reviewer.script = [_verdict(findings=[dict(HOLE, severity=severity)])]
+    else:
+        reason = "The middleware already verifies ownership." if resolution == "withdraw" else "ok"
+        decisions = [] if resolution == "omit" else [dict(id=key, status="withdrawn", note=reason)]
+        reviewer.script = [_verdict("approve", previous=decisions), _verdict("approve")]
+    await _press(panel, "Start review")
+    if resolution in ("withdraw", "quote"):
+        restored = LoopState.from_json(state.to_json())
+        (entry,) = restored.clarification_history
+        assert key in entry and HOLE["title"] in entry and severity in entry
+        assert "invented_code" not in entry
+        text = chat_review_loop.report(restored, {})
+        assert entry in text and "Findings: none" not in text
+        assert (reason if resolution == "withdraw" else "Quote verified") in entry
+    if resolution == "withdraw":
+        assert state.stop == Stop.APPROVED and not state.security_questions
+    elif resolution == "quote":
+        assert state.stop == Stop.SECURITY and state.blocking() and not state.security_questions
+    else:
+        assert state.stop == Stop.FAILED and key in state.security_questions
+
+
+@pytest.mark.asyncio
+async def test_interrupted_fresh_recovery_resumes_new_receipts_only(qtbot, project, monkeypatch):
+    from polyglot_ai.core.review import security_batches
+
+    monkeypatch.setattr(security_batches, "MAX_WIDTH", 4800)
+    err = [StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit")]
+    body = VIEW + "# first-batch\n" + "x" * 7200 + "\n# last-batch\n"
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", body), _say("done")],
+        [_verdict("approve"), _verdict(findings=[HOLE]), err],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await _run(panel)
+    assert state.security["batches_done"] == 1
+    state.security["retained"][0] = "{bad"
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    chat_review_loop._show_end(panel, state)
+    reviewer.script = [_verdict("approve"), err]
+    await _press(panel, "Continue security review")
+    assert state.stop == Stop.FAILED and not state.security["batches_done"]
+    await _press(panel, "Start security check")
+    assert state.stop == Stop.LIMIT and state.security["batches_done"] == 1
+    assert state.security["recovery_required"] and not state.security_done
+    assert "first-batch" in str(reviewer.requests[-2]["messages"])
+    state = panel._saved_loop = LoopState.from_json(state.to_json())
+    chat_review_loop._show_end(panel, state)
+    reviewer.script = [_verdict("approve")]
+    await _press(panel, "Continue security review")
+    assert state.stop == Stop.APPROVED and state.security_done
+    prompt = str(reviewer.requests[-1]["messages"])
+    assert "first-batch" not in prompt and "last-batch" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_audit_duplicate_keeps_verified_ordinary_quote(qtbot, project, reverse):
+    unsupported = dict(HOLE, file="src/upload.py", evidence="fabricated_line()")
+    rows = [
+        unsupported,
+        dict(unsupported, category="bug", severity="medium", evidence="retries = 0"),
+    ]
+    builder, reviewer = _models(
+        [],
+        [
+            loop_tests._audit_read(),
+            _verdict(findings=rows[::-1] if reverse else rows),
+            _verdict("approve"),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await loop_tests._audit(panel)
+    assert state.stop == Stop.AUDIT
+    (item,) = state.blocking()
+    assert (item.category, item.severity, item.evidence, item.line) == (
+        "security",
+        "high",
+        "retries = 0",
+        1,
+    )
+    assert item.verified
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", ["severity", "line", "unicode", "revision_path"])
+async def test_unsupported_approval_cannot_be_cleared_by_another_finding(qtbot, project, mismatch):
+    claim = dict(HOLE, severity="critical", evidence="invented_call()")
+    correction = dict(HOLE, severity="critical")
+    body = VIEW
+    if mismatch == "severity":
+        correction["severity"] = "low"
+    elif mismatch == "line":
+        body = "first_call()\n" + "\n" * 29 + VIEW
+        correction["line"] = 31
+    elif mismatch == "unicode":
+        claim["title"] = "权限检查缺失"
+        correction["title"] = "日志格式"
+    else:
+        claim["file"] = "src/Views.py"
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", body), _say("done")],
+        [
+            _verdict("approve", findings=[claim]),
+            _verdict("approve", findings=[correction]),
+            _verdict("approve"),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always", max_rounds=1)
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and len(state.security_questions) == 1
+    assert not state.reviewer_approved and not state.clarification_history
+    assert claim["title"] in state.stop_detail
+
+
+@pytest.mark.asyncio
+async def test_security_questions_at_two_lines_need_independent_decisions(qtbot, project):
+    fake = dict(HOLE, evidence="invented_call()")
+    builder, reviewer = _models(
+        [_write(1, "src/views.py", VIEW + "save(task)\n"), _say("done")],
+        [_verdict("approve", findings=[fake, dict(fake, line=2)]), _verdict("approve")],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await _run(panel)
+    assert state.stop == Stop.FAILED and len(state.security_questions) == 2
+    assert "line 1" in state.stop_detail and "line 2" in state.stop_detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", [2, 81])
+async def test_audit_cannot_borrow_verified_quote_from_another_line(qtbot, project, line):
+    (project / "src/upload.py").write_text("retries = 0" + "\n" * (line - 1) + "unrelated = 1\n")
+    claim = dict(HOLE, file="src/upload.py", evidence="missing()", line=1, severity="critical")
+    other = dict(claim, category="bug", line=line, evidence="unrelated = 1", severity="low")
+    builder, reviewer = _models(
+        [], [loop_tests._audit_read(), _verdict(findings=[claim, other]), _verdict("approve")]
+    )
+    panel = _panel(qtbot, project, builder, reviewer, security="always")
+    state = await loop_tests._audit(panel)
+    assert state.stop == Stop.AUDIT and not state.blocking()
+    security, ordinary = state.ledger.values()
+    assert security.category == "security" and not security.evidence and security.line is None
+    assert (ordinary.category, ordinary.line, ordinary.severity) == ("bug", line, "low")

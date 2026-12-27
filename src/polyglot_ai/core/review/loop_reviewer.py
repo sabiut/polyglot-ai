@@ -322,11 +322,19 @@ def _merge_correction(
     for i, original in enumerate(first.findings, 1):
         if not _evidence(original.get("evidence")):
             continue
-        if reason := reasons.get(f"N{i}"):
+        # A correction can only withdraw ordinary claims by position. Verified
+        # security claims require an explicit decision against their stable ID.
+        if str(original.get("category")).strip().lower() != "security" and (
+            reason := reasons.get(f"N{i}")
+        ):
             reply.summary += f"\nWithdrawn after correction: {original['title']} — {reason}"
             continue
         if not any(
             all(item.get(k) == original.get(k) for k in ("title", "file", "line", "severity"))
+            and (
+                str(original.get("category")).strip().lower() != "security"
+                or str(item.get("category")).strip().lower() == "security"
+            )
             and _evidence(item.get("evidence"))
             for item in reply.findings
         ):
@@ -349,10 +357,12 @@ async def run_review(
     on_status: Callable[[str], None] | None = None,
     result: ReviewRound | None = None,
     follow_up: Callable[[ReviewReply], str] | None = None,
+    verify_reply: Callable[[ReviewReply], Awaitable[None]] | None = None,
     images: list | None = None,
     parse: Callable[[str], object | None] = parse_review,
     requirements: list[dict] | None = None,
     merge_correction: bool = True,
+    before_correction: Callable[[ReviewReply], Awaitable[str]] | None = None,
     confirmed: dict[str, dict] | None = None,
     conflicts: Callable[[ReviewReply], set[str]] | None = None,
     own_tools: tuple[str, ...] = (),
@@ -560,6 +570,8 @@ async def run_review(
                 messages.append({"role": "user", "origin": "app", "content": _VERDICT_NOW})
             continue
         reply = None if calls else parse(text)
+        if reply is not None and verify_reply:
+            await verify_reply(reply)
         if first is not None:
             # Only citation corrections can fall back to an earlier verdict.
             if reply is not None:
@@ -590,6 +602,8 @@ async def run_review(
             question = request_missing()
             coverage_retry = bool(question)
         if question:
+            if before_correction:
+                question += "\n" + await before_correction(reply)
             if merge_correction and reply.previous:
                 question += (
                     " To withdraw an existing F ID, explain why in its previous entry's note."

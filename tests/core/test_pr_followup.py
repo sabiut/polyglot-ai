@@ -407,3 +407,102 @@ def test_the_report_says_what_became_of_the_last_findings(pulls):
     assert "**Still open** from the last review." in details
     assert "**Fixed since the last review**" in details and "Old \\<b\\>one" in details
     assert "(high, still open)" in report.copy_text(review)
+
+
+@pytest.mark.asyncio
+async def test_expanded_followup_resumes_only_unfinished_ranges(pulls, monkeypatch):
+    from polyglot_ai.core.review import security_batches
+    from polyglot_ai.core.ai.models import StreamChunk
+
+    last, work = pulls(
+        {"b.py": "# FIRST_BATCH\n" + "v=1\n" * 1700 + "# LAST_BATCH\n"},
+        now="deep",
+        depth="deep",
+        security=dict(unscanned=[], wanted=True, reviewed=True),
+    )
+    work.unchanged = last.unchanged
+    work.secure_all = not last.earlier.has_security_record()
+    monkeypatch.setattr(security_batches, "MAX_WIDTH", 4800)
+    await work.secure(
+        _model(
+            _reply(),
+            StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit"),
+        )
+    )
+    assert work.review.security["batches_done"] == 1 and work.review.security["required_files"] == 1
+    work.review = PrReview.from_json(work.review.to_json())
+    work.secure_all = not work.review.has_security_record()
+    retry = _model(*[_reply()] * 6)
+    await work.secure(retry)
+    assert work.review.has_security_record() and work.review.security["required_files"] == 2
+    sent = str(retry.provider.requests)
+    assert "FIRST_BATCH" not in sent and "LAST_BATCH" in sent and "charge(order)" in sent
+    assert len(retry.provider.requests) == 2
+
+
+def test_followup_does_not_absorb_a_second_verified_security_site(pulls):
+    last, _ = pulls({}, _finding(category="security"))
+    other = _finding(category="security", source="security", line=3, evidence="charge(order)")
+    assert last.absorb([other]) == [other]
+    assert last.findings[0].line == 2
+
+
+def test_followup_preserves_identical_verified_code_at_two_locations(pulls):
+    last, _ = pulls({"a.py": A + "def retry(order):\n" + BUG + "\n"})
+    second = _finding(line=5, category="security", source="security")
+    assert last.absorb([second]) == [second]
+    assert second.verified and second.line == second.end_line == 5
+    assert last.findings[0].line == 2
+
+
+def test_followup_cannot_lend_previous_proof_to_another_line(pulls):
+    last, _ = pulls({}, _finding(category="security", source="security", severity="low"))
+    claim = _finding(line=3, evidence="missing()", quote="missing", severity="critical")
+    assert last.absorb([claim]) == [claim]
+    assert not claim.verified
+    assert last.findings[0].severity == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"severity": "critical"},
+        {"category": "security"},
+        {"body": "Private data goes to another customer"},
+        {"impact": "Incorrect billing"},
+        {"reproduce": "Submit twice"},
+        {"evidence": BUG.strip() + "\n    charge(order)"},
+        {"severity": "critical", "category": "security", "body": "Changed claim"},
+        {},
+    ],
+)
+async def test_confirmation_belongs_only_to_the_checked_claim(pulls, change):
+    old = _finding(
+        severity="medium",
+        category="bug",
+        body="Old claim",
+        reason="Old reason",
+        edited="My draft",
+        ticked=False,
+        counter_evidence="old counter",
+    )
+    last, work = pulls({}, old)
+    await last.settle(work, _model(_answer("open", BUG.strip())), None)
+    incoming = _finding(
+        **{"severity": "medium", "category": "bug", "body": "Old claim", "verdict": "", **change}
+    )
+    assert not last.absorb([incoming])
+    work.review.findings = last.findings
+    (item,) = last.findings
+    assert item.follow == "open" and item.edited == "My draft" and item.declined
+    if change:
+        assert not item.verdict and not item.reason and not item.counter_evidence
+        for name, value in change.items():
+            assert getattr(item, name) == value
+    second = _model(_answer("confirmed"))
+    await work.challenge(second)
+    assert len(second.provider.requests) == int(bool(change))
+    assert item.confirmed
+    work.review.tick_defaults()
+    assert not item.ticked

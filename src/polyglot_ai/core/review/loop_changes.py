@@ -856,6 +856,28 @@ class ChangeTracker:
             result.patches[name] = patch
         return result
 
+    def snapshot_text_versions(self, tree):
+        """Compare original text file versions locally without exposing file contents."""
+        entries = json.loads(self._read(tree))
+        return {path: (entry[0], entry[2]) for path, entry in entries.items() if entry[1] == "text"}
+
+    def snapshot_text(self, tree):
+        """Return a lookup restricted to redacted text in this immutable manifest."""
+        entries = json.loads(self._read(tree))
+
+        def lookup(path):
+            entry = entries.get(path)
+            return self._read(entry[-1]) if entry and entry[1] == "text" else None
+
+        return lookup
+
+    def dependency_texts(self, tree, paths):
+        """Read only the redacted text blobs from the reviewed snapshot."""
+        entries = json.loads(self._read(tree))
+        return {
+            p: self._read(entries[p][-1]) for p in paths if p in entries and entries[p][1] == "text"
+        }
+
     def files(self, tree: str, excluded: frozenset[str] = frozenset()) -> list[str]:
         """Only paths safe to include in an automatic project outline."""
         from polyglot_ai.core.context_files import may_enter_context

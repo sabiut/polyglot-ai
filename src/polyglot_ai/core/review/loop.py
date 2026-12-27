@@ -250,6 +250,24 @@ class Finding:
     key: str = ""
     #: Why the user accepted this security risk.
     accepted: str = ""
+    consent_tree: str = ""
+    side: str = ""
+    end_line: int | None = None
+    # Unverified location for matching only. Never display it as verified evidence.
+    reported_line: int | None = None
+    # Original after-side quote for a declined audit decision, never current proof.
+    audit_quote: str = ""
+
+    @property
+    def verified(self):
+        return bool(self.evidence and self.side in ("before", "after"))
+
+    @property
+    def location(self):
+        where = f"{self.file}:{self.line}" if self.line else self.file
+        if self.side and self.line and self.end_line and self.end_line > self.line:
+            where += f"-{self.end_line}"
+        return where + (" (before change)" if self.side == "before" else "")
 
     @property
     def fingerprint(self) -> str:
@@ -280,8 +298,9 @@ class Finding:
 
 
 def fingerprint(file: str, title: str) -> str:
-    words = re.sub(r"[^a-z0-9 ]+", " ", (title or "").lower()).split()
-    key = (file or "").strip().removeprefix("./").lower() + "|" + " ".join(sorted(set(words)))
+    title = unicodedata.normalize("NFC", title or "").casefold()
+    words = re.findall(r"[^\W_]+", title) or [title.strip()]
+    key = normal_path(file, set()) + "|" + " ".join(sorted(set(words)))
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
@@ -322,7 +341,7 @@ class LoopState:
     rounds: list[RoundRecord] = field(default_factory=list)
     stop: str | None = None
     stop_detail: str = ""
-    #: Fingerprints of findings once fixed, to notice one coming back.
+    #: Kept for older saved loops. Recurrence uses the full fixed ledger entries.
     fixed_prints: list[str] = field(default_factory=list)
     #: Rounds in a row in which the open blocking count did not fall.
     stalled: int = 0
@@ -403,6 +422,9 @@ class LoopState:
     verification_plan: list[str] = field(default_factory=list)
     verification_only: bool = False
     evidence_verified: bool = False
+    security_questions: dict[str, str] = field(default_factory=dict)
+    clarification_history: list[str] = field(default_factory=list)
+    questions_tree: str = ""
     # Ordering hints only. Never part of approved patch coverage.
     review_progress_key: str = ""
     review_progress: dict[str, str] = field(default_factory=dict)
@@ -420,9 +442,13 @@ class LoopState:
     @property
     def security_done(self) -> bool:
         """The security check has nothing left to do on the approved files."""
+        from .security_batches import complete
+
         return self.config.security == "off" or bool(
             self.security.get("tree")
             and self.security.get("tree") == self.last_tree
+            and not self.security.get("audit_scope")
+            and complete(self.security)
             and (
                 self.security.get("reviewed")
                 or self.security.get("no_text") is True
@@ -599,6 +625,7 @@ class LoopState:
         return bool(
             self.rounds
             and self.last_tree
+            and not self.security_questions
             and (self.rounds[-1].verdict == "approve" or self.scoped_approval)
             and not (self.audit and self.round == 1)  # an audit approves no change
             and self.answers_reviewed == len(self.answers)
@@ -797,6 +824,9 @@ class LoopState:
             "verification_plan",
             "verification_only",
             "evidence_verified",
+            "security_questions",
+            "clarification_history",
+            "questions_tree",
             "review_progress_key",
             "review_progress",
             "review_offsets",
@@ -937,6 +967,7 @@ def _valid_check(item):
                 "empty_suite",
                 "summary_missing",
                 "output_truncated",
+                "after_review",
                 "unresolved_runner",
                 "invalidated",
                 "reverified",
@@ -1078,9 +1109,19 @@ def _checked(name: str, value, default):
         "deferred_blockers",
         "deferred_rulings",
         "template_checks",
+        "clarification_history",
         "rename_sources",
     ):
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return value
+    elif name == "security_questions":
+        if isinstance(value, dict) and all(
+            isinstance(k, str)
+            and re.fullmatch("U[a-f0-9]{12}", k)
+            and isinstance(v, str)
+            and len(v) <= 400
+            for k, v in value.items()
+        ):
             return value
     elif name == "review_offsets":
         if isinstance(value, dict) and all(
@@ -1124,16 +1165,9 @@ def _checked(name: str, value, default):
                     value.pop("pending_request", None)
             return value
     elif name == "security":
-        if isinstance(value, dict) and all(
-            isinstance(key, str)
-            and (
-                isinstance(item, (str, int, bool))
-                or isinstance(item, list)
-                and all(isinstance(x, str) for x in item)
-            )
-            for key, item in value.items()
-        ):
-            return value
+        from .security_batches import saved_record
+
+        return saved_record(value)
     elif isinstance(default, bool):
         if isinstance(value, bool):
             return value
@@ -1217,7 +1251,9 @@ the builder.
 - From round 2 on, report new findings only in code that changed since your last review \
 (the changes you are shown), unless the finding is critical.
 - For every finding in the ledger, say whether it is now fixed, still open, or withdrawn. \
-When the builder disputed one, either withdraw it or keep it open with your reason.
+When the builder disputed one, either withdraw it or keep it open with your reason. \
+Withdrawing a security finding requires a specific explanation in note. For high and \
+critical findings include file, line and evidence quoting distinct current lines in previous.
 - Use severities critical, high, medium, low, info. Don't inflate them.
 - Answer "approve" only if no finding at {floor.value} or above is open and no requirement \
 is partial or missing.{finder}
@@ -1680,7 +1716,7 @@ def ledger_text(state: LoopState, *, for_reviewer: bool = False) -> str:
     for f in state.ledger.values():
         if f.status in ("withdrawn", "parked") and not for_reviewer:
             continue
-        where = f"{f.file}:{f.line}" if f.line else f.file
+        where = f.location
         line = f"{f.id} [{f.severity}] {where} — {f.title} — {f.status}"
         if f.evidence_impact:
             line += "\n   " + verification.impact_text(f)
@@ -1980,6 +2016,7 @@ def _tidy_previous(item: dict) -> dict:
 
 def _tidy_finding(item: dict) -> dict:
     item = dict(item)
+    item.pop("_reported_line", None)
     for key in ("file", "severity"):
         if item.get(key) is None:
             item[key] = ""
@@ -2016,8 +2053,171 @@ def _line(value) -> int | None:
     return number if number > 0 else None
 
 
-def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) -> None:
+def _specific_first(pairs):
+    """Establish distinct sites before a wider quote can match both.
+
+    Keep unrelated reports in their original slots and preserve the separate
+    priority of exact recurrences. Locate ordinary claims before wide proof.
+    """
+    slots = {}
+    for index, (_, finding) in enumerate(pairs):
+        if finding.line or finding.reported_line:
+            slots.setdefault(finding.fingerprint, []).append(index)
+
+    def specificity(pair):
+        f = pair[1]
+        width = (f.end_line or f.line) - f.line if f.verified else 0
+        # Rejected quotes have a hint, never a verified span. Match them
+        # against established sites last so they cannot bridge two claims.
+        return (
+            not f.evidence,
+            width,
+            f.line or f.reported_line,
+            f.side,
+            len(f.evidence),
+            f.evidence,
+        )
+
+    def order_group(indices):
+        if len(indices) < 2 or not any(
+            pairs[i][1].verified or pairs[i][1].reported_line for i in indices
+        ):
+            return
+        ordered = sorted((pairs[i] for i in indices), key=specificity)
+        for i, pair in zip(sorted(indices), ordered, strict=True):
+            pairs[i] = pair
+
+    # Disjoint spans must keep their audit priority. A wider verified quote
+    # can connect multiple narrow sites, but a rejected hint spans one line.
+    for indices in slots.values():
+        if len(indices) < 2:
+            continue
+        group = []
+        end = 0
+        for i in sorted(indices, key=lambda i: pairs[i][1].line or pairs[i][1].reported_line):
+            item = pairs[i][1]
+            start = item.line or item.reported_line
+            if start > end and group:
+                order_group(group)
+                group = []
+            group.append(i)
+            end = max(end, (item.end_line or start) if item.verified else start)
+        order_group(group)
+    return pairs
+
+
+def reconcile_candidates(rows, known):
+    """Merge the ordinary and security passes before applying the depth limit or floor."""
+    from .quotes import reconcile
+
+    candidates = []
+    for row in sorted(
+        rows,
+        key=lambda r: (
+            _rank(Severity(_severity(r.get("severity")))),
+            not _evidence(r.get("evidence")),
+        ),
+    ):
+        claim = Finding(
+            "",
+            _severity(row.get("severity")),
+            normal_path(str(row.get("file") or ""), known),
+            _line(row.get("line")),
+            str(row.get("title") or "").strip()[:200] or "(untitled)",
+            evidence=_evidence(row.get("evidence")),
+            category=str(row.get("category") or "other").strip().lower(),
+            side=row.get("side", ""),
+            end_line=_line(row.get("end_line")),
+            reported_line=_line(row.get("_reported_line")),
+        )
+        candidates.append((row, claim))
+    merged = []
+    for row, claim in _specific_first(candidates):
+        for earlier, kept in merged:
+            if not _said_twice(earlier, claim):
+                continue
+            if _rank(Severity(claim.severity)) < _rank(Severity(earlier.severity)):
+                for name in ("body", "impact", "reproduce", "suggestion", "test"):
+                    if row.get(name):
+                        kept[name] = row[name]
+            reconcile(earlier, claim, prefer_specific=True)
+            if earlier.reported_line:
+                kept["_reported_line"] = earlier.reported_line
+            else:
+                kept.pop("_reported_line", None)
+            kept.update(
+                category=earlier.category,
+                severity=earlier.severity,
+                evidence=earlier.evidence,
+                line=earlier.line,
+                end_line=earlier.end_line,
+                side=earlier.side,
+            )
+            break
+        else:
+            merged.append((claim, dict(row)))
+    # Preserve the severity-based audit limit after merging broader claims.
+    merged.sort(key=lambda pair: _rank(Severity(pair[0].severity)))
+    return [row for _, row in merged]
+
+
+def _ordered_findings(state, rows, known, *, dedicated=False):
+    """Resolve strict recurrences before a longer duplicate can hide them."""
+    settled = [
+        f
+        for f in state.ledger.values()
+        if f.status == "fixed" or (dedicated and f.status == "withdrawn")
+    ]
+    exact, rest = [], []
+    for raw in rows:
+        own = dedicated and bool(raw.get("key"))
+        finding = Finding(
+            id="",
+            severity=_severity(raw.get("severity")),
+            file=str(raw["file"]) if own else normal_path(str(raw.get("file") or ""), known),
+            line=_line(raw.get("line")),
+            side=raw.get("side") if raw.get("side") in ("before", "after") else "",
+            end_line=_line(raw.get("end_line")),
+            reported_line=_line(raw.get("_reported_line")),
+            title=str(raw.get("title") or "").strip()[:200] or "(untitled)",
+            body=str(raw.get("body") or "").strip()[:2000],
+            suggestion=str(raw.get("suggestion") or "").strip()[:2000],
+            evidence=_evidence(raw.get("evidence")),
+            reproduce=str(raw.get("reproduce") or "").strip()[:1000],
+            impact=str(raw.get("impact") or "").strip()[:1000],
+            test=str(raw.get("test") or "").strip()[:1000],
+            category=security.CATEGORY
+            if dedicated
+            else str(raw.get("category") or "other").strip().lower()[:40],
+            opened=state.round,
+            key=str(raw["key"]) if own else "",
+        )
+        group = exact if any(same_problem(f, finding) for f in settled) else rest
+        group.append((raw, finding))
+    # First-round audit candidates are already reconciled and severity-ranked.
+    if dedicated or not (state.audit and state.round == 1):
+        _specific_first(exact)
+        _specific_first(rest)
+    # Preserve the exact match before merging can change the display quote.
+    for matched, group in ((True, exact), (False, rest)):
+        for raw, finding in group:
+            yield raw, finding, matched
+
+
+def apply_review(
+    state: LoopState,
+    reply: ReviewReply,
+    changed_paths: set[str],
+    *,
+    reconciled=False,
+    moves=None,
+    stale=None,
+) -> None:
     """Fold one review into the ledger and record the round."""
+    from .quotes import consent_matches
+
+    for check in state.checks:
+        check.pop("after_review", None)
     fixed_now = 0
     requirements = {f"R{i}": r for i, r in enumerate(state.requirements, 1)}
     # Older saved loops used the truncated title as the only link.
@@ -2033,6 +2233,8 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
     confirmed = state.confirmed_rows
     reply = replace(reply, requirements=own_words(confirmed, reply.requirements))
     explicitly_open = set()
+    reopened_sources = {}
+    confirmed_reopens = set()
     deferred = {reason.partition(":")[0] for reason in state.deferred_blockers}
     for entry in reply.previous:
         if str(entry.get("id", "")).strip().upper() in deferred:
@@ -2065,6 +2267,12 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
         elif status == "withdrawn":
             finding.status, finding.closed = "withdrawn", state.round
         elif status == "open":
+            # An ID alone is not proof of recurrence. Keep the original site
+            # until fresh reports have merged and stale evidence has expired.
+            if finding.status == "fixed":
+                reopened_sources[finding.id] = replace(finding)
+                if finding.verified and stale is not None and finding.id not in stale:
+                    confirmed_reopens.add(finding.id)
             if finding.requirement_id in requirements:
                 explicitly_open.add(finding.requirement_id)
                 row = requirements[finding.requirement_id]
@@ -2072,7 +2280,7 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
                     row.update(status="missing", note=finding.reviewer_note)
             if finding.status == "disputed" or finding.dispute:
                 finding.upheld = True
-            finding.status = "open"
+            finding.status, finding.closed = "open", None
 
     opened = 0
     left_out: list[str] = []  # audit findings the user declined, raised again
@@ -2085,63 +2293,18 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
     candidates = reply.findings
     omitted = 0
     if auditing:
-        # Apply the limit to distinct findings, preferring supported evidence on ties.
-        candidates = sorted(
-            candidates,
-            key=lambda f: (
-                _rank(Severity(_severity(f.get("severity")))),
-                not _evidence(f.get("evidence")),
-            ),
-        )
-    seen: list[Finding] = []
-    added: set[str] = set()  # this reply's own: two places can share a title
-    checked = state.config.security != "off"
-    for raw in candidates:
-        finding = Finding(
-            id="",
-            severity=_severity(raw.get("severity")),
-            file=normal_path(str(raw.get("file") or ""), known),
-            line=_line(raw.get("line")),
-            title=str(raw.get("title") or "").strip()[:200] or "(untitled)",
-            body=str(raw.get("body") or "").strip()[:2000],
-            suggestion=str(raw.get("suggestion") or "").strip()[:2000],
-            evidence=_evidence(raw.get("evidence")),
-            reproduce=str(raw.get("reproduce") or "").strip()[:1000],
-            impact=str(raw.get("impact") or "").strip()[:1000],
-            test=str(raw.get("test") or "").strip()[:1000],
-            category=str(raw.get("category") or "other").strip().lower()[:40],
-            opened=state.round,
-        )
-        if auditing:
-            if any(_said_twice(f, finding) for f in seen):
-                continue
-            seen.append(finding)
-            if len(seen) > AUDIT_FINDINGS[state.config.depth]:
-                omitted += 1
-                continue
-        if taken := _accepted_risk(state, finding):
+        if not reconciled:
+            candidates = reconcile_candidates(candidates, known)
+        limit = AUDIT_FINDINGS[state.config.depth]
+        omitted = max(0, len(candidates) - limit)
+        candidates = candidates[:limit]
+    stale = set(stale or ())
+    for raw, finding, was_fixed in _ordered_findings(state, candidates, known):
+        if taken := _accepted_risk(state, finding, moves):
             accepted_again.append(taken.id)
             continue  # the user has decided this one
         if not auditing:
             verification.assess_finding(finding, raw, sources)
-        repeated = next(
-            (
-                f
-                for f in state.ledger.values()
-                if f.fingerprint == finding.fingerprint
-                and f.status in ("open", "disputed")
-                and (f.id not in added or _said_twice(f, finding))
-            ),
-            None,
-        )
-        if repeated is not None:
-            if finding.evidence_impact == "invalidated":
-                repeated.chosen = True
-                repeated.evidence_impact = finding.evidence_impact
-                repeated.evidence_reason = finding.evidence_reason
-                repeated.evidence_checks = finding.evidence_checks
-            repeated.builder_fixed = False
-            continue  # said again: it is already open
         severity = Severity(finding.severity)
         if finding.evidence_impact == "invalidated":
             finding.chosen = True
@@ -2156,31 +2319,50 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             and not at_or_above(severity, state.floor)
         ):
             finding.chosen = True
-        elif not finding.serious(state.floor, security_check=checked):
-            finding.status, finding.parked_because = "parked", "below the floor"
-        elif (
-            state.round > 1
-            and severity != Severity.CRITICAL
-            and finding.file
-            and finding.file not in changed_paths
-        ):
-            finding.status, finding.parked_because = "parked", "outside this round's changes"
-        elif (auditing or severity != Severity.CRITICAL) and not finding.evidence:
-            # An unsupported claim doesn't cost the builder a round. The
-            # reviewer was asked once for the lines it means (see
-            # ``evidence_request``); it stays in the report, not sent back.
-            finding.status, finding.parked_because = "parked", "no evidence given"
+        # Determine recurrence from the incoming claim alone. Merging may
+        # promote its priority or replace its quote with a narrower one.
+        _classify(state, finding, changed_paths=changed_paths)
+        recurring = was_fixed and finding.status == "open"
+        repeated = next(
+            (
+                f
+                for f in state.ledger.values()
+                if f.status in ("open", "disputed") and _said_twice(f, finding)
+            ),
+            None,
+        )
+        if repeated is not None:
+            prior = reopened_sources.get(repeated.id)
+            if recurring or (prior and same_problem(prior, finding)):
+                confirmed_reopens.add(repeated.id)
+            _update_repeat(repeated, finding, stale)
+            if finding.evidence_impact == "invalidated":
+                repeated.chosen = True
+                repeated.evidence_impact = finding.evidence_impact
+                repeated.evidence_reason = finding.evidence_reason
+                repeated.evidence_checks = finding.evidence_checks
+            repeated.builder_fixed = False
+            continue  # said again: it is already open
         parked = next(
             (
                 f
                 for f in state.ledger.values()
                 if f.status == "parked"
-                and f.fingerprint == finding.fingerprint
-                and (f.id not in added or _said_twice(f, finding))
+                and (
+                    consent_matches(f, finding, moves)
+                    if state.audit and f.opened == 1 and not auditing
+                    else _said_twice(f, finding)
+                )
             ),
             None,
         )
-        if parked is not None and state.audit and parked.opened == 1 and not finding.chosen:
+        if (
+            parked is not None
+            and state.audit
+            and parked.opened == 1
+            and not auditing
+            and not finding.chosen
+        ):
             # From the audit, and still parked: the user read it and left
             # it out. Saying it again doesn't send it to the builder.
             if parked.id not in left_out:
@@ -2188,34 +2370,22 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
             continue
         others += 1
         if parked is not None:
-            # Said again: one entry, not a new id each round. It opens when
-            # it is now serious enough, or now in code that changed.
-            if finding.status != "parked":
-                # Replace the stale description, location and evidence together.
-                finding.id = parked.id
-                state.ledger[parked.id] = finding
-                added.add(finding.id)
-                opened += 1
-                if finding.fingerprint in state.fixed_prints:
-                    state.reopened = True
-            else:
-                if _rank(severity) < _rank(Severity(parked.severity)):
-                    parked.severity = finding.severity
-                if finding.evidence_impact:
-                    parked.evidence_impact = finding.evidence_impact
-                    parked.evidence_reason = finding.evidence_reason
-                    parked.evidence_checks = finding.evidence_checks
-            continue
+            # Classify the combined claim, including any earlier security proof.
+            _update_repeat(finding, parked, stale)
+            finding.id = parked.id
+            if not finding.evidence_impact:
+                finding.evidence_impact = parked.evidence_impact
+                finding.evidence_reason = parked.evidence_reason
+                finding.evidence_checks = parked.evidence_checks
+            _classify(state, finding, changed_paths=changed_paths)
         if finding.status != "parked":
             opened += 1
-            # A fixed finding coming back counts only when it is back in
-            # earnest, not when it returns parked below the floor.
-            if finding.fingerprint in state.fixed_prints:
-                state.reopened = True
-        finding.id = _next_id(state)
+        finding.id = finding.id or _next_id(state)
+        if recurring:
+            confirmed_reopens.add(finding.id)
         state.ledger[finding.id] = finding
-        added.add(finding.id)
 
+    _expire_unrefreshed(state, stale)
     # In a loop that began with an audit, the chosen findings are the
     # requirements: a vague "improve it" must not become one never met.
     checked_rows = _merge_requirements(
@@ -2275,7 +2445,12 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
         opened += 1
         state.ledger[finding.id] = finding
 
-    blocking = len(state.blocking())
+    blockers = state.blocking()
+    # Confirmation used the original source. Merging a narrower display quote
+    # can change the span without undoing that confirmation.
+    if any(f.id in confirmed_reopens for f in blockers):
+        state.reopened = True
+    blocking = len(blockers)
     previous_blocking = state.rounds[-1].open_blocking if state.rounds else None
     # A round can only fail to make progress when there was something to
     # fix: rounds spent only on checks (0 blocking) don't count as stalled.
@@ -2316,57 +2491,113 @@ def apply_review(state: LoopState, reply: ReviewReply, changed_paths: set[str]) 
     )
 
 
-#: Further apart than this, the same words can be about another place.
-_NEARBY_LINES = 30
-
-
 def _code(text: str) -> str:
     lines = (re.sub(r"^\s*(?:\d+\s*[:|]\s*)?[+-]?", "", line) for line in text.split("\n"))
     return re.sub(r"[\s`]+", "", "".join(lines))
 
 
 def same_problem(a: Finding, b: Finding) -> bool:
-    """Whether two findings with one title in one file are about the same code.
+    from .quotes import same_source
 
-    Models quote more or less of a line from one time to the next, so one
-    quote may be part of the other. Anything less alike is taken for
-    another problem: being asked twice beats not being asked.
-    """
-    if a.fingerprint != b.fingerprint:
-        return False
-    if a.key or b.key or a.requirement_id:
-        return True
-    if a.line and b.line and abs(a.line - b.line) > _NEARBY_LINES:
-        return False
-    one, two = sorted((_code(a.evidence), _code(b.evidence)), key=len)
-    if one == two:
-        return True
-    return len(one) >= 8 and one in two
+    return same_source(a, b)
 
 
 def _said_twice(a: Finding, b: Finding) -> bool:
-    """Within one reply: the same problem, or it again without its quote."""
-    if same_problem(a, b):
-        return True
-    near = not (a.line and b.line) or abs(a.line - b.line) <= _NEARBY_LINES
-    return a.fingerprint == b.fingerprint and near and not (a.evidence and b.evidence)
+    from .quotes import matches_finding
+
+    return matches_finding(a, b, allow_missing=True)
 
 
-def _accepted_risk(state: LoopState, finding: Finding) -> Finding | None:
+def _classify(state, finding, *, changed_paths=None):
+    """Apply eligibility after merging. Dedicated security checks cover the whole diff."""
+    dedicated = changed_paths is None
+    checked = dedicated or state.config.security != "off"
+    critical = finding.severity == Severity.CRITICAL.value
+    if finding.chosen:
+        finding.status, finding.parked_because = "open", ""
+        return
+    reason = ""
+    if not finding.serious(state.floor, security_check=checked):
+        reason = "below the floor"
+    elif (
+        not dedicated
+        and state.round > 1
+        and not critical
+        and finding.file
+        and finding.file not in changed_paths
+    ):
+        reason = "outside this round's changes"
+    elif not finding.evidence and (
+        not critical
+        or (
+            not dedicated
+            and ((state.audit and state.round == 1) or finding.category == security.CATEGORY)
+        )
+    ):
+        reason = "no evidence given"
+    finding.status = "parked" if reason else "open"
+    finding.parked_because = reason
+
+
+def _expire_unrefreshed(state, stale):
+    """Expire unmatched quotes after matching but before sending work to the builder."""
+    for key in stale:
+        item = state.ledger.get(key)
+        if item and item.status in ("open", "disputed", "parked"):
+            if (
+                state.audit
+                and item.opened == 1
+                and item.status == "parked"
+                and item.side == "after"
+            ):
+                item.audit_quote = item.evidence
+            item.evidence = item.side = ""
+            item.end_line = None
+
+
+def _update_repeat(kept: Finding, incoming: Finding, stale) -> None:
+    from .quotes import reconcile
+
+    if _rank(Severity(incoming.severity)) < _rank(Severity(kept.severity)):
+        for field_name in ("body", "impact", "reproduce", "suggestion", "test"):
+            if value := getattr(incoming, field_name):
+                setattr(kept, field_name, value)
+    # Retain priority and the user decision, but never transfer obsolete proof.
+    if kept.id in stale:
+        stale.remove(kept.id)
+        kept.evidence, kept.side = incoming.evidence, incoming.side
+        kept.line, kept.end_line = incoming.line, incoming.end_line
+        kept.reported_line = incoming.reported_line
+    if incoming.id in stale:
+        stale.remove(incoming.id)
+        incoming = replace(
+            incoming,
+            evidence=kept.evidence,
+            side=kept.side,
+            line=kept.line,
+            end_line=kept.end_line,
+            reported_line=kept.reported_line,
+        )
+    reconcile(kept, incoming, prefer_specific=True)
+
+
+def _accepted_risk(state: LoopState, finding: Finding, moves) -> Finding | None:
     """The risk the user accepted that this finding repeats, and is no worse than."""
+    from .quotes import consent_matches
+
     return next(
         (
             f
             for f in state.ledger.values()
-            if f.status == "accepted"
-            and same_problem(f, finding)
-            and at_or_above(Severity(f.severity), Severity(finding.severity))
+            if f.status == "accepted" and consent_matches(f, finding, moves)
         ),
         None,
     )
 
 
-def apply_security(state: LoopState, scan: list[dict], reply: ReviewReply | None) -> str:
+def apply_security(
+    state: LoopState, scan: list[dict], reply: ReviewReply | None, *, moves=None, stale=()
+) -> str:
     """Fold a security check into the ledger. What follows it:
 
     ``""`` nothing holds up approval; ``"fix"`` the builder has work;
@@ -2375,56 +2606,51 @@ def apply_security(state: LoopState, scan: list[dict], reply: ReviewReply | None
     """
     known = {f.file for f in state.ledger.values() if f.file}
     again: list[str] = []
-    added: set[str] = set()  # this check's own: two places can share a title
+    added: list[str] = []  # this check's own: two places can share a title
     unsupported = False
-    for raw in [*scan, *(reply.findings if reply else [])]:
-        own = bool(raw.get("key"))
-        finding = Finding(
-            id="",
-            severity=_severity(raw.get("severity")),
-            file=str(raw["file"]) if own else normal_path(str(raw.get("file") or ""), known),
-            line=_line(raw.get("line")),
-            title=str(raw.get("title") or "").strip()[:200] or "(untitled)",
-            body=str(raw.get("body") or "").strip()[:2000],
-            suggestion=str(raw.get("suggestion") or "").strip()[:2000],
-            evidence=_evidence(raw.get("evidence")),
-            reproduce=str(raw.get("reproduce") or "").strip()[:1000],
-            impact=str(raw.get("impact") or "").strip()[:1000],
-            test=str(raw.get("test") or "").strip()[:1000],
-            category=security.CATEGORY,
-            opened=state.round,
-            key=str(raw.get("key") or ""),
-        )
-        if _accepted_risk(state, finding):
+    stale = set(stale)
+    rows = [*scan, *(reply.findings if reply else [])]
+    for _, finding, _ in _ordered_findings(state, rows, known, dedicated=True):
+        if _accepted_risk(state, finding, moves):
             continue
-        if any(_said_twice(state.ledger[i], finding) for i in added):
+        twin = next((state.ledger[i] for i in added if _said_twice(state.ledger[i], finding)), None)
+        if twin:
+            _update_repeat(twin, finding, stale)
+            _classify(state, twin)
             continue
         matches = [
             f
             for f in state.ledger.values()
-            if f.fingerprint == finding.fingerprint and f.id not in added and f.status != "accepted"
+            if f.id not in added
+            and f.status != "accepted"
+            and (
+                same_problem(f, finding)
+                if f.status in ("fixed", "withdrawn")
+                else _said_twice(f, finding)
+            )
         ]
-        # A fix changes the code that is quoted, so the title is enough to
-        # call it the same problem still there; the same code comes first.
+        # Prefer an exact match over an earlier report without verified proof.
         earlier = next((f for f in matches if same_problem(f, finding)), (matches or [None])[0])
         if earlier is not None and earlier.status in ("open", "disputed"):
+            _update_repeat(earlier, finding, stale)
             continue
-        serious = finding.serious(state.floor, security_check=True)
-        if earlier is not None and not serious:
-            continue
-        if not serious:
-            finding.status, finding.parked_because = "parked", "below the floor"
-        elif not finding.evidence and finding.severity != Severity.CRITICAL.value:
-            finding.status, finding.parked_because = "parked", "no evidence given"
+        if earlier is not None and earlier.status == "parked":
+            _update_repeat(finding, earlier, stale)
+        _classify(state, finding)
+        if finding.parked_because == "no evidence given":
             unsupported = True
         elif earlier is not None and earlier.status in ("fixed", "withdrawn"):
+            if finding.status == "parked":
+                continue
             # The models had settled it between them, and it is still there.
             finding.dispute = earlier.dispute
             finding.reviewer_note = earlier.reviewer_note
             again.append(earlier.id)
         finding.id = earlier.id if earlier is not None else _next_id(state)
+        stale.discard(finding.id)  # This pass supplied a replacement for the historical record.
         state.ledger[finding.id] = finding
-        added.add(finding.id)
+        added.append(finding.id)
+    _expire_unrefreshed(state, stale)
     if not state.blocking():
         objected = reply is not None and reply.verdict != "approve"
         return "unclear" if objected and (unsupported or not reply.findings) else ""
@@ -2488,6 +2714,7 @@ def accept_risks(state: LoopState, ids: list[str], reason: str) -> list[Finding]
     chosen = [f for f in security.problems(state) if f.id in ids]
     for finding in chosen:
         finding.status, finding.closed = "accepted", state.round
+        finding.consent_tree = state.last_tree
         finding.accepted = " ".join(reason.split())[:500]
     return chosen
 
@@ -2639,7 +2866,7 @@ def fix_message(state: LoopState, reviewer_name: str, why: str) -> str:
     findings = state.blocking()
     listed = []
     for f in findings:
-        where = f"{f.file}:{f.line}" if f.line else f.file
+        where = f.location
         item = f"{f.id} [{f.severity}] {where} — {f.title}"
         if f.reviewer_note:
             # The original quote may already have been fixed. Keep the current
@@ -2762,6 +2989,7 @@ def rule_on_dispute(state: LoopState, builder_is_right: bool) -> None:
         if finding.category == security.CATEGORY:
             # Also settled for the security check, which would raise it again.
             finding.status = "accepted"
+            finding.consent_tree = state.last_tree
             finding.accepted = f"you agreed with the builder: {finding.dispute}"
         for i, row in enumerate(state.requirements, 1):
             if finding.requirement_id == f"R{i}":
@@ -2963,12 +3191,20 @@ def _security_progress(state):
         if not record:
             return "Pending", "Pending"
         return "Incomplete", "Incomplete"  # Only historical results available.
+    if record.get("audit_scope"):
+        return "Not run · audit excerpts only", "Completed" if record.get(
+            "reviewed"
+        ) else "Incomplete"
     if record.get("scan_error"):
         scan = "Failed" if state.scan_failed else "Skipped by user after failure"
     else:
         scan = "Partial" if record.get("unscanned") else "Completed"
     if record.get("reviewed"):
         review = "Completed"
+    elif record.get("evidence_gap"):
+        review = "Incomplete · unverified evidence"
+    elif security.coverage_gap(state):
+        review = "Incomplete · missing patches"
     elif record.get("review_failed"):
         review = "Failed"
     elif state.scan_failed:
@@ -3118,6 +3354,10 @@ def needs_manual_review(state, *, require_checks=True):
 
 
 def stop_title(state: LoopState, stop: Stop | None) -> str:
+    if stop == Stop.FAILED and state.security.get("evidence_gap"):
+        return "Paused: security evidence needs another check"
+    if stop == Stop.FAILED and security.coverage_gap(state):
+        return "Paused: security review incomplete"
     if stop == Stop.SECURITY and only_templates_left(state):
         return "Paused: environment template needs local inspection"
     if state.paused_for_verification:
@@ -3184,7 +3424,7 @@ def report(
             fence = "~" * max(3, longest + 1)
             return f"{label}:\n\n{fence}text\n{text}\n{fence}"
 
-        where = f"{finding.file}:{finding.line}" if finding.line else finding.file
+        where = finding.location
         lines.append(f"**{finding.id} · {finding.title}** ({finding.severity}, {where})")
         if finding.reviewer_note and finding.body:
             # The latest note alone can be as short as "still not fixed".
@@ -3353,6 +3593,40 @@ def report(
             )
         )
 
+        current = verification.current(state)
+        fresh = [
+            ref
+            for ref, check in verification.numbered(state)
+            if check.get("after_review") and check in current
+        ]
+        if fresh:
+            lines.append(
+                "Verification update · The reviewer’s notes above predate these passing checks "
+                "on the current files: " + ", ".join(fresh) + ". See Verification commands."
+            )
+        elif (
+            state.reviewer_approved
+            and state.checks_ok()
+            and current
+            and len(current) == len(state.checks)
+            and any(c.get("attempts") for c in current)
+        ):
+            lines.append(
+                "Latest verification · All recorded checks passed on the current files. "
+                "The reviewer’s notes above may describe earlier attempts."
+            )
+
+    if verification.runtime_unconfirmed(state):
+        lines.append(
+            "Latest verification · Runtime health remains unconfirmed on the current files."
+        )
+    from .security_batches import saved_record, provisional_count
+
+    provisional = (
+        len(saved_record(state.security).get("pending_scan", []))
+        + provisional_count(state.security)
+        + len(state.security_questions)
+    )
     if checked := security.section(state):
         if state.security.get("tree") != verification.snapshot(state):
             checked = "Earlier snapshot · Recheck security on the current files.\n\n" + checked
@@ -3360,10 +3634,16 @@ def report(
         lines.append(checked)
     boundaries.append(
         (
-            f"Findings · {len(state.ledger)} total · {len(state.by_status('parked'))} parked",
+            f"Findings · {len(state.ledger)} total · {len(state.by_status('parked'))} parked"
+            + (f" · {provisional} provisional" if provisional else ""),
             len(lines),
         )
     )
+    if state.clarification_history:
+        lines.append(
+            "Security clarifications\n\n"
+            + "\n".join(f"- {entry}" for entry in state.clarification_history)
+        )
     if state.ledger:
         lines.append(_findings_table(state))
     counts = {
@@ -3373,17 +3653,24 @@ def report(
     lines.append(
         "Findings: " + ", ".join(f"{n} {s}" for s, n in counts.items() if n)
         if any(counts.values())
+        else f"Findings pending · {provisional} provisional security alerts"
+        if provisional
         else "Findings pending · no reviewer verdict"
         if not state.round
         and state.stopped_in == Phase.REVIEW.value
         and stop in (Stop.FAILED, Stop.STOPPED, Stop.LIMIT)
+        else "Findings: no open findings after clarification"
+        if state.clarification_history
         else "Findings: none"
     )
     open_items = [f for f in state.ledger.values() if f.status in ("open", "disputed")]
     if open_items:
         lines.append(
             ("Suggested for fixing:\n" if audit_waiting else "Still open:\n")
-            + "\n".join(f"- {f.id} [{f.severity}] {f.file} — {f.title}" for f in open_items)
+            + "\n".join(
+                f"- {f.id} [{f.severity}] {f.location if f.side else f.file} — {f.title}"
+                for f in open_items
+            )
         )
     claimed = [f.id for f in open_items if f.builder_fixed and f.status == "open"]
     if claimed:
@@ -3400,7 +3687,10 @@ def report(
             ("Listed, not suggested (" if audit_waiting else "Not sent back (")
             + ", ".join(sorted({f.parked_because for f in parked}))
             + "):\n"
-            + "\n".join(f"- {f.id} [{f.severity}] {f.file} — {f.title}" for f in parked)
+            + "\n".join(
+                f"- {f.id} [{f.severity}] {f.location if f.side else f.file} — {f.title}"
+                for f in parked
+            )
         )
     for f in state.ledger.values():
         if f.evidence_impact == "unaffected" and f.status not in ("fixed", "withdrawn"):

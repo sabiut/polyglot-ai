@@ -1485,6 +1485,7 @@ class ReviewLoop:
         """Drop stale findings before offering a fresh, read-only audit."""
         state = self.state
         state.round = state.preexisting = 0
+        state.security = {}
         state.ledger.clear()
         state.rounds.clear()
         state.phase = Phase.REVIEW.value
@@ -2052,6 +2053,9 @@ class ReviewLoop:
             if not check.get("unconfirmed_pass")
         ]
         if state.round and found:
+            for check in state.checks:
+                if any(item["identity"] == check.get("identity") for item in found):
+                    check["after_review"] = True
             state.evidence_verified = False
             for row in state.requirements:
                 row["prior"] = True
@@ -2124,7 +2128,18 @@ class ReviewLoop:
         tree = state.last_tree
         # On the very same files only the scan runs again: the two models
         # can agree that a key it found is harmless, but not settle it.
-        done = state.security_done and bool(state.security)
+        from polyglot_ai.core.review.security_batches import (
+            scope,
+            previews,
+            checkpoint_fields,
+            claim_fields,
+        )
+
+        scope_id = scope(state)
+        same_scope = (
+            state.security.get("scope_id") == scope_id and state.security.get("tree") == tree
+        )
+        done = state.security_done and same_scope
         reviewed = done and bool(state.security.get("reviewed"))
         panel._set_streaming_ui(True)
         panel._set_agent_status("Security check · looking for secrets...")
@@ -2132,14 +2147,33 @@ class ReviewLoop:
         record: dict = {
             "tree": tree,
             "areas": touched,
+            "scope_id": scope_id,
             "needed": bool(touched) or state.config.security == "always",
             "reviewed": reviewed,
         }
+        if state.security.get("tree") == tree:
+            record.update(claim_fields(state.security))
+            if record.get("retained") or record.get("recovery_required"):
+                record["needed"] = True
+        if same_scope:
+            record.update(checkpoint_fields(state.security))
+            for field in (
+                "batches_done",
+                "batches_total",
+                "required_files",
+                "outstanding",
+                "dependencies",
+                "pending_findings",
+            ):
+                if field in state.security:
+                    record[field] = state.security[field]
         scan = []
         try:
             found = await self.tracker.new_secrets(state.base_tree, tree)
             scan = security.secret_findings(found["rows"])
-            record.update(files=found["files"], unscanned=found["unscanned"])
+            record.update(
+                files=found["files"], unscanned=found["unscanned"], pending_scan=previews(scan)
+            )
         except (TrackingError, OSError, ValueError) as error:
             logger.warning("review loop: the secret scan failed", exc_info=True)
             record["scan_error"] = str(error)[:300].rstrip(".") or type(error).__name__
@@ -2166,11 +2200,18 @@ class ReviewLoop:
         ):
             # Only binary or withheld files: there is nothing a retry could
             # deliver. Finish, and let the report say what was not read.
+            if record.get("retained") or record.get("recovery_required"):
+                return (
+                    Stop.FAILED,
+                    "Saved security findings need review but no readable patches are available.",
+                )
             record["no_text"] = True
         if record["needed"] and not reviewed and not record.get("no_text"):
             result = await self._security_review(cumulative, touched)
             if isinstance(result, tuple):
-                if result[0] == Stop.FAILED:
+                if result[0] == Stop.FAILED and not (
+                    record.get("coverage_gap") or record.get("evidence_gap")
+                ):
                     record["review_failed"] = True
                 return result
             reply = result
@@ -2183,13 +2224,38 @@ class ReviewLoop:
                 )
             self.ensure_active()
         before = set(state.ledger)
-        what_next = apply_security(state, scan, reply)
+        from polyglot_ai.core.review.quotes import review_context
+
+        context = await asyncio.to_thread(review_context, state, self.tracker, tree)
+        self.ensure_active()
+        what_next = apply_security(state, scan, reply, **context)
         if what_next == "unclear":
+            # Defensive fallback for a verdict outside the shared batch protocol.
+            # Normal batches reject unsupported claims before saving a receipt.
             record["review_failed"] = True
+            for key in (
+                "receipts",
+                "splits",
+                "batch_key",
+                "batch_paths",
+                "batches_done",
+                "batches_total",
+                "outstanding",
+            ):
+                record.pop(key, None)
             return (
                 Stop.FAILED,
                 "The security check objected without showing a problem. Run it again.",
             )
+        record.pop("receipts", None)
+        record.pop("splits", None)
+        record.pop("batch_paths", None)
+        record.pop("required_paths", None)
+        record.pop("paths_digest", None)
+        record.pop("retained", None)
+        record.pop("claim_digest", None)
+        record.pop("pending_scan", None)
+        record.pop("pending_findings", None)
         state.security = {**record, "reviewed": reviewed or reply is not None}
         if what_next or not done:
             add_review_card(
@@ -2202,7 +2268,7 @@ class ReviewLoop:
             return Stop.SECURITY, state.stop_detail
         return (None, "") if what_next == "fix" else None
 
-    async def _security_review(self, cumulative, touched: list[str]):
+    async def _security_review(self, cumulative, touched: list[str], *, audit=False):
         """The reviewer's ``ReviewReply`` on security alone, or ``(Stop, detail)``."""
         from polyglot_ai.core.ai.tools.definitions import TOOL_DEFINITIONS
         from polyglot_ai.core.review.loop_reviewer import (
@@ -2234,54 +2300,94 @@ class ReviewLoop:
                 return cumulative.summary()
             return cumulative.for_path(path) or f"{path} did not change."
 
-        budget = review_diff_chars(model_id)
+        from polyglot_ai.core.review import security_batches as engine
+
         evidence = security.SecurityDelivery(
             cumulative, all_paths=state.config.security == "always"
         )
-        result = ReviewRound(reply=None, text="")
-        # A medium finding goes back to the builder at most floors, a high
-        # one at all of them: either needs the lines that show it.
+        record = state.security
+        tree = state.pending_tree if audit else state.last_tree
         floor = max(state.floor, security.FLOOR, key=lambda s: SEVERITY_ORDER.index(s))
+        plan = await engine.prepare(
+            state,
+            cumulative,
+            engine.recovery_scope(record, evidence.required, cumulative),
+            review_diff_chars(model_id),
+            tracker=None if audit else self.tracker,
+            before=state.base_tree,
+            after=tree,
+            scope_id=engine.digest(["audit", tree, engine.scope(state)]) if audit else None,
+            claim_scope=engine.digest(["audit" if audit else "build", state.base_tree, tree]),
+            validate=await asyncio.to_thread(
+                engine.snapshot_validator,
+                self.tracker,
+                tree,
+                base=None if audit else state.base_tree,
+                renames={f.path: f.old_path for f in cumulative.files if f.old_path},
+            ),
+        )
+
+        class Changed(Exception):
+            pass
+
+        async def guard():
+            self.ensure_active()
+            if plan.index and await self.tracker.snapshot() != tree:
+                raise Changed
+
+        async def ask(label, payload, received, before_correction):
+            panel._set_agent_status(label)
+            request = security.request(state, payload, cumulative.summary()[:3000], touched)
+            result = ReviewRound(reply=None, text="")
+            try:
+                await run_review(
+                    provider,
+                    model_id,
+                    security.system_prompt(related_files=related, audit=audit),
+                    request,
+                    tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
+                    execute=execute,
+                    loop_changes=loop_changes,
+                    max_tool_rounds=DEPTH_TOOL_ROUNDS[state.config.depth],
+                    ensure_active=self.ensure_active,
+                    check_checkout=self._require_checkout if self.state.pr_checkout else None,
+                    on_status=lambda text: panel._set_agent_status(f"{label} · {text}"),
+                    result=result,
+                    follow_up=lambda reply: evidence_request(reply, floor),
+                    merge_correction=False,
+                    before_correction=before_correction,
+                    on_prompt=lambda text: received(text if request in text else ""),
+                )
+            except ReviewerFailed as error:
+                if error.kind == "context":
+                    raise engine.ResizeBatch from error
+                raise
+            finally:
+                self._record_requests(
+                    f"security {state.round}", state.reviewer_id, result.requests, result.metrics
+                )
+            self.ensure_active()
+            return result.reply
+
         try:
-            await run_review(
-                provider,
-                model_id,
-                security.system_prompt(related_files=related),
-                security.request(
-                    state, evidence.render(budget), cumulative.summary()[:3000], touched
-                ),
-                resize_prompt=lambda percent: security.request(
-                    state,
-                    evidence.render(budget * percent // 100),
-                    cumulative.summary()[:3000],
-                    touched,
-                ),
-                tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
-                execute=execute,
-                loop_changes=loop_changes,
-                max_tool_rounds=DEPTH_TOOL_ROUNDS[state.config.depth],
-                ensure_active=self.ensure_active,
-                check_checkout=self._require_checkout if self.state.pr_checkout else None,
-                on_status=lambda text: panel._set_agent_status(f"Security check · {text}"),
-                result=result,
-                follow_up=lambda reply: evidence_request(reply, floor),
-                on_prompt=evidence.prompt,
-                on_delivery=evidence.delivery.tool,
-                request_missing=evidence.request_missing,
+            return await engine.run_batches(plan, ask, guard=guard, checkpoint=self._save)
+        except Changed:
+            state.security = {}
+            return (
+                Stop.CHANGED,
+                "Files changed during the security check. Review the updated files.",
             )
         except ReviewerFailed as error:
             if error.kind in LIMIT_KINDS:
                 return Stop.LIMIT, f"{reviewer}: {error.kind.replace('_', ' ')}."
             return Stop.FAILED, f"The security check's request failed: {str(error)[:300]}"
-        finally:
-            self._record_requests(
-                f"security {state.round}", state.reviewer_id, result.requests, result.metrics
-            )
-        if result.reply is None:
-            return Stop.FAILED, "The security check's reply had no verdict the app could read."
-        if problem := evidence.problem():
-            return Stop.FAILED, problem
-        return result.reply
+        except engine.Incomplete as error:
+            if record.get("coverage_gap"):
+                return Stop.FAILED, (
+                    "Security review incomplete. Some required patches could not be delivered. "
+                    "Completed batches are saved. Continue the security review to retry the remaining patches."
+                )
+            return Stop.FAILED, str(error)
 
     async def _approved(self, cumulative) -> None:
         """Record what the reviewer approved, and ask the builder for a commit message.
@@ -2538,6 +2644,12 @@ class ReviewLoop:
         delivered = delivery.seen
         resume_note = delivery.resume_note()
         maximum = budget
+        from polyglot_ai.core.review import security_batches as engine
+
+        if state.questions_tree != state.pending_tree:
+            state.security_questions.clear()
+            self.state.security_questions.clear()
+            self.state.questions_tree = state.questions_tree = state.pending_tree
 
         def render_request(percent):
             budget = maximum * percent // 100
@@ -2546,6 +2658,8 @@ class ReviewLoop:
             request = review_request(
                 state, delta, changes.summary()[:3000], impact if percent >= 50 else ""
             )
+            if question := engine.clarification(state):
+                request += "\n" + question
             if cumulative.templates:
                 request += (
                     "\nUse the local template validation in the patches as evidence for placeholder "
@@ -2594,6 +2708,29 @@ class ReviewLoop:
                     f"review {state.round}", state.reviewer_id, result.requests, result.metrics
                 )
 
+        async def verify_reply(reply):
+            if not (
+                any(
+                    str(row.get("category")).strip().lower() == security.CATEGORY
+                    for row in reply.findings
+                )
+                or any(entry.get("status") == "withdrawn" for entry in reply.previous)
+            ):
+                return
+            verify = await asyncio.to_thread(
+                engine.snapshot_validator,
+                self.tracker,
+                state.pending_tree,
+                base=state.base_tree,
+                renames={f.path: f.old_path for f in cumulative.files if f.old_path},
+            )
+            await asyncio.to_thread(engine.verify_review, reply, verify, state.ledger)
+            self.ensure_active()
+            engine.review_questions(state, reply)
+            # A failed correction must preserve questions, but only a validated
+            # round may remove them from the saved state.
+            self.state.security_questions.update(state.security_questions)
+
         try:
             await run_review(
                 provider,
@@ -2604,6 +2741,7 @@ class ReviewLoop:
                 prefix=self.reviewer_prefix,
                 on_prompt=delivery.prompt,
                 request_missing=delivery.request_missing,
+                verify_reply=verify_reply,
                 on_delivery=delivery.tool,
                 tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
                 execute=execute,
@@ -2619,6 +2757,7 @@ class ReviewLoop:
                 follow_up=lambda reply: (
                     review_conflict(state, reply)
                     or verification.impact_problem(state, reply)
+                    or engine.clarification(state)
                     or evidence_request(reply, state.floor)
                     or (
                         verification.evidence_problem(state, reply.requirements, cumulative.patches)
@@ -2657,6 +2796,9 @@ class ReviewLoop:
             )
             return "done", Stop.CHANGED
         self.ensure_active()
+        if question := engine.clarification(state):
+            self.state.stop_detail = question
+            return "done", Stop.FAILED
         if conflict := review_conflict(state, result.reply):
             self.state.stop_detail = conflict + " Retry the review."
             return "done", Stop.FAILED
@@ -2669,7 +2811,11 @@ class ReviewLoop:
         problem = verification.evidence_problem(
             state, result.reply.requirements, cumulative.patches
         )
-        apply_review(state, result.reply, changes.paths)
+        from polyglot_ai.core.review.quotes import review_context
+
+        context = await asyncio.to_thread(review_context, state, self.tracker, state.pending_tree)
+        self.ensure_active()
+        apply_review(state, result.reply, changes.paths, **context)
         verification.note_known_checks(state)
         verification.replace_invalidated(state, reviewed=True)
         state.evidence_verified = bool(
@@ -2712,6 +2858,8 @@ class ReviewLoop:
         for field in (
             "last_tree",
             "pending_tree",
+            "security_questions",
+            "clarification_history",
             "round",
             "rounds",
             "ledger",
@@ -2875,6 +3023,7 @@ class ReviewLoop:
         depth = state.config.depth
         read_tool, related, _indexer = self._reading_tools(depth)
         inspected: set[str] = set()
+        excerpts = {}
 
         def record_read(call, original, sent):
             if (
@@ -2887,6 +3036,7 @@ class ReviewLoop:
                     self.tracker.root, json.loads(call.arguments)["path"]
                 )
                 inspected.add(relative)
+                excerpts[relative] = sent
 
         outline = ""
         if (
@@ -2906,37 +3056,50 @@ class ReviewLoop:
                     "review loop: could not list the project for the audit", exc_info=True
                 )
         result = ReviewRound(reply=None, text="")
-        try:
-            await run_review(
-                provider,
-                model_id,
-                audit_system_prompt(state.floor, depth, related_files=related),
-                audit_request(state, outline),
-                resize_prompt=lambda percent: audit_request(
-                    state, outline[: len(outline) * percent // 100]
-                ),
-                tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
-                execute=read_tool,
-                on_delivery=record_read,
-                # Nothing has changed yet: there is no diff to ask for.
-                loop_changes=lambda path, scope="round": "Nothing has been changed yet.",
-                # An audit reads far more than a review of one change.
-                max_tool_rounds=DEPTH_TOOL_ROUNDS[depth] * 2,
-                ensure_active=self.ensure_active,
-                check_checkout=self._require_checkout if self.state.pr_checkout else None,
-                on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
-                result=result,
-                follow_up=lambda reply: evidence_request(reply, state.floor),
-                images=_reviewer_images(state, model_id, provider),
-            )
-        except ReviewerFailed as error:
-            if error.kind in LIMIT_KINDS:
-                return Stop.LIMIT, f"{reviewer}: {error.kind.replace('_', ' ')}."
-            return Stop.FAILED, f"The reviewer's request failed: {str(error)[:300]}"
-        finally:
-            # Tokens a failed or stopped audit used are still in the report.
-            self._record_requests("audit", state.reviewer_id, result.requests, result.metrics)
-            panel._set_agent_status("Review loop · recording the audit...")
+        from polyglot_ai.core.review import security_batches as engine
+
+        if state.security.get("audit_scope") and not state.security.get("reviewed"):
+            if state.security.get("tree") != state.pending_tree:
+                return self._invalidate_audit()
+            if state.pr_checkout:
+                await self._require_checkout()
+            saved = await engine.restore_audit(state, read_tool)
+            if saved is None:
+                return self._invalidate_audit()
+            excerpts, result.reply = saved
+            inspected.update(excerpts)
+        else:
+            try:
+                await run_review(
+                    provider,
+                    model_id,
+                    audit_system_prompt(state.floor, depth, related_files=related),
+                    audit_request(state, outline),
+                    resize_prompt=lambda percent: audit_request(
+                        state, outline[: len(outline) * percent // 100]
+                    ),
+                    tools=tool_definitions(TOOL_DEFINITIONS, related_files=related),
+                    execute=read_tool,
+                    on_delivery=record_read,
+                    # Nothing has changed yet: there is no diff to ask for.
+                    loop_changes=lambda path, scope="round": "Nothing has been changed yet.",
+                    # An audit reads far more than a review of one change.
+                    max_tool_rounds=DEPTH_TOOL_ROUNDS[depth] * 2,
+                    ensure_active=self.ensure_active,
+                    check_checkout=self._require_checkout if self.state.pr_checkout else None,
+                    on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
+                    result=result,
+                    follow_up=lambda reply: evidence_request(reply, state.floor),
+                    images=_reviewer_images(state, model_id, provider),
+                )
+            except ReviewerFailed as error:
+                if error.kind in LIMIT_KINDS:
+                    return Stop.LIMIT, f"{reviewer}: {error.kind.replace('_', ' ')}."
+                return Stop.FAILED, f"The reviewer's request failed: {str(error)[:300]}"
+            finally:
+                # Tokens a failed or stopped audit used are still in the report.
+                self._record_requests("audit", state.reviewer_id, result.requests, result.metrics)
+                panel._set_agent_status("Review loop · recording the audit...")
         if await self.tracker.snapshot() != state.pending_tree:
             return self._invalidate_audit()
         self.ensure_active()
@@ -2953,7 +3116,90 @@ class ReviewLoop:
                 Stop.FAILED,
                 "The reviewer requested changes without listing any findings. Retry the audit.",
             )
-        apply_review(state, result.reply, set())
+        if state.config.security != "off":
+            from polyglot_ai.core.review.loop_changes import Changes, FileChange
+
+            # Ordinary audit claims cannot gain security priority from an invented quote.
+            security_rows = [
+                row
+                for row in result.reply.findings
+                if str(row.get("category")).strip().lower() == security.CATEGORY
+            ]
+            if security_rows:
+                verify = await asyncio.to_thread(
+                    engine.snapshot_validator, self.tracker, state.pending_tree
+                )
+                await asyncio.to_thread(engine.verify_review, result.reply, verify, state.ledger)
+
+            material = Changes(
+                [FileChange("inspected", p) for p in sorted(inspected)],
+                {
+                    p: "Audit excerpt (existing code)\n"
+                    + "".join("+" + line + "\n" for line in text.splitlines())
+                    for p, text in excerpts.items()
+                },
+            )
+            touched = security.areas(material)
+            if touched or state.config.security == "always":
+                record = self.state.security
+                if not record.get("audit_scope") or record.get("tree") != state.pending_tree:
+                    self.state.security = record = engine.save_audit(
+                        self.state, state.pending_tree, excerpts, result.reply
+                    )
+                record.update(
+                    audit_scope=True,
+                    tree=state.pending_tree,
+                    needed=True,
+                    areas=touched,
+                    reviewed=False,
+                )
+                extra = await self._security_review(material, touched, audit=True)
+                if isinstance(extra, tuple):
+                    return extra
+                if await self.tracker.snapshot() != state.pending_tree:
+                    return self._invalidate_audit()
+                self.ensure_active()
+                for item in extra.findings:
+                    item["category"] = security.CATEGORY
+                result.reply.findings.extend(extra.findings)
+                record.update(reviewed=True)
+                for key in (
+                    "receipts",
+                    "splits",
+                    "pending_findings",
+                    "batch_paths",
+                    "required_paths",
+                    "paths_digest",
+                    "audit_paths",
+                    "audit_reply",
+                    "audit_digest",
+                    "retained",
+                    "claim_digest",
+                ):
+                    record.pop(key, None)
+            elif self.state.security.get("audit_scope"):
+                self.state.security = {}
+        from polyglot_ai.core.review.loop import reconcile_candidates
+
+        # Validate the actual evidence that will enter the ledger after merging.
+        has_security = any(
+            str(row.get("category")).strip().lower() == security.CATEGORY
+            for row in result.reply.findings
+        )
+        if has_security:
+            verify = await asyncio.to_thread(
+                engine.snapshot_validator, self.tracker, state.pending_tree
+            )
+            await asyncio.to_thread(
+                engine.verify_review, result.reply, verify, state.ledger, audit=True
+            )
+        result.reply.findings = reconcile_candidates(result.reply.findings, set())
+        if has_security:
+            await asyncio.to_thread(
+                engine.verify_review, result.reply, verify, state.ledger, audit=True
+            )
+            self.ensure_active()
+        apply_review(state, result.reply, set(), reconciled=True)
         tests = sum(_is_test(path) for path in inspected)
         state.rounds[0].coverage = (
             f"Audit coverage · {len(inspected)} distinct file{'s' if len(inspected) != 1 else ''} read, "
@@ -4712,6 +4958,15 @@ def next_step(state: LoopState) -> tuple[str, str]:
             "**Continue without the scan** goes on without having looked, and the report says so.",
         )
     if state.security_pending:
+        if (
+            security.coverage_gap(state)
+            or state.security.get("batches_done")
+            or state.security.get("evidence_gap")
+        ):
+            return (
+                "Continue security review",
+                f"**Next:** {reviewer} reviews outstanding patches. The app rechecks the snapshot before approval.",
+            )
         return (
             "Start security check",
             f"**Next:** {reviewer} checks the approved changes for security problems. Click "

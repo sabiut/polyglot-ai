@@ -77,6 +77,10 @@ def _since(review: PrReview) -> str:
         )
         if n
     ]
+    from ..security_batches import provisional_count, saved_record
+
+    if provisional_count(review.security) or saved_record(review.security).get("recovery_required"):
+        parts.append("security findings pending")
     return " · ".join(parts) or "it had no findings, and there are no new ones"
 
 
@@ -86,6 +90,12 @@ def _tally(review: PrReview) -> str:
         for severity in ("critical", "high", "medium", "low", "info")
         if (n := sum(f.severity == severity for f in review.findings))
     ]
+    from ..security_batches import provisional_count, saved_record
+
+    if pending := provisional_count(review.security):
+        counts.append(f"{pending} provisional security finding" + ("s" if pending != 1 else ""))
+    if saved_record(review.security).get("recovery_required"):
+        counts.append("security findings pending revalidation")
     return " · ".join(counts) or "none"
 
 
@@ -120,20 +130,41 @@ def _second(review: PrReview, name: str) -> str:
 
 
 def _security(review: PrReview) -> str:
-    record = review.security
+    from ..security_batches import progress
+
+    return " · ".join([_security_result(review), *progress(review.security)])
+
+
+def _security_result(review: PrReview) -> str:
+    from ..security_batches import RECOVERY, saved_record
+
+    record = saved_record(review.security)
     if (
         review.state == State.READY
         and not review.has_security_record()
         and not (record.get("scan_error") or record.get("error"))
     ):
         return "Incomplete security evidence. Review again."
+    if "unscanned" not in record and not record.get("scan_error"):
+        return "Secret scan pending · security review not finished"
     if record.get("scan_error"):
         scan = f"secrets **not scanned**: {record['scan_error']}"
     else:
-        found = sum(f.source == "scan" for f in review.findings)
+        found = len(record.get("pending_scan", [])) or sum(
+            f.source == "scan" for f in review.findings
+        )
         scan = f"{found or 'no'} new secret{'s' if found != 1 else ''} found"
+    if record.get("recovery_required") and record.get("error") == RECOVERY:
+        return f"{scan} · security review **not finished**"
     if record.get("error"):
         return f"{scan} · security review **not finished**: {record['error']}"
+    if (
+        record.get("outstanding")
+        or record.get("coverage_gap")
+        or record.get("evidence_gap")
+        or (record.get("wanted") and not record.get("reviewed") and not record.get("no_text"))
+    ):
+        return f"{scan} · security review **not finished**"
     if record.get("no_text") is True:
         return f"{scan} · no security review: no changed file was available as text"
     if record.get("reviewed"):
@@ -180,7 +211,14 @@ def report(review: PrReview, reviewer: str, challenger: str) -> str:
         lines.append(review.freshness_note)
     if review.state != State.READY:
         lines.append(f"**Not finished.** {review.detail}".strip())
-        if not review.findings and not review.coverage:
+        from ..security_batches import provisional_count, saved_record
+
+        if not (
+            review.findings
+            or review.coverage
+            or provisional_count(review.security)
+            or saved_record(review.security).get("recovery_required")
+        ):
             return "\n\n".join(lines)
     suggestion, why = review.suggestion()
     if suggestion:

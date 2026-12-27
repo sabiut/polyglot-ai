@@ -1287,3 +1287,61 @@ def test_retry_notes_use_the_first_subsequent_pass(first, expected):
     state.checks[0].pop("attempt_trees")
     legacy = report(LoopState.from_json(state.to_json()), {})
     assert "snapshot comparison unavailable" in legacy and "flaky" not in legacy
+
+
+def test_verification_update_distinguishes_new_checks_from_reviewer_notes():
+    state = _state()
+    state.requirements = [
+        {"text": "Deliver the app", "status": "met", "note": "Browser test not repeated yet."}
+    ]
+    state.checks = [
+        dict(
+            command="npx playwright test",
+            kind="test",
+            passed=True,
+            tree="snapshot",
+            output="5 passed",
+            after_review=True,
+            check_id=9,
+        ),
+        dict(
+            command="pytest",
+            kind="test",
+            passed=True,
+            tree="old",
+            output="1 passed",
+            after_review=True,
+            check_id=8,
+        ),
+        dict(
+            command="make test",
+            kind="test",
+            passed=False,
+            tree="snapshot",
+            output="failed",
+            after_review=True,
+            check_id=7,
+        ),
+    ]
+    text = report(LoopState.from_json(state.to_json()), {})
+    assert "Browser test not repeated yet." in text
+    update = next(line for line in text.splitlines() if line.startswith("Verification update"))
+    assert "C9" in update and "C8" not in update and "C7" not in update
+    assert not state.checks_ok()
+    state.checks = state.checks[:1]
+    state.checks[0].pop("after_review")
+    state.checks[0]["attempts"] = ["passed"]
+    assert "Latest verification" in report(state, {})
+    state.checks.append(
+        dict(
+            command="docker compose ps",
+            kind="runtime",
+            passed=False,
+            tree="snapshot",
+            exit=0,
+            output="unhealthy",
+        )
+    )
+    text = report(state, {})
+    assert "All recorded checks passed" not in text
+    assert "Runtime health remains unconfirmed" in text

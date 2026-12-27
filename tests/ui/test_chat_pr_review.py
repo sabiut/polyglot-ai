@@ -813,3 +813,79 @@ async def test_review_again_repairs_missing_saved_coverage(qtbot, project, pull,
     # Read in full again, and still a follow-up of what was found before.
     assert current.follows["unchanged"] == 0 and current.coverage["sent"] == ["app.py"]
     assert current.has_coverage_record() and current.has_security_record()
+
+
+@pytest.mark.asyncio
+async def test_again_resumes_security_batches_from_database(
+    qtbot,
+    project,  # noqa: F811
+    pull,
+    asked,
+    db,
+    monkeypatch,
+):
+    from polyglot_ai.core.review import security_batches
+
+    monkeypatch.setattr(security_batches, "MAX_WIDTH", 4800)
+    pull.origin.write("app.py", "# first-batch\n" + "v=1\n" * 1600 + "# last-batch\n")
+    pull.origin.commit()
+    new = pull.origin.pull()
+    pull.head, pull.merge_base = new.head, new.merge_base
+    err = StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit")
+    panel, reviewer, _ = _chat(qtbot, project, [_reply(), _reply(), [err]])
+    panel._db = db
+    await _run(panel, depth="deep")
+    saved = PrReview.from_json(await db.get_pr_review(panel._current_conversation.id))
+    assert saved.security["batches_done"] == 1 and not saved.has_security_record()
+    reviewer.script = [_reply(), _reply()]
+    assert begin(panel, "7", "deep", again=True)
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    final = PrReview.from_json(await db.get_pr_review(panel._current_conversation.id))
+    assert final.has_security_record() and final.security["batches_done"] == 2
+    prompt = str(reviewer.requests[-1]["messages"])
+    assert "last-batch" in prompt and "first-batch" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_again_restores_split_before_first_verdict(pull, db):
+    from polyglot_ai.core.review.security_batches import Plan
+    from polyglot_ai.core.review.loop_changes import Changes, FileChange
+    from types import SimpleNamespace
+
+    review = PrReview("split", pull, "model", "", state=State.REVIEWING.value)
+    changes = Changes([FileChange("modified", "app.py")], {"app.py": "x" * 8000})
+    plan = Plan(review, changes, changes.paths, 12000, scope_id="pr", expand=True)
+    assert plan.split()
+    plan.update()
+    conv = await db.create_conversation("t", "m")
+    await db.set_pr_review("split", conv, pull.repository, 7, pull.head, review.to_json())
+    target = {}
+    assert await chat_pr_review._finished_review(SimpleNamespace(_db=db), pull, target) is None
+    review.security = target
+    restored = Plan(review, changes, changes.paths, 12000, scope_id="pr", expand=True)
+    assert restored.queue == plan.queue and not restored.receipts
+
+
+@pytest.mark.asyncio
+async def test_quick_again_shows_interrupted_deep_finding_from_database(
+    qtbot,
+    project,  # noqa: F811
+    pull,
+    asked,
+    db,
+):
+    mixed = _reply(FINDINGS[0], dict(FINDINGS[1], evidence=""))
+    err = StreamChunk(finish_reason="error", error_kind="rate_limit", delta_content="limit")
+    panel, reviewer, _ = _chat(qtbot, project, [_reply(), mixed, [err]])
+    panel._db = db
+    await _run(panel, depth="deep")
+    saved = PrReview.from_json(await db.get_pr_review(panel._current_conversation.id))
+    assert saved.security["retained"] and not saved.has_security_record()
+    reviewer.script = [_reply()]
+    assert begin(panel, "7", "quick", again=True)
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    final = PrReview.from_json(await db.get_pr_review(panel._current_conversation.id))
+    assert final.state == State.READY and final.has_security_record()
+    assert not final.security["wanted"]
+    assert [(item.title, item.verified) for item in final.findings] == [("Never charged", True)]
+    assert final.suggestion()[0] != "No problems found"

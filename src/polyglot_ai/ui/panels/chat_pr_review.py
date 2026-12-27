@@ -215,7 +215,7 @@ def show_open(
     safe_task(show(), name="list_pull_requests")
 
 
-async def _finished_review(panel: "ChatPanel", pr) -> PrReview | None:
+async def _finished_review(panel: "ChatPanel", pr, checkpoint=None) -> PrReview | None:
     """The last review of ``pr`` that was finished."""
     if not panel._db:
         return None
@@ -230,7 +230,22 @@ async def _finished_review(panel: "ChatPanel", pr) -> PrReview | None:
         except Exception:
             logger.warning("pull request review: a saved one can't be read", exc_info=True)
             continue
-        if review.state == State.READY and review.pr.provider == pr.provider:
+        if review.pr.provider != pr.provider:
+            continue
+        if (
+            checkpoint is not None
+            and not checkpoint
+            and review.pr.head == pr.head
+            and review.pr.merge_base == pr.merge_base
+            and any(
+                review.security.get(k)
+                for k in ("receipts", "splits", "retained", "claim_digest", "recovery_required")
+            )
+        ):
+            from polyglot_ai.core.review.security_batches import checkpoint_fields
+
+            checkpoint.update(checkpoint_fields(review.security))
+        if review.state == State.READY:
             return review
     return None
 
@@ -483,7 +498,9 @@ class PrRun:
             if review.pr.provider == "gitlab" or review.pr is not pr:
                 await self._confirm(review.pr)
                 self.ensure_active()
-            earlier = await _finished_review(self.panel, review.pr)
+            earlier = await _finished_review(
+                self.panel, review.pr, review.security if self.again else None
+            )
             self.ensure_active()
             self._own_conversation(review.pr, earlier)
             self.review = review
@@ -502,6 +519,7 @@ class PrRun:
                 ensure_active=self.ensure_active,
                 on_status=self._status,
             )
+            work.checkpoint = lambda: save(self.panel, review, self.conversation)
             reader = self._model(self.reviewer)
             second = self._model(self.challenger) if self.challenger else None
             review.state = State.REVIEWING.value
