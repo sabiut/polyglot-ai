@@ -29,6 +29,25 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.62" date="2026-12-28">
+      <description>
+        <p>A security review reply that cannot be read no longer stalls
+        the review. The app says what was wrong with it, asks the model
+        for one corrected answer, and keeps any findings it could verify
+        from the rejected reply. If the correction also fails, it starts
+        a fresh conversation or splits the batch into smaller parts. An
+        unreadable reply never counts as coverage.</p>
+        <p>Build loops, audits and PR reviews now use the same rules to
+        decide when two findings are the same. Findings merge only when
+        their verified code ranges overlap, and titles that differ in
+        who does what to whom stay separate.</p>
+        <p>On Review again, an edited comment, a tick or a decline stays
+        with its finding only on a unique match of title and verified
+        code. Local secret alerts are followed across renames and
+        removals, and a finding is marked fixed only with proof from the
+        cited code.</p>
+      </description>
+    </release>
     <release version="0.18.61" date="2026-12-27">
       <description>
         <p>Long test and build logs no longer hide the result. The loop
