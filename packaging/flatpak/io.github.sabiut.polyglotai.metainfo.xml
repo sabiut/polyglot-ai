@@ -29,6 +29,25 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.63" date="2026-12-28">
+      <description>
+        <p>A task strip above the chat shows what an agent or build loop
+        is doing, with an Activity view and Pause and Resume. Optional
+        limits in Settings cap how long a task may run, how many tokens
+        it may use and how many times a dropped connection is
+        retried.</p>
+        <p>Chat messages are saved together or not at all, so a failed
+        or cancelled save no longer leaves half a turn behind. History
+        with missing tool results is repaired before it is sent, and
+        saved screenshots are checked by fingerprint before reuse.</p>
+        <p>Plans can be paused and resumed, pending steps can be
+        approved or skipped, and skipped steps stay excluded on resume.
+        Regenerate and Edit &amp; Resend now start a new chat.</p>
+        <p>Inline code is refused for every spelling of an interpreter,
+        such as python3.11, python.exe and nodejs, and PHP test failure
+        banners are read correctly on Windows.</p>
+      </description>
+    </release>
     <release version="0.18.62" date="2026-12-28">
       <description>
         <p>A security review reply that cannot be read no longer stalls
