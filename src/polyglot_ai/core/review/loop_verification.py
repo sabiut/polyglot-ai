@@ -231,7 +231,7 @@ def php_summary(tool, output):
     # Read the runner's own lines only. A passing test may be named after a
     # failure ("it marks FAILED payments", "it returns 3 errors").
     if re.search(
-        r"(?m)^[ \t]*(?:(?:FAILURES|ERRORS)![ \t]*$|FAIL(?:ED)?\b"
+        r"(?m)^[ \t]*(?:(?:FAILURES|ERRORS)![ \t\r]*$|FAIL(?:ED)?\b"
         r"|Tests:.*\b(?:[1-9]\d* (?:failed|errors?)|(?:Failures|Errors):\s*[1-9]))",
         output,
     ):

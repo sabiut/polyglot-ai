@@ -1345,3 +1345,18 @@ def test_verification_update_distinguishes_new_checks_from_reviewer_notes():
     text = report(state, {})
     assert "All recorded checks passed" not in text
     assert "Runtime health remains unconfirmed" in text
+
+
+@pytest.mark.parametrize("word", ["FAILURES!", "ERRORS!"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_php_failure_banner_is_read_with_either_line_ending(word, newline):
+    # Windows runners end every line with a carriage return.
+    output = newline.join(["build", word, "done", "OK (5 tests, 8 assertions)", ""])
+    assert v.php_summary("phpunit", output) == ("failed", 0)
+    assert v.runner_results(output).php == ("failed", 0)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_php_pass_is_still_read_with_either_line_ending(newline):
+    output = newline.join(["it flags FAILURES! in the log", "OK (5 tests, 8 assertions)", ""])
+    assert v.php_summary("phpunit", output) == ("passed", 5)

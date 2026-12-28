@@ -174,6 +174,45 @@ def test_python_c_blocked(sandbox):
     assert "Inline code" in reason
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3.11 -c 'import os'",
+        "python3.12 --command 'import os'",
+        "python.exe -c 'import os'",
+        "PYTHON.EXE -c 'import os'",
+        '"C:/hostedtoolcache/windows/Python/3.11.9/x64/python.exe" -c "print(1)"',
+        "/usr/bin/python3.11 -c 'import os'",
+        "pypy3 -c 'import os'",
+        "py -c 'import os'",
+        "nodejs -e 'process.exit()'",
+        "node.exe --eval 'process.exit()'",
+        "env A=1 python3.11 -c 'import os'",
+    ],
+)
+def test_inline_code_is_refused_however_the_interpreter_is_spelled(sandbox, command):
+    # Approval skips the allowlist, so this rule is all that stands in the way.
+    ok, reason = sandbox.validate_command(command, user_approved=True)
+    assert not ok
+    assert "Inline code" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3.11 script.py",
+        "python.exe script.py",
+        "nodejs server.js",
+        "pythonic -c config.toml",
+        "pytest -c pytest.ini",
+        "node-gyp -e x",
+    ],
+)
+def test_other_programs_and_script_runs_are_not_mistaken_for_inline_code(sandbox, command):
+    ok, reason = sandbox.validate_command(command, user_approved=True)
+    assert "Inline code" not in reason
+
+
 def test_node_e_blocked(sandbox):
     ok, _ = sandbox.validate_command("node -e 'process.exit(1)'")
     assert not ok

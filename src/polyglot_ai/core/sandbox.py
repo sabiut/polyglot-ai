@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shlex
 import signal
 from collections.abc import Callable
@@ -33,6 +34,16 @@ SHELL_OPERATORS = (";", "&&", "||", "`", "$(", "${", "|", ">>", ">", "<")
 
 
 OUTPUT_TRUNCATED = "... (output truncated)"
+
+
+def _interpreter(name: str) -> str:
+    """The interpreter a program name stands for: python3.11, python.exe, nodejs."""
+    name = name.lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        name = name.removesuffix(suffix)
+    if re.fullmatch(r"(?:python|pypy)[\d.]*|py", name):
+        return "python"
+    return "node" if name == "nodejs" else name
 
 
 class ProcessedOutput(str):
@@ -258,7 +269,9 @@ class Sandbox:
             "npm": {"exec"},
             "npx": set(),  # npx itself is an executor — require approval always
         }
-        blocked_flags = _INTERPRETER_EXEC_FLAGS.get(base_cmd, set())
+        # By the interpreter, not the spelling: "python3.11 -c" and Windows'
+        # "python.exe -c" run inline code exactly as "python -c" does.
+        blocked_flags = _INTERPRETER_EXEC_FLAGS.get(_interpreter(base_cmd), set())
         if blocked_flags:
             for part in parts[1:]:
                 if part in blocked_flags:
