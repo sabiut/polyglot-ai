@@ -17,8 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
-import stat
 import mimetypes
 import shutil
 import uuid
@@ -28,17 +26,11 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
+from polyglot_ai.core.attachment_store import ATTACH_DIR, MAX_IMAGE_BYTES, image_bytes
 from polyglot_ai.ui import theme_colors as tc
 
 logger = logging.getLogger(__name__)
 
-#: Where copied attachments live. Mirrors the original path from
-#: ``chat_panel.py`` — keeping it identical means any on-disk files
-#: from previous app versions are still found.
-ATTACH_DIR = Path.home() / ".local" / "share" / "polyglot-ai" / "attachments"
-
-
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24_000_000
 _IMAGE_FORMATS = {
     "image/png": b"png",
@@ -59,33 +51,19 @@ def checked_image(record: dict):
     from polyglot_ai.core.ai.models import Attachment
 
     fmt = _IMAGE_FORMATS.get(record["mime_type"])
-    path = Path(record["path"])
+    if not fmt:
+        return None
+    raw = image_bytes(record, ATTACH_DIR, limit=MAX_IMAGE_BYTES)
+    path = record["path"]
+    original = record.get("original_path")
+    if raw is None and record.get("sha256") and isinstance(original, str) and original != path:
+        # Only a fingerprinted copy may fall back. Apply the identical path,
+        # size, digest and raster checks to the original on every read.
+        path = original
+        raw = image_bytes({**record, "path": path}, ATTACH_DIR, limit=MAX_IMAGE_BYTES)
+    if raw is None:
+        return None
     try:
-        if (
-            not fmt
-            or not path.is_absolute()
-            or path.parent != ATTACH_DIR
-            or ATTACH_DIR.is_symlink()
-            or path.is_symlink()
-            or not path.is_file()
-            or path.resolve(strict=True).parent != ATTACH_DIR.resolve(strict=True)
-        ):
-            return None
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-        )
-        with os.fdopen(os.open(path, flags), "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_IMAGE_BYTES:
-                return None
-            raw = handle.read(MAX_IMAGE_BYTES + 1)
-        if len(raw) != info.st_size or record.get("size", 0) not in (0, len(raw)):
-            return None
-        if "sha256" in record and hashlib.sha256(raw).hexdigest() != record["sha256"]:
-            return None
         buffer = QBuffer()
         buffer.setData(raw)
         buffer.open(QIODevice.OpenModeFlag.ReadOnly)
@@ -99,6 +77,28 @@ def checked_image(record: dict):
         return Attachment(str(path), record["filename"], record["mime_type"], len(raw), raw)
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def snapshot_image(record):
+    """Remember the first validated copy across previews, queue edits and resends."""
+    image = checked_image(record)
+    if image is None or not image.filename.isprintable():
+        return None
+    if "sha256" not in record:
+        record["sha256"] = hashlib.sha256(image.image_data).hexdigest()
+    return image
+
+
+def checked_attachment(image):
+    """Return a validated snapshot and reject a changed queued copy."""
+    checked = checked_image(
+        dict(path=image.path, filename=image.filename, mime_type=image.mime_type, size=image.size)
+    )
+    if checked is None or not image.filename.isprintable():
+        return None
+    if image.image_data is not None and image.image_data != checked.image_data:
+        return None
+    return checked
 
 
 class AttachmentManager:
@@ -228,7 +228,7 @@ class AttachmentManager:
         # Thumbnail for image attachments
         if attach["mime_type"].startswith("image/"):
             thumb = QLabel()
-            image = checked_image(attach)
+            image = snapshot_image(attach)
             if image:
                 pm = QPixmap()
                 pm.loadFromData(image.image_data)

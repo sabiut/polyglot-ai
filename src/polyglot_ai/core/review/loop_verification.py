@@ -315,13 +315,9 @@ def runner(argv: list[str]) -> str:
 
 def failed_test_summary(output: str) -> bool:
     """Only a runner summary, never a test title containing the word failed."""
-    return bool(
-        re.search(
-            r"(?im)^[ \t]*(?:Tests?:[ \t]*)?(?:\d+ (?:passed|skipped),[ \t]*)*"
-            r"[1-9]\d* (?:failed|errors?)(?:[ \t]*,.*|[ \t]+\([^)]*\))?[ \t\r]*$",
-            output,
-        )
-    )
+    from polyglot_ai.core.ai.test_results import failure_count
+
+    return failure_count(output) > 0
 
 
 def ran_nothing(output: str) -> bool:

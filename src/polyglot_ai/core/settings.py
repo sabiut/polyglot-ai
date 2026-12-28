@@ -44,6 +44,9 @@ DEFAULTS = {
     # Agent mode: after a run that used tools, the model checks its work
     # against the request and carries on if authorized work remains.
     "ai.completion_check": True,
+    "ai.task_minutes": 0,
+    "ai.task_tokens": 0,
+    "ai.task_retries": 1,
     # Long runs: the model keeps notes on the task as it nears its input
     # limit, which stand in for the steps that have to be left out.
     "ai.task_notes": True,

@@ -12,6 +12,8 @@ import logging
 import os
 import time
 from collections.abc import Iterator
+from copy import copy
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
@@ -23,19 +25,40 @@ from polyglot_ai.core.security import is_secret_file
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _ExplorerFolders:
+    """Share live read permissions within one project, never across a switch."""
+
+    active: dict[str, Path]
+
+
 class FileOperations:
     """Read workspace files and restrict changes to the current project."""
 
     def __init__(self, event_bus: EventBus) -> None:
         self._event_bus = event_bus
         self._project_root: Path | None = None
-        self._extra_roots: dict[str, Path] = {}
+        self._folders = _ExplorerFolders({})
+        self._bound = False
         # Reserve removed names too. A reference in chat must never silently
         # switch to a different folder during this session.
         self._reserved_handles: dict[Path, str] = {}
 
     def set_project_root(self, root: Path) -> None:
-        self._project_root = root.resolve()
+        resolved = root.resolve()
+        if resolved != self._project_root:
+            if self._bound:
+                raise ValueError("Cannot switch a project-bound file service")
+            self._folders = _ExplorerFolders(self._folders.active)
+            self._project_root = resolved
+
+    def bound(self) -> FileOperations:
+        """Pin the writable root before any asynchronous read, backup or edit."""
+        if self._bound:
+            return self
+        ops = copy(self)
+        ops._bound = True
+        return ops
 
     # ── Other folders open in the Explorer ───────────────────────────
     #
@@ -67,13 +90,13 @@ class FileOperations:
                 self._reserved_handles[resolved] = handle
                 taken.add(handle.casefold())
             active[handle] = resolved
-        self._extra_roots = active
+        self._folders.active = active
 
     def extra_folders(self) -> dict[str, Path]:
         """Active handles in Explorer order, excluding the project during swaps."""
         return {
             handle: root
-            for handle, root in self._extra_roots.items()
+            for handle, root in self._folders.active.items()
             if root != self._project_root and root.is_dir() and root.resolve() == root
         }
 

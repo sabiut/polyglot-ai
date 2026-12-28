@@ -11,10 +11,14 @@ import asyncio
 import logging
 import re
 
+from polyglot_ai.core.file_ops import FileOperations
+
 logger = logging.getLogger(__name__)
 
 
 async def file_read(file_ops, args: dict) -> str:
+    if isinstance(file_ops, FileOperations):
+        file_ops = file_ops.bound()
     path = args.get("path", "")
 
     try:
@@ -55,6 +59,8 @@ def _adds_placeholders(new_text: str, current_text: str) -> bool:
 
 
 async def file_write(sandbox, file_ops, args: dict) -> str:
+    if isinstance(file_ops, FileOperations):
+        file_ops = file_ops.bound()
     path = args.get("path", "")
     content = args.get("content", "")
 
@@ -129,6 +135,8 @@ def _replace_once(content: str, old_text: str, new_text: str) -> tuple[int, str]
 
 async def file_patch(sandbox, file_ops, args: dict) -> str:
     """Apply a search-and-replace edit to a file."""
+    if isinstance(file_ops, FileOperations):
+        file_ops = file_ops.bound()
     path = args.get("path", "")
     old_text = args.get("old_text", "")
     new_text = args.get("new_text", "")
@@ -230,6 +238,8 @@ async def file_delete(file_ops, args: dict) -> str:
     Refuses to act on directories — use ``dir_delete`` for those, so
     the AI has to be explicit about recursive removal.
     """
+    if isinstance(file_ops, FileOperations):
+        file_ops = file_ops.bound()
     path = args.get("path", "")
     if not path:
         return "Error: No file path provided"
@@ -250,6 +260,8 @@ async def file_delete(file_ops, args: dict) -> str:
 
 async def dir_create(file_ops, args: dict) -> str:
     """Create a directory (and any missing parents) inside the project root."""
+    if isinstance(file_ops, FileOperations):
+        file_ops = file_ops.bound()
     path = args.get("path", "")
     if not path:
         return "Error: No directory path provided"
@@ -267,6 +279,8 @@ async def dir_delete(file_ops, args: dict) -> str:
     accidentally wipe a folder by typing the wrong path. The
     underlying ``file_ops.delete`` enforces the same flag.
     """
+    if isinstance(file_ops, FileOperations):
+        file_ops = file_ops.bound()
     path = args.get("path", "")
     if not path:
         return "Error: No directory path provided"
@@ -294,6 +308,8 @@ async def dir_delete(file_ops, args: dict) -> str:
 
 
 async def file_search(file_ops, args: dict) -> str:
+    if isinstance(file_ops, FileOperations):
+        file_ops = file_ops.bound()
     pattern = args.get("pattern", "")
     search_path = args.get("path", ".")
     try:
@@ -308,6 +324,8 @@ async def file_search(file_ops, args: dict) -> str:
 
 
 async def list_directory(file_ops, args: dict) -> str:
+    if isinstance(file_ops, FileOperations):
+        file_ops = file_ops.bound()
     path = args.get("path", ".")
     depth = args.get("depth", 3)
     from polyglot_ai.core.ai.tool_results import ToolContent

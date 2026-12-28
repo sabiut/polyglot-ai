@@ -29,6 +29,7 @@ import shlex
 from dataclasses import dataclass, field
 
 from polyglot_ai.core.ai import tool_results
+from polyglot_ai.core.ai.test_results import failure_count
 
 #: Rounds of the same calls with the same results before the model is
 #: told that repeating them will not change anything.
@@ -62,7 +63,6 @@ _VOLATILE = re.compile(
     r"|\b\d+(?:\.\d+)?%|\b(?:progress|attempt|retry)\s*[:#]?\s*\d+(?:/\d+)?",
     re.I,
 )
-_FAILURES = re.compile(r"\b(\d{1,9})\s+(?:failed|failures?)\b", re.I)
 
 
 _TEST_WORD = re.compile(
@@ -108,6 +108,7 @@ class RunProgress:
     checkpoint: int
     ceiling: int
     rounds: int = 0
+    resumed: bool = False
     #: Rounds in a row with the same calls and the same results.
     repeats: int = 0
     next_check: int = 0
@@ -135,8 +136,11 @@ class RunProgress:
             failed = tool_results.failed(text)
             # Only use a failure count to measure improvement on a failed run.
             # Successful reads of logs and reports can contain the same words.
-            failures = _FAILURES.search(text) if name == "shell_exec" and failed else None
-            count = int(failures[1]) if failures and _test_run(args) else 0
+            count = (
+                failure_count(text, progress=True)
+                if name == "shell_exec" and failed and _test_run(args)
+                else 0
+            )
             if name == "shell_exec" or failed:
                 text = _VOLATILE.sub("<variable>", text)
             item = (*key, failed, _digest(text))

@@ -375,3 +375,13 @@ async def test_postgres_explains_instead_of_running_a_query_that_cannot_work(
 
     window._on_table_clicked(tree.topLevelItem(0).child(0), 0)  # its own database still works
     await _settle(lambda: server.ran == ['SELECT * FROM "cases" LIMIT 100'])
+
+
+def test_the_panel_never_points_at_the_real_connections_file(tmp_path):
+    from pathlib import Path
+
+    from polyglot_ai.ui.panels import database_panel
+
+    path = database_panel.DatabasePanel._CONFIG_PATH
+    assert Path.home() / ".config" not in path.parents
+    assert tmp_path in path.parents

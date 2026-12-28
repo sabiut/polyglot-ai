@@ -221,7 +221,7 @@ class ToolRegistry:
         self, sandbox: Sandbox | None = None, file_ops: FileOperations | None = None
     ) -> None:
         self._sandbox = sandbox
-        self._file_ops = file_ops
+        self._file_ops = file_ops.bound() if isinstance(file_ops, FileOperations) else file_ops
         self._mcp_client = None
         # Bootstrap mode — a time-boxed window during which shell_exec
         # is auto-approved so the user doesn't have to click through

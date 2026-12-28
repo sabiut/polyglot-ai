@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
+from functools import wraps
 import hashlib
 import json
 import logging
@@ -118,7 +121,18 @@ CREATE INDEX IF NOT EXISTS idx_pr_reviews_conversation ON pr_reviews(conversatio
 """
 
 # Latest schema version
-LATEST_VERSION = 28
+LATEST_VERSION = 30
+
+
+def _serialized(method):
+    """Keep unrelated tasks out of a transaction on the shared SQLite connection."""
+
+    @wraps(method)
+    async def run(self, *args, **kwargs):
+        async with self._access():
+            return await method(self, *args, **kwargs)
+
+    return run
 
 
 class Database:
@@ -127,6 +141,54 @@ class Database:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self._access_lock = asyncio.Lock()
+        self._access_owner = None
+        self._batch = False
+
+    @asynccontextmanager
+    async def _access(self):
+        task = asyncio.current_task()
+        if task is self._access_owner:
+            yield
+            return
+        async with self._access_lock:
+            self._access_owner = task
+            try:
+                yield
+            except BaseException:
+                # Even a failed standalone INSERT can start a transaction.
+                # Recover before the next task can acquire this connection.
+                # Cancellation stops the waiter, not aiosqlite's worker. Queue
+                # rollback behind any outstanding statement even if BEGIN
+                # hasn't finished yet. Keep ownership through repeated Stop.
+                if self._conn is not None:
+                    rollback = asyncio.create_task(self._conn.rollback())
+                    while not rollback.done():
+                        try:
+                            await asyncio.shield(rollback)
+                        except asyncio.CancelledError:
+                            continue
+                    rollback.result()
+                raise
+            finally:
+                self._access_owner = None
+
+    @asynccontextmanager
+    async def message_batch(self):
+        """Commit a chat and its new messages together, including tool results."""
+        async with self._access():
+            if self._conn is None or self._batch:
+                raise RuntimeError("Cannot start a message transaction")
+            self._batch = True
+            try:
+                await self._conn.execute("BEGIN")
+                yield
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+            finally:
+                self._batch = False
 
     async def init(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -171,6 +233,8 @@ class Database:
             26: self._reindex_publications,
             27: self._reindex_publications,
             28: self._reindex_publications,
+            29: self._migrate_v29,
+            30: self._migrate_v30,
         }
         assert max(migration_steps) == LATEST_VERSION, (
             f"LATEST_VERSION ({LATEST_VERSION}) != max migration ({max(migration_steps)})"
@@ -238,6 +302,18 @@ class Database:
             "ALTER TABLE messages ADD COLUMN reasoning_content TEXT",
         ),
     ]
+
+    async def _migrate_v30(self) -> None:
+        # Forks have no review loop from which to recover a previous location.
+        if not await self._column_exists("attachments", "original_path"):
+            await self._conn.execute("ALTER TABLE attachments ADD COLUMN original_path TEXT")
+
+    async def _migrate_v29(self) -> None:
+        # Older installations may have a partial schema. Never backfill a
+        # digest from the current contents of a previously saved path.
+        await self._conn.executescript(SCHEMA_V2_SQL)
+        if not await self._column_exists("attachments", "sha256"):
+            await self._conn.execute("ALTER TABLE attachments ADD COLUMN sha256 TEXT")
 
     async def _migrate_v2(self) -> None:
         """Add attachments table and conversation columns."""
@@ -383,6 +459,8 @@ class Database:
             "tool_status",
             "tool_exit",
             "recovery",
+            "sha256",
+            "original_path",
         }
     )
 
@@ -417,6 +495,7 @@ class Database:
     # hardcoded query strings — never with user/AI-generated SQL.
     # All callers must use parameterized placeholders (?) for values.
 
+    @_serialized
     async def execute(self, sql: str, params: tuple = ()) -> aiosqlite.Cursor:
         """Execute a trusted SQL statement. Use parameterized queries only."""
         if self._conn is None:
@@ -424,9 +503,11 @@ class Database:
         if not isinstance(params, tuple):
             raise TypeError("params must be a tuple — use (value,) for single values")
         cursor = await self._conn.execute(sql, params)
-        await self._conn.commit()
+        if not self._batch:
+            await self._conn.commit()
         return cursor
 
+    @_serialized
     async def fetchone(self, sql: str, params: tuple = ()) -> dict | None:
         """Fetch one row from a trusted SQL query."""
         if self._conn is None:
@@ -437,6 +518,7 @@ class Database:
             return None
         return dict(row)
 
+    @_serialized
     async def fetchall(self, sql: str, params: tuple = ()) -> list[dict]:
         """Fetch all rows from a trusted SQL query."""
         if self._conn is None:
@@ -445,6 +527,7 @@ class Database:
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
+    @_serialized
     async def close(self) -> None:
         if self._conn:
             await self._conn.close()
@@ -544,12 +627,35 @@ class Database:
         )
         return cursor.lastrowid
 
+    async def update_tool_calls(self, conversation_id: int, message_id: int, calls: list) -> None:
+        await self.execute(
+            "UPDATE messages SET tool_calls = ? WHERE conversation_id = ? AND id = ? AND role = 'assistant'",
+            (json.dumps(calls), conversation_id, message_id),
+        )
+
     async def get_messages(self, conversation_id: int) -> list[dict]:
         rows = await self.fetchall(
             "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id",
             (conversation_id,),
         )
+        attachments = await self._conversation_attachments(conversation_id, rows)
         for row in rows:
+            for image in attachments.get(row["id"], ()):
+                if image["sha256"] is not None:
+                    row.setdefault("saved_images", []).append(
+                        dict(
+                            filename=image["filename"],
+                            mime_type=image["mime_type"],
+                            path=image["file_path"],
+                            size=image["file_size"],
+                            sha256=image["sha256"],
+                            **(
+                                {"original_path": image["original_path"]}
+                                if image.get("original_path")
+                                else {}
+                            ),
+                        )
+                    )
             if row.get("tool_status") and row["role"] == "tool":
                 from polyglot_ai.core.ai.tool_results import restore
 
@@ -700,6 +806,7 @@ class Database:
                     break
         return " · ".join(messages)
 
+    @_serialized
     async def set_review_loop(self, conv_id: int, state: str) -> None:
         await self._index_publication(conv_id, state)
         await self.execute(
@@ -862,11 +969,14 @@ class Database:
         mime_type: str,
         file_path: str | None = None,
         file_size: int | None = None,
+        sha256: str | None = None,
+        original_path: str | None = None,
     ) -> int:
         cursor = await self.execute(
-            """INSERT INTO attachments (message_id, filename, mime_type, file_path, file_size)
-               VALUES (?, ?, ?, ?, ?)""",
-            (message_id, filename, mime_type, file_path, file_size),
+            """INSERT INTO attachments
+               (message_id, filename, mime_type, file_path, file_size, sha256, original_path)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (message_id, filename, mime_type, file_path, file_size, sha256, original_path),
         )
         return cursor.lastrowid
 
@@ -885,6 +995,75 @@ class Database:
 
     # Conversation forking
 
+    async def _conversation_attachments(self, conv_id, messages):
+        """Resolve reattached paths before either displaying or forking a transcript."""
+        by_message: dict[int, list[dict]] = {}
+        if not messages:
+            return by_message
+        rows = await self.fetchall(
+            "SELECT a.message_id, a.filename, a.mime_type, a.file_path, a.file_size, a.sha256, a.original_path "
+            "FROM attachments a JOIN messages m ON m.id = a.message_id "
+            "WHERE m.conversation_id = ? AND m.id <= ? ORDER BY a.id",
+            (conv_id, messages[-1]["id"]),
+        )
+        for row in rows:
+            by_message.setdefault(row["message_id"], []).append(row)
+        await self._include_loop_images(conv_id, messages, by_message)
+        return by_message
+
+    async def _include_loop_images(self, conv_id, messages, attachments_by_msg):
+        """Use the latest matching path and include older loop-only images."""
+        raw = await self.get_review_loop(conv_id)
+        if not raw:
+            return
+        from .review.loop import LoopState, reconcile_images
+
+        try:
+            state = LoopState.from_json(raw)
+        except (TypeError, ValueError):
+            return
+        if not state.store or not state.images:
+            return
+        # Match the same user turns as the loop, starting at the initial
+        # request (-1). Never promote a legacy path without a fingerprint.
+        turns = (
+            row
+            for row in messages
+            if row["role"] == "user" and row["origin"] != "app" and row["task_id"] == state.store
+        )
+        for answer, row in enumerate(turns, -1):
+            images = [r for r in state.images if r["answer"] == answer and r.get("sha256")]
+            if not images:
+                continue
+            existing = attachments_by_msg.setdefault(row["id"], [])
+            pinned = [a for a in existing if a.get("sha256")]
+            resolved, _ = await asyncio.to_thread(
+                reconcile_images,
+                [
+                    dict(sha256=att["sha256"], path=att["file_path"], size=att["file_size"])
+                    for att in pinned
+                ],
+                images,
+            )
+            if pinned:
+                for att, image in zip(pinned, resolved, strict=True):
+                    if att["file_path"] != image["path"]:
+                        att["original_path"] = att.get("original_path") or att["file_path"]
+                        att["file_path"] = image["path"]
+                continue
+            existing.extend(
+                dict(
+                    filename=r["filename"],
+                    mime_type=r["mime_type"],
+                    file_path=r["path"],
+                    original_path=r.get("original_path"),
+                    file_size=r["size"],
+                    sha256=r["sha256"],
+                )
+                for r in resolved
+            )
+
+    @_serialized
     async def fork_conversation(
         self,
         conv_id: int,
@@ -910,18 +1089,7 @@ class Database:
             (conv_id, fork_message_id),
         )
 
-        # Batch-fetch ALL attachments in one query instead of N+1
-        message_ids = [msg["id"] for msg in messages]
-        attachments_by_msg: dict[int, list[dict]] = {}
-        if message_ids:
-            placeholders = ",".join("?" for _ in message_ids)
-            all_attachments = await self.fetchall(
-                f"SELECT message_id, filename, mime_type, file_path, file_size "
-                f"FROM attachments WHERE message_id IN ({placeholders})",
-                tuple(message_ids),
-            )
-            for att in all_attachments:
-                attachments_by_msg.setdefault(att["message_id"], []).append(att)
+        attachments_by_msg = await self._conversation_attachments(conv_id, messages)
 
         try:
             # Create forked conversation
@@ -967,14 +1135,16 @@ class Database:
                 for att in attachments_by_msg.get(msg["id"], []):
                     await self._conn.execute(
                         """INSERT INTO attachments
-                           (message_id, filename, mime_type, file_path, file_size)
-                           VALUES (?, ?, ?, ?, ?)""",
+                           (message_id, filename, mime_type, file_path, file_size, sha256, original_path)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
                         (
                             new_msg_id,
                             att["filename"],
                             att["mime_type"],
                             att["file_path"],
                             att["file_size"],
+                            att["sha256"],
+                            att.get("original_path"),
                         ),
                     )
 

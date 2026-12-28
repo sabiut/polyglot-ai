@@ -393,3 +393,34 @@ async def test_tools_that_hand_over_others_words_say_they_worked(tmp_path, monke
     log, code = "Unable to locate credentials", 255
     for tool, args in calls:
         assert tool_results.failed(await tool(args)), tool.__name__
+
+
+@pytest.mark.parametrize(
+    "command,summary",
+    [
+        ("vendor/bin/phpunit", "Tests: 20, Assertions: 30, Errors: 1, Failures: {}."),
+        ("docker compose exec -T backend python manage.py test", "FAILED (failures={}, errors=1)"),
+        ("php artisan test", "  Tests: {} failed, 5 passed"),
+        ("pytest", "{} failed, 1 error"),
+    ],
+)
+def test_runner_failure_totals_are_shared(command, summary):
+    import json
+    from polyglot_ai.core.ai.test_results import failure_count
+    from polyglot_ai.core.ai.tool_results import ToolFailure
+    from polyglot_ai.core.review.loop_verification import failed_test_summary
+
+    progress = RunProgress(4, 20)
+    for number in [8, 6, 4, 2]:
+        text = summary.format(number)
+        assert failed_test_summary(text)
+        assert failure_count(text) == number + int("error" in text.lower())
+        progress.record([("shell_exec", json.dumps({"command": command}), ToolFailure(text, 1))])
+    assert progress.productive and progress.at_checkpoint
+    assert not failed_test_summary("test: FAILED payments with 7 errors")
+
+
+def test_later_empty_failure_total_cannot_hide_a_failed_suite():
+    from polyglot_ai.core.review.loop_verification import failed_test_summary
+
+    assert failed_test_summary("2 failed\nTests: 3, Failures: 0, Errors: 0.")

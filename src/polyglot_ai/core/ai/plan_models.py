@@ -14,11 +14,13 @@ class PlanStepStatus(str, Enum):
     APPROVED = "approved"
     SKIPPED = "skipped"
     IN_PROGRESS = "in_progress"
+    NEEDS_INPUT = "needs_input"
     COMPLETED = "completed"
     FAILED = "failed"
 
 
 class PlanStatus(str, Enum):
+    SKIPPED = "skipped"
     DRAFT = "draft"
     APPROVED = "approved"
     EXECUTING = "executing"
@@ -26,6 +28,15 @@ class PlanStatus(str, Enum):
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     FAILED = "failed"
+
+
+@dataclass
+class StepInput:
+    """One decision owned by the active step, never a tool grant."""
+
+    question: str
+    answer: str | None = field(default=None, repr=False)
+    delivered: bool = False
 
 
 @dataclass
@@ -37,21 +48,43 @@ class PlanStep:
     status: PlanStepStatus = PlanStepStatus.PENDING
     result: str | None = None
     verification: str | None = None
+    inputs: list[StepInput] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def ask(self, question: str) -> None:
+        self.inputs.append(StepInput(question))
+        self.result = question
+
+    def record_answer(self, answer: str) -> None:
+        if not self.inputs or self.inputs[-1].delivered or not answer.strip():
+            raise ValueError("No outstanding question or empty plan answer.")
+        self.inputs[-1].answer = answer.strip()
+
+    def resume_after_interrupt(self) -> None:
+        if self.inputs and not self.inputs[-1].delivered:
+            self.inputs[-1].answer = None
+            self.status = PlanStepStatus.NEEDS_INPUT
+            self.result = self.inputs[-1].question
+        else:
+            self.status = PlanStepStatus.APPROVED
+            self.result = "Interrupted. Check for changes before resuming this step."
 
     def to_dict(self) -> dict[str, Any]:
+        # Answers belong only to this session. A restored checkpoint must
+        # ask again rather than run without its decisions.
+        questions = "\n".join(item.question for item in self.inputs)
         return {
             "index": self.index,
             "title": self.title,
             "description": self.description,
             "files_affected": self.files_affected,
-            "status": self.status.value,
-            "result": self.result,
+            "status": PlanStepStatus.NEEDS_INPUT.value if questions else self.status.value,
+            "result": questions or self.result,
             "verification": self.verification,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PlanStep:
-        return cls(
+        step = cls(
             index=data["index"],
             title=data["title"],
             description=data.get("description", ""),
@@ -60,6 +93,9 @@ class PlanStep:
             result=data.get("result"),
             verification=data.get("verification"),
         )
+        if step.status == PlanStepStatus.NEEDS_INPUT:
+            step.ask(step.result or "")
+        return step
 
 
 @dataclass
@@ -91,12 +127,33 @@ class Plan:
     def total_count(self) -> int:
         return len(self.steps)
 
+    @property
+    def waiting_step(self) -> PlanStep | None:
+        return next((s for s in self.steps if s.status == PlanStepStatus.NEEDS_INPUT), None)
+
+    @property
+    def all_skipped(self) -> bool:
+        return bool(self.steps) and all(s.status == PlanStepStatus.SKIPPED for s in self.steps)
+
+    def interrupt(self, *, invalidate: bool = False) -> None:
+        """Pauses can resume. A superseded plan must never be reapproved."""
+        if invalidate:
+            self.status = PlanStatus.CANCELLED
+            for step in self.steps:
+                step.inputs.clear()
+        elif self.status == PlanStatus.EXECUTING:
+            self.status = PlanStatus.PAUSED
+
     def approve_all(self) -> None:
         """Mark all pending steps as approved."""
+        if self.status in (PlanStatus.CANCELLED, PlanStatus.COMPLETED, PlanStatus.SKIPPED):
+            return
+        if self.waiting_step is not None:
+            return
         for s in self.steps:
             if s.status == PlanStepStatus.PENDING:
                 s.status = PlanStepStatus.APPROVED
-        self.status = PlanStatus.APPROVED
+        self.status = PlanStatus.SKIPPED if self.all_skipped else PlanStatus.APPROVED
 
     def to_dict(self) -> dict[str, Any]:
         return {

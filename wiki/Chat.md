@@ -325,6 +325,25 @@ User messages have an **Edit** action (edit and re-send), and
 right-clicking a message offers **Fork from here** — see
 [Branching](#branching) above.
 
+**Regenerate** and **Edit & resend** start a separate chat for the revision.
+The original stays in history. The revision keeps the messages before
+the selected point, including completed tool calls and their results.
+Editing the second of two identical prompts keeps the first one intact.
+If an older chat contains a tool result without its matching call, you
+can still inspect it. The app leaves it out of future model requests.
+
+Chat saves keep each batch of new messages together in SQLite. If saving
+fails partway through a tool exchange, the previous saved history stays
+intact. Retrying the save writes the pending messages once. A new chat
+appears in history after its first successful save. A failed individual
+write is rolled back before the next chat save begins, even when the
+request was cancelled while SQLite was starting the write. Deleting a
+chat cancels a pending load of that chat only. If you select B while
+viewing A and delete A or C while B loads, B still opens. Deleting the
+selected chat without another selection opens an empty chat and leaves
+neighbouring conversations closed. Finish or stop active work before
+confirming **Clear History**.
+
 ### Stop streaming
 
 A red **Stop** button appears while the model is working.
@@ -348,19 +367,129 @@ and press Enter: it waits above the message box, where you can **Edit** or
   external tool calls must be requested again after the AI reads your message.
 - If a message arrives while an approval card is open, even an approved
   action waits for the AI to reconsider it.
-- A message sent while the reviewer is reading waits for the builder's next
-  turn, and is read before the builder changes anything. If the loop ends
-  first, the message returns to the message box.
-- After **Stop**, an error or a pause, a waiting message also returns to the
+- A correction addressed to the builder during review, security checks or
+  commit drafting supersedes approval of the earlier request. The builder
+  receives it before editing again. The reviewer must check the updated
+  request even when the files stay the same. At the round limit, choose
+  **One more round** to continue. A verification-only loop stays read-only
+  and returns the follow-up to the message box. After the review has ended,
+  send a new message for further work. Simple status questions such as
+  “What next?” return to the message box if the review ends first.
+  A request such as “Could you add tests?” still requires another review.
+- Chat, Agent and review loops check queued screenshots together before
+  taking any of the waiting instructions. If a screenshot changes or
+  disappears while queued, the affected batch returns to the message
+  box. Remove or replace the attachment and resend. Once the checks
+  pass, models with vision receive the checked copy even if the file
+  changes before the request leaves the app. Later reviews
+  and reopened loops still check the stored file against its saved digest.
+  Pressing Enter again also checks the copy against the original preview.
+  A missing or changed image keeps the draft in the composer, even when
+  the replacement has the same file size. To send text alone, remove the image.
+  A review loop also pauses approval if it cannot deliver the batch.
+  To discard the correction, clear the draft and its attachments and
+  send an explicit instruction to continue without it.
+- After **Stop**, an error or an automatic pause that ends the run, a waiting message returns to the
   message box. Nothing is sent until you press Enter.
 - Each follow-up is addressed to the model selected when you press Enter.
   An active run can still read a message addressed to it after you switch
   models. If a new turn would send the message to a different model, it
-  returns to the message box with its files.
+  returns to the message box with its files. In an ordinary Agent run,
+  a correction for another model stops a pending write, command or
+  external tool call. The draft returns to you so you can send it to
+  the new model. Read-only inspection can finish.
 - A review loop keeps its original builder for every round and continuation.
   If you select a different model and queue a message for it, the message
   and its files return to the message box when the loop ends.
 - Commands such as `/new` can't run until the AI has finished.
+
+### Monitoring an Agent or review loop task
+
+The live strip near the message box shows the current stage, review round,
+elapsed time, time since the last activity and queued messages. Open
+**Activity** for the model, recent steps, tool rounds, input tokens and
+connection retries. The timer can increase during a long shell command or
+while a provider prepares a reply. A quiet period alone does not prove a hang.
+
+- **Chat**, **Plan** and **Agent** stay locked while a request runs. The
+  app checks the original conversation, project, tools and mode before
+  running a tool, including after an approval. If you open another project
+  while waiting for a reply, a pending edit cannot move to that project.
+  A file operation already in progress can finish in the original project,
+  even if you switch during a backup. The conversation also stays in the
+  original project's history, including when its first save happens after
+  the switch. Your next message in the new project starts a fresh chat
+  automatically. You can read a saved chat from another project in the
+  history list. Reopen its project to continue that conversation.
+- Wait for the current run to finish or click **Stop** before opening
+  another chat. Tool results stay with the chat that requested them.
+  If you select several saved chats in quick succession, only the latest
+  selection loads its messages and task notes into the panel.
+  The history sidebar also ignores late results from a previous project,
+  category or search. Saving, renaming, pinning or deleting a chat
+  refreshes the list using the current filters.
+- **Pause** lets the current operation finish and waits before the next
+  model request or tool. **Resume** continues the same run. A pause doesn't
+  undo an edit, interrupt an active command or grant permission. If you
+  pause while the app checks a branch or project, it repeats that check
+  before sending a request or starting a tool. Corrections sent while
+  paused can still prevent a pending write. If you resume and immediately
+  pause again before a tool starts, even an approved tool waits.
+  If you queue an instruction while paused, the Agent or builder includes
+  it in the first reply request after **Resume**, even if the app had
+  already prepared that request.
+- **Stop** cancels the run. A stopped review keeps its saved state. Its
+  resume summary lists recorded rounds, changed files, outstanding
+  requirements and checks where available, followed by the next step.
+  Chat keeps completed tool results and marks calls with missing results
+  as cancelled or skipped. When you reopen an interrupted chat, the app
+  fills gaps in the conversation without running tools again. An interrupted
+  command might already have changed files. Inspect them before retrying.
+- If the agent pauses at a checkpoint, the report distinguishes repeated
+  calls, insufficient progress and a tool round limit. Use **Continue**
+  or the named loop action. An actual question still needs your answer.
+
+#### Optional task limits
+
+Open **Settings → AI**. The settings apply to new runs across projects.
+Each task has its own counters. The builder, reviewer, security review,
+task notes and commit draft share the same allowance in a review loop.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| Active minutes per task | Off | Excludes manual pauses and time spent waiting for tool approval. |
+| Input tokens per task | Off | Counts reported input, including cached input. With a limit enabled, missing usage on a reply is estimated from the request. |
+| Connection retries per task | 1 | Up to five automatic retries with increasing delays. Off disables task retries. |
+| Most Tool Rounds | 200 | Limits tool rounds for one message. **Continue** grants fresh tool rounds. |
+
+Set the maximum review rounds in **Review Loop** settings. The existing
+default is three. Time and input limits are checked between requests and
+after Agent tool rounds. The app warns at 80% when a check falls in the
+warning range. One request or tool batch can cross the limit before the
+next check. These controls cannot enforce a precise provider bill.
+Resuming after a time or input limit grants a fresh time and input allowance.
+An ordinary checkpoint preserves the allowance. Review loops save counters
+with their conversation. Provider libraries may also handle transport retries.
+
+Automatic recovery covers temporary connection errors, timeouts and
+overloaded providers. The existing stream guard can discard an unfinished
+tool request and ask again without executing it. The interrupted attempt
+counts toward the input limit, even if the provider only started composing
+a tool call. If usage is missing, the app estimates the request size.
+The review report counts each attempt separately, even when a retry
+fails or you press **Stop**. It includes the input, output and cached
+tokens the provider reported for each attempt. Missing usage stays
+unknown. Estimates used to enforce the budget stay out of reported totals.
+When the limit has been reached, the retry waits for your decision.
+If you send a correction while the Agent or builder waits to retry,
+the next attempt includes it once. Messages for another model stay separate.
+If that correction replaces an optional completion check, it becomes a
+required builder request. If the request fails, the loop stops before
+independent review and keeps the correction for the next attempt.
+The app keeps corrections out of task notes, commit drafts and independent
+review requests until the builder has received them.
+The retry itself never replays an executed tool. Rejected permissions,
+account limits and billing failures remain decisions for you.
 
 ### Knowing the AI is still working
 
@@ -494,6 +623,47 @@ sent as vision inputs if the model supports them.
 
 Click the paperclip icon to open a file picker.
 
+### Screenshots in saved chats
+
+New chat messages keep a reference to each screenshot in the local
+attachment folder, including its size and SHA-256 fingerprint. Reopening
+a chat, forking it, editing a prompt or regenerating a response keeps
+the image with its original message. Only vision-capable models receive
+the image. The database does not store an extra copy of the pixels.
+
+If a saved image is missing, changed or invalid, you can still read the
+chat. Restore the original image or start a new chat and attach it again
+before continuing. Older messages without fingerprints remain readable,
+but the app cannot recover their images from a path alone. Review loops
+keep their own screenshot records for resuming a review. If you use
+**Reattach images** to restore an identical copy, both the original chat
+and new forks check the replacement path against the saved fingerprint
+before showing any warning. **Fork from here**
+copies the screenshots for the task and answers up to the selected
+message. A fork is a separate chat without the original loop's approvals
+or resume controls. Older loops can supply images if they saved the
+original fingerprints. The fork references the same local files, so
+deleting one can make the image unavailable in both chats.
+
+If a saved review and its chat disagree about the screenshots for a
+message, the app warns you and uses the fingerprints and order saved
+with the chat. The chat also supplies the original filename, image type
+and size, even if the review saved different details for the same
+fingerprint. A matching copy may live at a new path. The app checks
+the file contents before using it. If the replacement is missing or
+has changed, both the original chat and new forks try the original
+file and verify its fingerprint. This also works if the replacement
+disappears after you open the chat. You can resume without reopening
+the conversation. If neither file matches, use **Reattach images**
+with the original files to continue a paused review. An older fork
+that saved only one location can check only that location.
+
+**Regenerate** and **Edit & Resend** start a new chat. If a screenshot
+has two saved locations, the new chat keeps both with the same
+fingerprint. This works even when the original is the only readable
+copy at the time you revise the message. The app checks the files again
+when you reopen the revision.
+
 ### Clearing attachments
 
 Attachments show as chips above the input row. Click the `×` on a chip to
@@ -541,6 +711,8 @@ From 0.18.37 a run is not stopped just because it is long:
 - **Progress checks.** Every 50 rounds by default, Chat checks whether
   at least half the rounds did new work. A new error alone doesn't count.
   A drop in the number of failing tests for the same command does.
+  This includes pytest, Django/unittest, PHPUnit and Laravel summaries.
+  Fewer failures count as progress. The check still needs to pass.
 - **Tool round limit.** A run pauses after 200 rounds by default. Lowering
   **Settings → AI → Most Tool Rounds** also shortens the progress check
   interval if needed. A progress check never raises your limit.
@@ -552,11 +724,21 @@ From 0.18.37 a run is not stopped just because it is long:
   tool results. Older messages without status information still use the
   text of the result.
 
-A pause shows a note and a **Continue** button, which starts a fresh run
-from where it stopped. You can also just type a new message instead.
+An automatic pause in Agent mode shows a note and a **Continue** button.
+If a follow-up moved from the queue into the conversation just as the
+budget ran out, **Continue** sends it once.
+There is no need to type it again. A completion check interrupted by a
+limit resumes in place, including when the check requested more tools.
+The review loop saves both whether the builder used tools and whether
+its completion check started. If the budget runs out just after a tool
+finishes, reopening the conversation preserves the pending check. A new
+instruction starts a fresh check cycle for the updated task.
+A text-only reply after earlier tool work still qualifies for a check
+if one hasn't already started.
+You can also just type a new message instead.
 **Stop** works at any point during a run.
 
-Only the latest pause can be continued. Sending a message or starting another run turns off earlier **Continue** buttons. Continuing needs the same project and model as the paused run; if either has changed, the note says which one to switch back to.
+Only the latest pause can be continued. Sending a message or starting another run turns off earlier **Continue** buttons. Continuing needs the same project, tools, model and mode as the paused run. If reopening the project replaced its tools, send a new request. If you switched to Chat or Plan, switch back to Agent before continuing. The button never changes mode for you.
 
 **Checking the work (Agent mode).** When an Agent run that used tools
 ends, the AI is asked once to check its work against your request. If
@@ -1753,11 +1935,117 @@ chat panel will execute in order. The plan appears in a dedicated **Plan**
 sidebar panel with:
 
 - Step name + description
-- Status: pending / running / done / failed
+- Current step status and available actions
 - Per-step output
 
-You can pause, resume, or cancel a plan from its header. Failed steps can
-be retried without re-running the successful ones.
+The plan can arrive in the first reply, after the AI reads files, or
+after you click **Continue**. In each case the AI pauses for you to
+review the plan. Other tools requested alongside the plan do not run.
+Each plan needs at least one step with a title. If the AI returns an
+empty or malformed plan, ask it to generate a corrected plan.
+
+Use **Approve** or **Skip** on pending steps while reviewing a draft.
+Completed and skipped steps stay locked when you resume. For example,
+if you skip publishing and keep writing release notes, the executor
+asks the model to write the notes and explicitly excludes publishing.
+It repeats the exclusion after tool calls and on **Resume**. Skipping
+a step leaves the existing tool approval settings in place. If you skip
+every step, the panel shows **All steps skipped** and closes the plan
+without calling the model or running tools.
+
+If the AI proposes another plan during execution, the current step
+pauses before any tool in that batch runs. The step card shows the
+reason. **Retry** on that card and **Resume** in the header both
+retry the original step. To change the plan, request a revision in
+chat and review the new steps before executing them.
+
+If you send a correction or an attachment while the AI is still
+drafting or saving a plan, the draft cannot be executed. Your message
+returns to the composer. Check the selected model and send the message
+to request a new plan. A simple status question such as “Any updates?”
+leaves the draft available.
+
+If a step needs a decision, the Plan panel pauses and shows the question
+on the step card. For example, if you skipped creating a database, the
+next step might ask which existing database to use. Click **Answer…**
+and enter your reply to continue that step. Canceling or leaving the
+answer blank keeps the plan paused. Sending a new instruction in chat
+can invalidate the plan. Use chat when you want to change the task.
+
+The waiting step does not count as complete. Later steps wait, and
+tool calls proposed alongside the question are discarded. Your answer
+stays in the current plan's in-memory context and is sent to the selected
+model. It does not approve tools or restore skipped steps.
+
+If execution stops before the model finishes replying to your answer,
+the panel can show **Answer…** again. Check the question and submit
+your choice again. Once the model has replied, **Resume** keeps the
+answers for that step even if a large tool result forces the app to
+shorten the conversation. If the model asks a second question, answer
+only that question. The first choice still applies. Answers are not
+saved as part of a plan checkpoint for a later session.
+
+The app asks the model to mark required questions with
+`STATUS: needs_input`. For replies without a status, it also looks for
+questions followed by choices and requests for a missing prerequisite.
+An optional offer after a successful check can proceed without an
+answer. If local tests failed to start but the model reports that they
+passed in Docker, the earlier problem alone won't pause the plan.
+
+Use **Pause** in the Plan panel or the Agent bar, or **Stop** in chat,
+to interrupt a plan. Resume an interrupted step from the Plan panel.
+Even a quick pause and resume invalidates the pending tool call.
+If you pause while an approval is open, accepting the card cannot start
+that pending tool. **Resume** asks the model to reconsider the interrupted
+step and requests any required approvals again. Completed and skipped
+steps stay that way. Check for changes from a tool that was already
+running before you resume. A plan only finishes when every step has
+completed or been skipped.
+
+During the current session, **Resume** includes completed step results
+and finished tool calls with their results. For example, if step one
+chose a filename, step two can still see that choice after a pause.
+If only the first of two tools returned a result, the model gets that
+first exchange. It has to request the second operation again. The
+history records the arguments each completed tool actually used. For
+example, changing the AWS panel selection while paused leaves the
+original profile and region in the history of earlier calls. This also
+applies to tools run in chat or Agent mode before the plan was created.
+Reopening that chat preserves those earlier tool arguments. Unfinished
+calls and previous approvals are never replayed. Normal context limits
+still apply. Closing the app ends the in-memory plan checkpoint.
+
+When a plan runs in Agent mode, **Pause** and **Stop** preserve the
+active time, input tokens and connection retries already used. Time
+spent waiting to resume does not count. For example, if a plan has used
+60 of 100 input tokens, a manual pause leaves 40. If the next reply
+uses another 60, the plan pauses before starting the proposed tool.
+Resuming after a time or token limit grants fresh time and tokens.
+Retries already used still count. Pausing during a connection retry
+prevents the next request.
+
+Sending a correction while a plan runs cancels the old plan before its
+next tool call, including when you selected a different model. The app
+closes any pending approval. Pressing **Stop** immediately afterward
+cannot make that plan resumable. The correction and its attachments
+return to the message box. Check the selected model and send the draft
+to request a revised plan. A simple status question
+such as “Any updates?” can wait until the plan finishes.
+
+If you send new instructions or attachments after a plan has paused,
+the old plan is cancelled immediately. Ask for a revised plan to
+continue. A simple status question such as “Any updates?” keeps
+**Resume** available. Use the original mode to resume a plan. Switching
+back restores access to the same checkpoint.
+
+A plan belongs to the chat, project and tools that created it. Opening
+another chat, starting a revision, switching projects or replacing the
+tool registry clears the Plan panel and its in-memory checkpoint.
+Returning to the old chat restores its history. Ask for a new plan
+before continuing the work.
+If the project or tools change during approval, the plan pauses before
+starting that tool. A tool already running can finish in the original
+project. Check its effects before creating a replacement plan.
 
 ## MCP integration
 

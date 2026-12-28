@@ -1002,6 +1002,27 @@ class SettingsDialog(QDialog):
         )
         form.addRow("Most Tool Rounds:", self._max_tool_rounds_total)
 
+        self._task_limits = {}
+        for name, label, maximum, step, default in (
+            ("task_minutes", "Active minutes per task", 10080, 5, 0),
+            ("task_tokens", "Input tokens per task", 1000000000, 10000, 0),
+            ("task_retries", "Connection retries per task", 5, 1, 1),
+        ):
+            box = QSpinBox()
+            box.setRange(0, maximum)
+            box.setSingleStep(step)
+            box.setSpecialValueText("Off")
+            box.setToolTip(
+                "Agent and review loop limits are checked between requests. "
+                "Retries apply only before the model starts answering."
+            )
+            try:
+                box.setValue(int(self._settings.get("ai." + name)))
+            except (TypeError, ValueError, OverflowError):
+                box.setValue(default)
+            self._task_limits[name] = box
+            form.addRow(label, box)
+
         self._completion_check = QCheckBox("Check the work before finishing (Agent mode)")
         self._completion_check.setChecked(self._settings.get("ai.completion_check") is not False)
         self._completion_check.setToolTip(
@@ -2401,6 +2422,8 @@ class SettingsDialog(QDialog):
             "ai.max_tool_rounds_total",
             self._max_tool_rounds_total.value(),
         )
+        for name, box in self._task_limits.items():
+            await self._settings.set("ai." + name, box.value())
         await self._settings.set("ai.completion_check", self._completion_check.isChecked())
         await self._settings.set("ai.task_notes", self._task_notes.isChecked())
         await self._settings.set("ai.system_prompt", self._system_prompt.toPlainText())

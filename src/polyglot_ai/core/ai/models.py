@@ -64,6 +64,8 @@ class Message:
     origin: str = "user"
     task_id: str | None = None
     loop_metrics: dict | None = None
+    saved_images: list[dict] | None = None
+    saved_message_id: int | None = field(default=None, compare=False, repr=False)
 
     def to_api_dict(self, include_images: bool = False) -> dict:
         """Convert to OpenAI API message format.

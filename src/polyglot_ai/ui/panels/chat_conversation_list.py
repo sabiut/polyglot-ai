@@ -17,7 +17,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSignalBlocker, Qt
 from PyQt6.QtWidgets import (
     QFileDialog,
     QInputDialog,
@@ -98,6 +98,21 @@ def show_context_menu(panel: "ChatPanel", position) -> None:
     menu.exec(panel._conv_list.viewport().mapToGlobal(position))
 
 
+def _mutate(panel, operation, name):
+    """Invalidate old snapshots immediately, then read the committed list and filters."""
+    from polyglot_ai.core.async_utils import safe_task
+
+    panel._sidebar_generation += 1
+
+    async def update():
+        try:
+            await operation()
+        finally:
+            await panel.populate_conversations()
+
+    safe_task(update(), name=name)
+
+
 def set_category(panel: "ChatPanel", conv_id: int, category: str) -> None:
     """Persist a new category for a conversation and refresh the sidebar.
 
@@ -107,31 +122,35 @@ def set_category(panel: "ChatPanel", conv_id: int, category: str) -> None:
     """
     if not panel._db:
         return
-    from polyglot_ai.core.async_utils import safe_task
+    _mutate(
+        panel, lambda: panel._db.set_conversation_category(conv_id, category), "db_set_category"
+    )
 
-    async def _do_set() -> None:
-        await panel._db.set_conversation_category(conv_id, category)
-        # Re-populate so the item moves to the right category bucket.
-        await panel.populate_conversations()
 
-    safe_task(_do_set(), name="db_set_category")
+def _row_for(panel, conv_id):
+    # A refresh can replace the Qt item during a modal dialog.
+    for index in range(panel._conv_list.count()):
+        if panel._conv_list.item(index).data(Qt.ItemDataRole.UserRole) == conv_id:
+            return index
+    return None
 
 
 def rename(panel: "ChatPanel", item: QListWidgetItem, conv_id: int) -> None:
     """Prompt for a new title and persist it."""
     new_name, ok = QInputDialog.getText(panel, "Rename Conversation", "New name:", text=item.text())
     if ok and new_name:
-        item.setText(new_name)
-        item.setToolTip(new_name)
+        row = _row_for(panel, conv_id)
+        if row is not None:
+            current = panel._conv_list.item(row)
+            current.setText(new_name)
+            current.setToolTip(new_name)
         if (
             getattr(panel, "_current_conversation", None)
             and panel._current_conversation.id == conv_id
         ):
             panel._set_title(new_name)
         if panel._db:
-            from polyglot_ai.core.async_utils import safe_task
-
-            safe_task(panel._db.rename_conversation(conv_id, new_name), name="db_rename")
+            _mutate(panel, lambda: panel._db.rename_conversation(conv_id, new_name), "db_rename")
 
 
 def delete(panel: "ChatPanel", item: QListWidgetItem, conv_id: int) -> None:
@@ -165,27 +184,37 @@ def delete(panel: "ChatPanel", item: QListWidgetItem, conv_id: int) -> None:
     box.setMinimumWidth(420)
 
     if box.exec() == QMessageBox.StandardButton.Yes:
-        row = panel._conv_list.row(item)
-        panel._conv_list.takeItem(row)
+        if panel._busy_with_run("delete a conversation") or conv_id in panel._deleting_chats:
+            return
+        if panel._history_target == conv_id:
+            panel._history_generation += 1
+            panel._history_target = None
+        row = _row_for(panel, conv_id)
+        if row is not None:
+            # Qt otherwise selects a neighbour and schedules a load after
+            # _new_conversation has already reset the transcript.
+            with QSignalBlocker(panel._conv_list):
+                if panel._conv_list.currentRow() == row:
+                    panel._conv_list.setCurrentRow(-1)
+                panel._conv_list.takeItem(row)
         if panel._current_conversation and panel._current_conversation.id == conv_id:
-            panel._new_conversation()
+            panel._new_conversation(preserve_selection=panel._history_target is not None)
         if panel._db:
-            from polyglot_ai.core.async_utils import safe_task
+            panel._deleting_chats.add(conv_id)
 
-            safe_task(panel._db.delete_conversation(conv_id), name="db_delete")
+            async def remove():
+                try:
+                    await panel._db.delete_conversation(conv_id)
+                finally:
+                    panel._deleting_chats.discard(conv_id)
+
+            _mutate(panel, remove, "db_delete")
 
 
 def pin(panel: "ChatPanel", conv_id: int) -> None:
-    """Toggle the pinned state of a conversation in the DB.
-
-    The list is re-rendered by whichever UI path triggered the change
-    (category filter, next populate call) — we don't force a refresh
-    here to avoid fighting an in-flight list update.
-    """
+    """Toggle pinning and reload the ordered list."""
     if panel._db:
-        from polyglot_ai.core.async_utils import safe_task
-
-        safe_task(panel._db.pin_conversation(conv_id), name="db_pin")
+        _mutate(panel, lambda: panel._db.pin_conversation(conv_id), "db_pin")
 
 
 def export(panel: "ChatPanel", conv_id: int) -> None:

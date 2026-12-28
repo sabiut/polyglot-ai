@@ -10,7 +10,56 @@ which start with the error when there is one.
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
+from collections import Counter
 from enum import Enum
+
+
+def missing_results(calls, replies):
+    """Pair results within one batch. Call IDs may be reused in another turn."""
+    from polyglot_ai.core.ai.models import Message
+
+    answered = Counter(m.tool_call_id for m in replies if m.role == "tool")
+    for call in calls:
+        if answered[call.id]:
+            answered[call.id] -= 1
+            continue
+        yield Message(
+            role="tool",
+            tool_call_id=call.id,
+            content=DeferredTool(
+                "Cancelled or skipped. No result was recorded. Check for changes before retrying."
+            ),
+        )
+
+
+def repair_history(messages):
+    """Restore interrupted exchanges in memory without replaying any tool."""
+    restored = []
+    start = 0
+    pending = None
+    for message in messages:
+        if pending and message.role != "tool":
+            restored.extend(missing_results(pending, restored[start:]))
+            pending = None
+        restored.append(message)
+        if message.role == "assistant" and message.tool_calls:
+            pending = message.tool_calls
+            start = len(restored)
+    if pending:
+        restored.extend(missing_results(pending, restored[start:]))
+    messages[:] = restored
+
+
+@contextmanager
+def tool_batch(conversation, calls):
+    """Close only this batch, including a partially completed batch on Stop."""
+    messages = conversation.messages
+    start = len(messages)
+    try:
+        yield
+    finally:
+        messages.extend(missing_results(calls, messages[start:]))
 
 
 class Delivery(Enum):

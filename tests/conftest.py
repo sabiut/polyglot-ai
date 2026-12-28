@@ -6,6 +6,9 @@ import os
 import shutil
 import subprocess
 
+import keyring
+import keyring.backend
+import keyring.core
 import pytest
 import pytest_asyncio
 
@@ -83,6 +86,48 @@ def _no_real_ai_accounts_in_tests(monkeypatch, tmp_path):
     yield
     model_availability.use_store(previous)
     model_catalog.forget_learned()
+
+
+# What a program started by a test uses, and what the app would fall back
+# to in a thread that outlives its test's stand-in below: a keyring that
+# stores nothing, never the desktop's own.
+os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+
+
+class MemoryKeyring(keyring.backend.KeyringBackend):
+    """Holds secrets for one test, in memory."""
+
+    priority = 1
+
+    def __init__(self):
+        super().__init__()
+        self.items = {}
+
+    def get_password(self, service, username):
+        return self.items.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.items[(service, username)] = password
+
+    def delete_password(self, service, username):
+        self.items.pop((service, username), None)
+
+
+@pytest.fixture(autouse=True)
+def memory_keyring(monkeypatch):
+    """No test reaches the developer's own keyring by accident.
+
+    The app keeps API keys, database passwords and MCP secrets there.
+    Any test that built the main window asked it for the password of
+    every database connection saved on the machine: read silently while
+    the keyring was unlocked, and an "Authentication required" prompt in
+    the middle of a run when it was not. Each test gets an empty keyring
+    of its own; tests of a missing or failing keyring replace
+    ``keyring.get_keyring`` on top of this as before.
+    """
+    store = MemoryKeyring()
+    monkeypatch.setattr(keyring.core, "_keyring_backend", store)
+    return store
 
 
 @pytest.fixture

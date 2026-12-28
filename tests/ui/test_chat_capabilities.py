@@ -225,14 +225,17 @@ async def test_a_plan_is_not_run_with_a_model_that_cannot_carry_it_out(qtbot):
 
 def _send_with_image(panel, tmp_path, count=1):
     panel._start_stream_task = lambda: None
-    for i in range(count):
-        path = tmp_path / f"shot{i}.png"
-        path.write_bytes(b"\x89PNG")
-        panel._attachments.pending.append(
-            {"path": str(path), "filename": path.name, "mime_type": "image/png", "size": 4}
-        )
-    panel._input.setPlainText("what is this?")
-    panel._on_send()
+    from PyQt6.QtGui import QPixmap
+    from polyglot_ai.ui.panels import chat_attachments
+
+    image = QPixmap(4, 4)
+    image.fill()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(chat_attachments, "ATTACH_DIR", tmp_path)
+        for _ in range(count):
+            panel._attachments.add_from_pixmap(image)
+        panel._input.setPlainText("what is this?")
+        panel._on_send()
 
 
 def test_an_image_the_subscription_cannot_take_is_called_out(qtbot, tmp_path):

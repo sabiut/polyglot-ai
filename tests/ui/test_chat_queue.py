@@ -382,3 +382,114 @@ def test_another_recipient_cannot_hide_a_correction(make):
     assert "private" not in str(conversation.messages)
     assert [m.content for m in panel._message_queue.items] == ["private"]
     assert not chat_queue.pending(panel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mid_run", [True, False])
+@pytest.mark.parametrize("damage", ["deleted", "replaced", "intact"])
+async def test_screenshot_queue_validates_whole_batch_before_delivery(
+    make, tmp_path, monkeypatch, mid_run, damage
+):
+    from PyQt6.QtGui import QPixmap
+    from pathlib import Path
+    from polyglot_ai.ui.panels import chat_attachments
+
+    monkeypatch.setattr(chat_attachments, "ATTACH_DIR", tmp_path)
+    image = QPixmap(6, 6)
+    image.fill()
+
+    async def step():
+        _type(panel, "first correction")
+        panel._attachments.add_from_pixmap(image)
+        path = Path(panel._attachments.pending[0]["path"])
+        _type(panel, "second correction")
+        assert len(panel._message_queue.items) == 2
+        if damage == "deleted":
+            path.unlink()
+        elif damage == "replaced":
+            data = path.read_bytes()
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        return _call(1) if mid_run else _say("Done.")
+
+    panel = make(step, _say("Done."))
+    _type(panel, "go")
+    await _settled(panel)
+    messages = panel._current_conversation.messages
+    if damage == "intact":
+        delivered = next(m for m in messages if m.content == "second correction")
+        assert delivered.attachments[0].image_data
+        assert len(panel._provider_manager.requests) == 2
+    else:
+        assert not any("correction" in (m.content or "") for m in messages)
+        assert len(panel._provider_manager.requests) == 1
+        assert panel._input.toPlainText() == "first correction\n\nsecond correction"
+        assert panel._attachments.has_pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [True, False])
+@pytest.mark.parametrize("damage", ["missing", "substituted"])
+async def test_invalid_screenshot_stays_blocked_until_replaced(
+    make, monkeypatch, tmp_path, queued, damage
+):
+    from pathlib import Path
+    from PyQt6.QtGui import QPixmap, QColor
+    from polyglot_ai.ui.panels import chat_attachments, chat_queue
+
+    monkeypatch.setattr(chat_attachments, "ATTACH_DIR", tmp_path)
+    panel = make(_say("done"))
+    image = QPixmap(8, 8)
+    image.fill(QColor("red"))
+    panel._attachments.add_from_pixmap(image)
+    path = Path(panel._attachments.pending[0]["path"])
+    original = path.read_bytes()
+    if queued:
+        chat_queue.queue_message(panel, "look")
+    else:
+        panel._input.setPlainText("look")
+    if damage == "missing":
+        path.unlink()
+    else:
+        # Change a valid PNG without relying on zlib compressing two colors equally.
+        replacement = image.toImage()
+        replacement.setDotsPerMeterX(replacement.dotsPerMeterX() + 1)
+        assert replacement.save(str(path), "PNG")
+        assert path.read_bytes() != original and len(path.read_bytes()) == len(original)
+    if queued:
+        chat_queue._send_now(panel)
+    panel._on_send()
+    assert panel._input.toPlainText() == "look"
+    assert panel._attachments.has_pending() and not panel._current_conversation.messages
+    assert not panel._provider_manager.requests
+    panel._attachments.remove(0)
+    panel._attachments.add_from_pixmap(image)
+    panel._on_send()
+    await _settled(panel)
+    assert len(panel._provider_manager.requests) == 1
+    assert panel._current_conversation.messages[0].attachments[0].image_data
+
+
+@pytest.mark.asyncio
+async def test_other_model_correction_stops_pending_agent_write(make):
+    async def step():
+        panel._get_selected_model = lambda: ("other:m", "Other")
+        _type(panel, "Do not change a.py")
+        chunks = _call(1)
+        chunks[0].tool_calls[0]["function"]["name"] = "file_write"
+        return chunks
+
+    panel = make(step, _say("done"))
+    panel._agent_mode = True
+    writes = []
+
+    async def write(*args):
+        writes.append(args)
+        return "done"
+
+    panel._tool_registry.execute = write
+    _type(panel, "make a change")
+    await _settled(panel)
+    assert not writes
+    assert len(panel._provider_manager.requests) == 1
+    assert panel._input.toPlainText() == "Do not change a.py"
+    assert panel._current_conversation.messages[-1].role == "tool"

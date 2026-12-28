@@ -29,6 +29,9 @@ class PlanPanel(QWidget):
         super().__init__(parent)
         self._plan: Plan | None = None
         self._step_cards: list[PlanStepCard] = []
+        self._owns_plan = None
+        self._pause_callback = None
+        self._on_skipped = None
         self._on_execute = None  # Callback set by chat panel
 
         layout = QVBoxLayout(self)
@@ -160,9 +163,28 @@ class PlanPanel(QWidget):
             f"color: {tc.get('text_muted')}; font-size: {tc.FONT_BASE}px; padding: 40px;"
         )
 
-    def set_plan(self, plan: Plan) -> None:
+    def clear_plan(self, plan: Plan) -> None:
+        """Detach only the departing owner's plan, including pending callbacks."""
+        if self._plan is not plan:
+            return
+        self._plan = None
+        self._owns_plan = self._on_execute = self._on_skipped = self._pause_callback = None
+        self._clear_steps()
+        self._stats = None
+        self._progress_label.clear()
+        self._progress_bar.hide()
+        for button in (self._approve_btn, self._execute_btn, self._pause_btn):
+            button.setEnabled(False)
+            button.hide()
+        self._welcome.show()
+
+    def _current(self):
+        return self._plan is not None and (self._owns_plan is None or self._owns_plan(self._plan))
+
+    def set_plan(self, plan: Plan, *, owns_plan=None) -> None:
         """Display a plan with its steps."""
         self._plan = plan
+        self._owns_plan = owns_plan
         self._welcome.hide()
         self._clear_steps()
 
@@ -193,7 +215,7 @@ class PlanPanel(QWidget):
             )
             summary_layout.addWidget(plan_summary)
 
-        stats = QLabel(f"{len(plan.steps)} steps · {plan.status.value}")
+        self._stats = stats = QLabel()
         stats.setStyleSheet(
             f"font-size: {tc.FONT_SM}px; color: {tc.get('text_muted')}; "
             "background: transparent; border: none;"
@@ -212,7 +234,7 @@ class PlanPanel(QWidget):
             self._content_layout.addWidget(card)
 
         self._content_layout.addStretch()
-        self._update_buttons()
+        self.update_plan()
 
     def update_plan(self) -> None:
         """Refresh UI for the current plan state."""
@@ -220,15 +242,22 @@ class PlanPanel(QWidget):
             return
 
         # Update progress
+        status = self._plan.status
+        if self._plan.all_skipped:
+            self._stats.setText("All steps skipped")
+        elif status == PlanStatus.PAUSED and (waiting := self._plan.waiting_step):
+            self._stats.setText(f"Step {waiting.index + 1} needs your answer")
+        else:
+            self._stats.setText(f"{len(self._plan.steps)} steps · {status.value}")
         progress = self._plan.progress
-        self._progress_label.setText(f"{self._plan.completed_count}/{self._plan.total_count} steps")
+        self._progress_label.setText(f"{self._plan.completed_count}/{self._plan.total_count} run")
         self._progress_bar.setValue(int(progress * 100))
         self._progress_bar.show()
 
         # Update step cards
         for i, card in enumerate(self._step_cards):
             if i < len(self._plan.steps):
-                card.update_step(self._plan.steps[i])
+                card.update_step(self._plan.steps[i], status)
 
         self._update_buttons()
 
@@ -241,17 +270,26 @@ class PlanPanel(QWidget):
         is_executing = self._plan.status == PlanStatus.EXECUTING
         is_paused = self._plan.status == PlanStatus.PAUSED
 
-        self._approve_btn.setVisible(is_draft)
-        self._execute_btn.setVisible(is_draft or is_approved or is_paused)
-        self._pause_btn.setVisible(is_executing)
+        for button, active in (
+            (self._approve_btn, is_draft),
+            (self._execute_btn, is_draft or is_approved or is_paused),
+            (self._pause_btn, is_executing),
+        ):
+            active = active and bool(self._plan.steps) and not self._plan.all_skipped
+            button.setEnabled(active)
+            button.setVisible(active)
 
-        if is_paused:
+        if is_paused and self._plan.waiting_step:
+            self._execute_btn.setText("Answer…")
+        elif is_paused:
             self._execute_btn.setText("▶ Resume")
         else:
             self._execute_btn.setText("▶ Execute")
 
     def _clear_steps(self) -> None:
         for card in self._step_cards:
+            card.setEnabled(False)
+            card.hide()
             self._content_layout.removeWidget(card)
             card.deleteLater()
         self._step_cards.clear()
@@ -259,38 +297,54 @@ class PlanPanel(QWidget):
         while self._content_layout.count() > 1:
             item = self._content_layout.takeAt(1)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
 
     def _on_approve_all(self) -> None:
-        if self._plan:
+        if self._current() and self._plan.status == PlanStatus.DRAFT:
             self._plan.approve_all()
             self.update_plan()
 
     def _on_execute_clicked(self) -> None:
-        if self._plan:
-            if self._plan.status == PlanStatus.DRAFT:
-                self._plan.approve_all()
-            if self._on_execute:
-                self._on_execute(self._plan)
+        if not self._current() or not self._plan.steps or self._plan.all_skipped:
+            return
+        if self._plan.status == PlanStatus.DRAFT:
+            self._on_approve_all()
+        if self._plan.status in (PlanStatus.APPROVED, PlanStatus.PAUSED) and self._on_execute:
+            self._on_execute(self._plan)
 
     def _on_pause(self) -> None:
         if self._plan and self._plan.status == PlanStatus.EXECUTING:
-            self._plan.status = PlanStatus.PAUSED
-            self._update_buttons()
+            self._plan.interrupt()
+            if self._pause_callback:
+                self._pause_callback(self._plan)
+            self.update_plan()
+
+    def _can_act(self, index, status, expected):
+        plan = self._plan
+        return (
+            self._current()
+            and plan.status == status
+            and 0 <= index < len(plan.steps)
+            and plan.steps[index].status == expected
+            and self.sender() in (None, self._step_cards[index])
+        )
 
     def _on_step_approve(self, index: int) -> None:
-        if self._plan and index < len(self._plan.steps):
+        if self._can_act(index, PlanStatus.DRAFT, PlanStepStatus.PENDING):
             self._plan.steps[index].status = PlanStepStatus.APPROVED
             self.update_plan()
 
     def _on_step_skip(self, index: int) -> None:
-        if self._plan and index < len(self._plan.steps):
+        if self._can_act(index, PlanStatus.DRAFT, PlanStepStatus.PENDING):
             self._plan.steps[index].status = PlanStepStatus.SKIPPED
+            if self._plan.all_skipped:
+                self._plan.status = PlanStatus.SKIPPED
+                if self._on_skipped:
+                    self._on_skipped(self._plan)
             self.update_plan()
 
     def _on_step_retry(self, index: int) -> None:
-        if self._plan and index < len(self._plan.steps):
-            self._plan.steps[index].status = PlanStepStatus.APPROVED
-            self.update_plan()
-            if self._on_execute:
-                self._on_execute(self._plan)
+        if self._can_act(index, PlanStatus.PAUSED, PlanStepStatus.FAILED):
+            # The executor transitions FAILED to IN_PROGRESS after its guards.
+            self._on_execute_clicked()

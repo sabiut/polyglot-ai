@@ -6,7 +6,7 @@ import pytest
 @pytest.mark.asyncio
 async def test_schema_created(db):
     row = await db.fetchone("SELECT MAX(version) as v FROM schema_version")
-    assert row["v"] == 28
+    assert row["v"] == 30
 
 
 @pytest.mark.asyncio
@@ -361,3 +361,194 @@ async def test_setup_scan_upgrade_reindexes_old_success_before_chat_reopens(db, 
     record.update(setup_scan=published.SETUP_SCAN)
     await db.set_review_loop(conv, json.dumps({"shipped": record}))
     assert not await db.publication_problem(url, "aaa")
+
+
+@pytest.mark.asyncio
+async def test_message_batch_isolated_from_parallel_saves(db):
+    import asyncio
+
+    cid = await db.create_conversation("test", "m")
+    with pytest.raises(OSError):
+        async with db.message_batch():
+            await db.insert_message(cid, "assistant", content="partial")
+            other = asyncio.create_task(db.insert_message(cid, "user", content="other"))
+            reader = asyncio.create_task(db.get_messages(cid))
+            await asyncio.sleep(0)
+            assert not other.done() and not reader.done()
+            raise OSError("failed tool row")
+    await other
+    assert all(m["content"] != "partial" for m in await reader)
+    assert [m["content"] for m in await db.get_messages(cid)] == ["other"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_message_batch_discards_new_chat(db):
+    import asyncio
+
+    with pytest.raises(asyncio.CancelledError):
+        async with db.message_batch():
+            cid = await db.create_conversation("interrupted", "m")
+            await db.insert_message(cid, "user", content="partial")
+            raise asyncio.CancelledError
+    assert not await db.list_conversations()
+    async with db.message_batch():
+        await db.create_conversation("retry", "m")
+    assert len(await db.list_conversations()) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_standalone_write_does_not_poison_next_chat(db):
+    import sqlite3
+
+    with pytest.raises(sqlite3.IntegrityError):
+        await db.insert_message(-1, "user", content="deleted")
+    async with db.message_batch():
+        cid = await db.create_conversation("fresh", "m")
+        await db.insert_message(cid, "user", content="ok")
+    assert (await db.get_messages(cid))[0]["content"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_fork_preserves_image_identity_without_trusting_legacy_paths(db):
+    cid = await db.create_conversation("images", "m")
+    mid = await db.insert_message(cid, "user", content="look")
+    await db.insert_attachment(mid, "legacy.png", "image/png", "/old", 10)
+    await db.insert_attachment(mid, "new.png", "image/png", "/new", 20, "a" * 64)
+    fork = await db.fork_conversation(cid, mid)
+    assert (await db.get_messages(fork))[0]["saved_images"] == [
+        dict(filename="new.png", mime_type="image/png", path="/new", size=20, sha256="a" * 64)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_v28_chat_upgrade_keeps_messages_and_leaves_old_images_unverified(db):
+    from polyglot_ai.core.database import SCHEMA_V2_SQL
+
+    cid = await db.create_conversation("Legacy", "m")
+    mid = await db.insert_message(cid, "user", content="original")
+    await db.execute("DROP TABLE attachments")
+    await db._conn.executescript(SCHEMA_V2_SQL)
+    await db.execute(
+        "INSERT INTO attachments(message_id, filename, mime_type, file_path) VALUES (?, ?, ?, ?)",
+        (mid, "old.png", "image/png", "/old.png"),
+    )
+    await db.execute("DELETE FROM schema_version WHERE version >= 29")
+    await db._run_migrations()
+    message = (await db.get_messages(cid))[0]
+    assert message["content"] == "original"
+    assert "saved_images" not in message
+    assert (await db.get_attachments(mid))[0]["sha256"] is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_sqlite_begin_finishes_rolls_back_before_next_batch(db):
+    import asyncio
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def hold_begin(sql):
+        if sql.startswith("BEGIN"):
+            started.set()
+            release.wait(5)
+
+    await db._conn.set_trace_callback(hold_begin)
+    write = asyncio.create_task(db.create_conversation("cancelled", "m"))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        write.cancel()
+        await asyncio.sleep(0)
+        write.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await write
+    await db._conn.set_trace_callback(None)
+    async with db.message_batch():
+        await db.create_conversation("fresh", "m")
+    assert [row["title"] for row in await db.list_conversations()] == ["fresh"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_fork_loop_images_follow_turn_and_reattachment_without_loop_state(
+    db, pinned, tmp_path, monkeypatch
+):
+    import hashlib
+    from polyglot_ai.core.review.loop import LoopConfig, LoopState
+
+    monkeypatch.setattr("polyglot_ai.core.attachment_store.ATTACH_DIR", tmp_path)
+    task = tmp_path / "task.png"
+    task.write_bytes(b"image")
+    fingerprint = hashlib.sha256(task.read_bytes()).hexdigest()
+    cid = await db.create_conversation("review", "m")
+    await db.insert_message(cid, "user", content="earlier", task_id="old")
+    mid = await db.insert_message(cid, "user", content="task", task_id="store")
+    if pinned:
+        await db.insert_attachment(mid, "task.png", "image/png", "/old", 5, fingerprint)
+    await db.insert_message(cid, "user", content="continue", task_id="store", origin="app")
+    answer = await db.insert_message(cid, "user", content="answer", task_id="store")
+    state = LoopState(LoopConfig(), "task", store="store", answers=["answer"])
+    state.images = [
+        dict(
+            filename=name,
+            path=str(task) if index == -1 else "/" + name,
+            mime_type="image/png",
+            size=5,
+            sha256=digest,
+            answer=index,
+        )
+        for index, name, digest in [(-1, "task.png", fingerprint), (0, "answer.png", "b" * 64)]
+    ]
+    await db.set_review_loop(cid, state.to_json())
+    original = await db.get_messages(cid)
+    assert [i["path"] for i in original[1]["saved_images"]] == [str(task)]
+    assert original[3]["saved_images"][0]["path"] == "/answer.png"
+    for end in (mid, answer):
+        fork = await db.fork_conversation(cid, end)
+        rows = await db.get_messages(fork)
+        assert not await db.get_review_loop(fork)
+        assert "saved_images" not in rows[0]
+        assert [i["path"] for i in rows[1]["saved_images"]] == [str(task)]
+        if end == answer:
+            assert "saved_images" not in rows[2]
+            assert rows[3]["saved_images"][0]["sha256"] == "b" * 64
+        else:
+            assert len(rows) == 2
+
+
+@pytest.mark.asyncio
+async def test_conflicting_loop_images_cannot_replace_transcript_or_fork(db, tmp_path, monkeypatch):
+    import hashlib
+    from polyglot_ai.core.review.loop import LoopConfig, LoopState
+
+    cid = await db.create_conversation("review", "m")
+    mid = await db.insert_message(cid, "user", content="task", task_id="store")
+    monkeypatch.setattr("polyglot_ai.core.attachment_store.ATTACH_DIR", tmp_path)
+    replacement = tmp_path / "new-b"
+    replacement.write_bytes(b"image")
+    digests = {
+        "a": "a" * 64,
+        "b": hashlib.sha256(replacement.read_bytes()).hexdigest(),
+        "c": "c" * 64,
+    }
+    for name in ("a", "b"):
+        await db.insert_attachment(mid, name + ".png", "image/png", "/" + name, 5, digests[name])
+    state = LoopState(LoopConfig(), "task", store="store")
+    state.images = [
+        dict(
+            filename=name + ".png",
+            path=str(tmp_path / ("new-" + name)),
+            mime_type="image/png",
+            size=5,
+            sha256=digests[name],
+            answer=-1,
+        )
+        for name in ("b", "c")
+    ]
+    await db.set_review_loop(cid, state.to_json())
+    for chat in (cid, await db.fork_conversation(cid, mid)):
+        images = (await db.get_messages(chat))[0]["saved_images"]
+        assert [i["sha256"] for i in images] == [digests["a"], digests["b"]]
+        assert [i["path"] for i in images] == ["/a", str(replacement)]

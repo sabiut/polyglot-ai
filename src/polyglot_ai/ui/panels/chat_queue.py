@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -38,6 +39,10 @@ _WHILE_WORKING = (
     "account and answer any question in it, then carry on with their earlier request, "
     "unless the message changes or stops it."
 )
+
+
+class CorrectionUnavailable(Exception):
+    """A queued instruction could not be delivered. Keep the batch for the user."""
 
 
 @dataclass(eq=False)
@@ -95,7 +100,7 @@ class MessageQueue(QWidget):
         self.setVisible(bool(self.items))
         if not self.items:
             return
-        title = QLabel("Queued · the AI reads this at its next step")
+        title = QLabel("Queued · waiting for the next available step")
         title.setStyleSheet(
             f"color: {tc.get('text_tertiary')}; font-size: {tc.FONT_SM}px; background: transparent;"
         )
@@ -130,6 +135,20 @@ class MessageQueue(QWidget):
             button.clicked.connect(lambda _checked=False, act=act: act(item))
             layout.addWidget(button)
         return row
+
+
+def _verified_images(images):
+    from polyglot_ai.ui.panels.chat_attachments import checked_attachment
+
+    verified = []
+    for image in images:
+        checked = checked_attachment(image)
+        if checked is None:
+            raise CorrectionUnavailable(
+                f"Cannot send {image.filename}. The screenshot is missing, changed or invalid. Remove or replace it before sending."
+            )
+        verified.append(checked)
+    return verified
 
 
 def queue_message(panel: "ChatPanel", text: str) -> None:
@@ -167,7 +186,7 @@ def pending(panel: "ChatPanel") -> list[QueuedMessage]:
         return []
     loop = panel._review_loop
     if loop is not None and panel._workflow_read_only:
-        return []  # approved already: only the commit message is being written
+        return []  # never inject a correction into the read-only commit draft
     recipient = loop.state.builder_id if loop is not None else panel._run_model
     if not recipient:
         return []
@@ -178,6 +197,54 @@ def pending(panel: "ChatPanel") -> list[QueuedMessage]:
     ]
 
 
+def needs_builder(panel: "ChatPanel") -> bool:
+    """Only an unambiguous status inquiry can wait until after approval.
+
+    Questions can change scope ("could you also add tests?"). Match the
+    entire message and never infer intent from a trailing question mark.
+    """
+    return any(_correction(item) for item in pending(panel))
+
+
+def _correction(item: QueuedMessage) -> bool:
+    if item.attached or item.images or item.content.strip() != item.text.strip():
+        return True
+    return not status_question(item.text)
+
+
+def status_question(text: str) -> bool:
+    return bool(
+        re.fullmatch(
+            r"(?:(?:and )?(?:now|next)|what(?:['’]s| is)? (?:next|new|the status|the progress)"
+            r"|what now|how(?:['’]s| is) it going|any (?:updates?|progress|news)"
+            r"|status(?: update)?|are (?:we|you) (?:done|finished))\s*\?+",
+            " ".join(text.casefold().split()),
+        )
+    )
+
+
+def interrupts_plan(panel: "ChatPanel") -> bool:
+    """Permission to continue belongs to the chat. Delivery belongs to the model."""
+    return any(
+        item.conversation is panel._current_conversation and _correction(item)
+        for item in panel._message_queue.items
+    )
+
+
+def defer_change(panel: "ChatPanel") -> bool:
+    """A different recipient must reconsider a pending change in its own turn."""
+    if not panel._workflow_running and any(
+        item.conversation is panel._current_conversation
+        and item.model != panel._run_model
+        and _correction(item)
+        for item in panel._message_queue.items
+    ):
+        raise CorrectionUnavailable(
+            "Change stopped. Send your draft to the selected model before continuing."
+        )
+    return bool(pending(panel))
+
+
 def deliver(panel: "ChatPanel") -> bool:
     """Give the waiting messages to the model that is working. True if any were."""
     items = pending(panel)
@@ -186,27 +253,26 @@ def deliver(panel: "ChatPanel") -> bool:
     queue = panel._message_queue
     conversation = panel._current_conversation
     loop = panel._review_loop
-    from polyglot_ai.ui.panels.chat_review_loop import ImageUnavailable
+    prepared = (
+        loop.prepare_follow_ups(items)
+        if loop is not None
+        else [_verified_images(i.images) for i in items]
+    )
 
     task = next(
         (m.task_id for m in reversed(conversation.messages) if m.role == "user" and m.task_id),
         None,
     )
     delivered = False
-    for item in items:
+    for index, item in enumerate(items):
         queue.remove(item)
         if loop is not None:
-            try:
-                message = loop.follow_up(item)
-            except ImageUnavailable as error:
-                panel._add_system_message(str(error))
-                _put_back(panel, [item])
-                continue
+            message = loop.follow_up(item, prepared[index])
         else:
             # The same task: a new one would let the work in progress be
             # shortened as if it belonged to an earlier request.
             message = Message(
-                role="user", content=item.content, task_id=task, attachments=item.images or None
+                role="user", content=item.content, task_id=task, attachments=prepared[index] or None
             )
         if not delivered:
             conversation.messages.append(Message(role="user", content=_WHILE_WORKING, origin="app"))
@@ -241,6 +307,7 @@ def _send_now(panel: "ChatPanel") -> None:
         full_id, _name = panel._get_selected_model()
         if (
             panel._shipping
+            or not panel._owns_conversation()
             or conversation is None
             or any(item.conversation is not conversation for item in queue.items)
             # A message starts a loop now, or answers one: yours to send.
@@ -253,9 +320,15 @@ def _send_now(panel: "ChatPanel") -> None:
         ):
             _hand_back(panel)
             return
-        for item in queue.take():
+        try:
+            prepared = [_verified_images(item.images) for item in queue.items]
+        except CorrectionUnavailable as error:
+            panel._add_system_message(str(error))
+            _hand_back(panel)
+            return
+        for item, images in zip(queue.take(), prepared, strict=True):
             conversation.messages.append(
-                Message(role="user", content=item.content, attachments=item.images or None)
+                Message(role="user", content=item.content, attachments=images or None)
             )
             panel._add_message_widget("user", item.shown)
             panel._say_images_not_sent(item.images)

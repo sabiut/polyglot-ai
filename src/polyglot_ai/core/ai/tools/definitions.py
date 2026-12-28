@@ -320,6 +320,7 @@ TOOL_DEFINITIONS = [
                     "steps": {
                         "type": "array",
                         "description": "Ordered list of implementation steps",
+                        "minItems": 1,
                         "items": {
                             "type": "object",
                             "properties": {

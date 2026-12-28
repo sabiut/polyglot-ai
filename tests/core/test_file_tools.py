@@ -492,3 +492,65 @@ def test_display_does_not_interpret_escape_codecs_or_non_python_cookies(file_ops
         text = f"# coding: {codec}\nname = 'café\\n'\n"
         (file_ops.project_root / path).write_bytes(text.encode())
         assert file_ops.read(path) == text
+
+
+@pytest.mark.parametrize("operation", ["write", "patch", "delete", "mkdir", "rmdir"])
+async def test_project_switch_during_disk_io_keeps_original_root(
+    file_ops, tmp_path, monkeypatch, operation
+):
+    import asyncio
+
+    first = file_ops.project_root
+    other = tmp_path / "other"
+    other.mkdir()
+    for root in (first, other):
+        (root / "a.txt").write_text("old")
+        (root / "remove").mkdir()
+    sandbox = Sandbox(first)
+    original = asyncio.to_thread
+
+    async def switch(func, *args, **kwargs):
+        file_ops.set_project_root(other)
+        return await original(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", switch)
+    if operation == "write":
+        await file_write(sandbox, file_ops, {"path": "a.txt", "content": "new"})
+    elif operation == "patch":
+        await file_patch(sandbox, file_ops, {"path": "a.txt", "old_text": "old", "new_text": "new"})
+    elif operation == "delete":
+        await file_delete(file_ops, {"path": "a.txt"})
+    elif operation == "mkdir":
+        await dir_create(file_ops, {"path": "created"})
+    else:
+        await dir_delete(file_ops, {"path": "remove", "recursive": True})
+    assert file_ops.project_root == other
+    assert (other / "a.txt").read_text() == "old"
+    assert (other / "remove").is_dir() and not (other / "created").exists()
+    if operation in ("write", "patch"):
+        assert (first / "a.txt").read_text() == "new"
+    elif operation == "delete":
+        assert not (first / "a.txt").exists()
+    else:
+        assert (
+            (first / "created").is_dir()
+            if operation == "mkdir"
+            else not (first / "remove").exists()
+        )
+
+
+async def test_registry_keeps_project_and_live_extra_folders(file_ops, tmp_path):
+    from polyglot_ai.core.ai.tools import ToolRegistry
+
+    first = file_ops.project_root
+    other = tmp_path / "other"
+    other.mkdir()
+    (first / "a.txt").write_text("first")
+    (other / "a.txt").write_text("second")
+    registry = ToolRegistry(Sandbox(first), file_ops)
+    file_ops.set_extra_roots([other])
+    assert await registry.execute("file_read", '{"path":"../other/a.txt"}') == "second"
+    file_ops.set_extra_roots([])
+    assert "second" not in await registry.execute("file_read", '{"path":"../other/a.txt"}')
+    file_ops.set_project_root(other)
+    assert await registry.execute("file_read", '{"path":"a.txt"}') == "first"

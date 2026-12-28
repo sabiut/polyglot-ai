@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 
 from polyglot_ai.core.ai import tool_results
 from polyglot_ai.core.ai.models import FINISH_ERROR, FINISH_STOP, ToolCall
+from polyglot_ai.core.ai.task_run import ReviewProvider
 from polyglot_ai.core.ai.tool_streaming import ToolCallAccumulator
 from polyglot_ai.core.review.loop import (
     ReviewReply,
@@ -542,6 +543,9 @@ async def run_review(
             metrics["compacted"] = True
             metrics["saved_tokens"] += max(0, initial - estimate(messages[:1]))
         result.metrics.append(metrics)
+        # The task controller already owns token accounting, including failures.
+        if isinstance(provider, ReviewProvider) and provider.run.last_attempt is not None:
+            provider.run.last_attempt.update({k: v for k, v in metrics.items() if k != "cached"})
         retry_count = 0
         if calls and rounds < max_tool_rounds:
             rounds += 1

@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from polyglot_ai.core.ai.plan_models import PlanStep, PlanStepStatus
+from polyglot_ai.core.ai.plan_models import PlanStatus, PlanStep, PlanStepStatus
 from polyglot_ai.ui import theme_colors as tc
 
 # Status → (icon, border color token, text color token)
@@ -22,6 +22,7 @@ _STATUS_STYLE = {
     PlanStepStatus.SKIPPED: ("⊘", "plan_skipped", "text_muted"),
     PlanStepStatus.IN_PROGRESS: ("◐", "plan_in_progress", "plan_in_progress"),
     PlanStepStatus.COMPLETED: ("✓", "plan_completed", "plan_completed"),
+    PlanStepStatus.NEEDS_INPUT: ("?", "accent_info", "accent_info"),
     PlanStepStatus.FAILED: ("✗", "plan_failed", "plan_failed"),
 }
 
@@ -46,15 +47,6 @@ class PlanStepCard(QWidget):
         self._step = step
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
-        icon, border_token, _ = _STATUS_STYLE.get(
-            step.status, ("○", "plan_pending", "text_secondary")
-        )
-        border_color = tc.get(border_token)
-
-        self.setStyleSheet(
-            f"QWidget#stepCard {{ background: {tc.get('bg_surface')}; "
-            f"border-left: 3px solid {border_color}; border-radius: 6px; }}"
-        )
         self.setObjectName("stepCard")
 
         layout = QVBoxLayout(self)
@@ -65,12 +57,8 @@ class PlanStepCard(QWidget):
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
 
-        self._status_icon = QLabel(icon)
+        self._status_icon = QLabel()
         self._status_icon.setFixedWidth(18)
-        self._status_icon.setStyleSheet(
-            f"color: {tc.get(_STATUS_STYLE[step.status][2])}; font-size: {tc.FONT_LG}px; "
-            f"background: transparent;"
-        )
         top_row.addWidget(self._status_icon)
 
         step_num = QLabel(f"{step.index + 1}.")
@@ -96,46 +84,29 @@ class PlanStepCard(QWidget):
         btn_layout.setContentsMargins(0, 0, 0, 0)
         btn_layout.setSpacing(4)
 
-        if step.status == PlanStepStatus.PENDING:
-            approve_btn = QPushButton("Approve")
-            approve_btn.setStyleSheet(
-                _BTN_STYLE.format(
-                    bg=tc.get("bg_feedback_pos"),
-                    fg=tc.get("accent_success_muted"),
-                    hover=tc.get("bg_feedback_pos_hover"),
-                    fs=tc.FONT_SM,
-                )
+        def action(label, signal, bg, fg, hover):
+            button = QPushButton(label)
+            button.setStyleSheet(
+                _BTN_STYLE.format(bg=tc.get(bg), fg=tc.get(fg), hover=tc.get(hover), fs=tc.FONT_SM)
             )
-            approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            approve_btn.clicked.connect(lambda: self.approve_clicked.emit(step.index))
-            btn_layout.addWidget(approve_btn)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda: signal.emit(self._step.index))
+            btn_layout.addWidget(button)
+            return button
 
-            skip_btn = QPushButton("Skip")
-            skip_btn.setStyleSheet(
-                _BTN_STYLE.format(
-                    bg=tc.get("border_secondary"),
-                    fg=tc.get("text_secondary"),
-                    hover=tc.get("border_menu"),
-                    fs=tc.FONT_SM,
-                )
-            )
-            skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            skip_btn.clicked.connect(lambda: self.skip_clicked.emit(step.index))
-            btn_layout.addWidget(skip_btn)
-
-        elif step.status == PlanStepStatus.FAILED:
-            retry_btn = QPushButton("Retry")
-            retry_btn.setStyleSheet(
-                _BTN_STYLE.format(
-                    bg=tc.get("bg_feedback_neg"),
-                    fg=tc.get("accent_error"),
-                    hover=tc.get("bg_feedback_neg_hover"),
-                    fs=tc.FONT_SM,
-                )
-            )
-            retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            retry_btn.clicked.connect(lambda: self.retry_clicked.emit(step.index))
-            btn_layout.addWidget(retry_btn)
+        self._approve = action(
+            "Approve",
+            self.approve_clicked,
+            "bg_feedback_pos",
+            "accent_success_muted",
+            "bg_feedback_pos_hover",
+        )
+        self._skip = action(
+            "Skip", self.skip_clicked, "border_secondary", "text_secondary", "border_menu"
+        )
+        self._retry = action(
+            "Retry", self.retry_clicked, "bg_feedback_neg", "accent_error", "bg_feedback_neg_hover"
+        )
 
         top_row.addWidget(self._btn_container)
         layout.addLayout(top_row)
@@ -166,22 +137,45 @@ class PlanStepCard(QWidget):
             )
             layout.addWidget(desc)
 
-        # Row 4: result (after execution)
-        if step.result and step.status in (PlanStepStatus.COMPLETED, PlanStepStatus.FAILED):
-            result_color = tc.get(
-                "plan_completed" if step.status == PlanStepStatus.COMPLETED else "plan_failed"
-            )
-            result = QLabel(step.result[:100])
-            result.setWordWrap(True)
-            result.setStyleSheet(
-                f"color: {result_color}; font-size: {tc.FONT_SM}px; background: transparent; "
-                f"padding-left: 26px; font-style: italic;"
-            )
-            layout.addWidget(result)
+        self._result = QLabel()
+        self._result.setTextFormat(Qt.TextFormat.PlainText)
+        self._result.setWordWrap(True)
+        self._result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self._result)
+        self._displayed = None
+        self.update_step(step)
 
-    def update_step(self, step: PlanStep) -> None:
-        """Update the step and refresh display."""
+    def update_step(self, step: PlanStep, plan_status=PlanStatus.DRAFT) -> None:
+        """Refresh even when the same mutable step object changes status."""
         self._step = step
+        displayed = (plan_status, step.status, step.result)
+        if self._displayed == displayed:
+            return
+        self._displayed = displayed
+        pending = plan_status == PlanStatus.DRAFT and step.status == PlanStepStatus.PENDING
+        retry = plan_status == PlanStatus.PAUSED and step.status == PlanStepStatus.FAILED
+        for button, enabled in (
+            (self._approve, pending),
+            (self._skip, pending),
+            (self._retry, retry),
+        ):
+            button.setEnabled(enabled)
+            button.setVisible(enabled)
+        self._btn_container.setVisible(pending or retry)
+        text = step.result or ""
+        if step.status == PlanStepStatus.COMPLETED:
+            text = text[:100] + ("…" if len(text) > 100 else "")
+        elif step.status not in (PlanStepStatus.FAILED, PlanStepStatus.NEEDS_INPUT) and not (
+            plan_status == PlanStatus.PAUSED and step.status == PlanStepStatus.APPROVED
+        ):
+            text = ""
+        self._result.setText(text)
+        self._result.setVisible(bool(text))
+        color = tc.get(_STATUS_STYLE[step.status][2])
+        self._result.setStyleSheet(
+            f"color: {color}; font-size: {tc.FONT_SM}px; background: transparent; "
+            "padding-left: 26px; font-style: italic;"
+        )
         icon, border_token, text_token = _STATUS_STYLE.get(
             step.status, ("○", "plan_pending", "text_secondary")
         )

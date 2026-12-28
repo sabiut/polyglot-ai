@@ -136,6 +136,7 @@ def guarded(stream_chat=None, *, whole_calls: bool = False):
     @functools.wraps(stream_chat)
     async def stream(self, *args, **kwargs):
         model = str(kwargs.get("model") or (args[1] if len(args) > 1 else ""))
+        recover = kwargs.pop("_task_recover", None)
         for last_try in (False, True):
             seen = _Attempt()
             failure: StreamChunk | None = None
@@ -179,6 +180,8 @@ def guarded(stream_chat=None, *, whole_calls: bool = False):
                         )
                         break
                     if chunk.finish_reason == FINISH_ERROR:
+                        if recover is not None and chunk.usage:
+                            yield StreamChunk(usage=chunk.usage)
                         failure = chunk
                         break
                     # Usage and UI metadata can arrive repeatedly on an idle
@@ -200,11 +203,14 @@ def guarded(stream_chat=None, *, whole_calls: bool = False):
                     if chunk.finish_reason:
                         seen.ended = True
                     passed = seen.hold(chunk)
+                    if recover is not None and chunk.tool_calls and not seen.ended:
+                        # Signal consumed input without exposing a partial tool call.
+                        passed = replace(passed, activity="asking")
                     if seen.ended and seen.held:
                         for pieces in seen.held:
                             yield StreamChunk(tool_calls=pieces)
                         seen.held = []
-                    if _shows(passed):
+                    if _shows(passed) or (recover is not None and passed.activity):
                         yield passed
             if failure is None:
                 return
@@ -217,6 +223,8 @@ def guarded(stream_chat=None, *, whole_calls: bool = False):
                 # connection itself; only silence is left to notice here.
                 and (seen.started or stalled)
             )
+            if again and recover is not None:
+                again = await recover(kwargs)
             if not again:
                 # Announced here, not where it happened: a failure that
                 # the second attempt makes good is not one to report.
@@ -231,4 +239,5 @@ def guarded(stream_chat=None, *, whole_calls: bool = False):
                     "\n\n*The reply broke off here, so the model was asked again.*\n\n"
                 )
 
+    stream.task_recovery = True
     return stream

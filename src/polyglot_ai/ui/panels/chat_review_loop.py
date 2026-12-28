@@ -9,8 +9,7 @@ of its own each round (``core.review.loop_reviewer``) and its review is
 shown as a card; it doesn't enter the builder's conversation, which gets
 the findings as a message from the app instead.
 
-While a loop runs the chat refuses other messages, as during a
-workflow, and Stop ends the loop. The loop's state is saved with the
+During a loop the chat queues corrections for the builder. Stop ends the loop. The loop's state is saved with the
 conversation after every phase, so a loop that stopped (Stop, a used-up
 allowance, a question for the user, the round limit, a disagreement)
 can be resumed from where it was, also after a restart.
@@ -86,6 +85,7 @@ from polyglot_ai.core.review.loop import (
     fix_message,
     looks_like_audit,
     parse_builder_completion,
+    reconcile_images,
     parse_builder_status,
     project_outline,
     report,
@@ -100,6 +100,7 @@ from polyglot_ai.ui import theme_colors as tc
 from polyglot_ai.ui.panels.arduino_widgets import FlowLayout
 from polyglot_ai.ui.panels.chat_message import TEXT_LEFT
 from polyglot_ai.ui.panels import chat_queue
+from polyglot_ai.core.ai.task_run import TaskLimit, ReviewProvider
 
 if TYPE_CHECKING:
     from polyglot_ai.ui.panels.chat_panel import ChatPanel
@@ -942,6 +943,9 @@ def resume_loop(
         ):
             return False
         state.config.max_rounds = state.round + 1
+    if state.stop == Stop.STOPPED and state.pause_kind == "budget":
+        state.active_ms = state.task_input = 0
+    state.pause_kind = ""
     if skip_scan:
         # For this error only: a later scan that fails some other way asks again.
         state.security["scan_skipped"] = state.security["scan_error"]
@@ -1023,9 +1027,14 @@ class ImageUnavailable(ValueError):
 
 
 def _image_records(images, *, answer: int, previous=()) -> list[dict]:
-    from polyglot_ai.ui.panels.chat_attachments import checked_image
+    return _prepare_images(images, answer=answer, previous=previous)[0]
 
-    records = []
+
+def _prepare_images(images, *, answer: int, previous=()):
+    """Keep the checked bytes for dispatch and only metadata for storage."""
+    from polyglot_ai.ui.panels.chat_attachments import checked_attachment
+
+    records, verified = [], []
     total = sum(item["size"] for item in previous)
     for image in images or ():
         record = dict(
@@ -1035,8 +1044,8 @@ def _image_records(images, *, answer: int, previous=()) -> list[dict]:
             size=image.size,
             answer=answer,
         )
-        checked = checked_image(record)
-        if checked is None or not image.filename.isprintable():
+        checked = checked_attachment(image)
+        if checked is None:
             raise ImageUnavailable(
                 f"Cannot attach {image.filename}. Choose a valid PNG, JPEG, WebP or GIF up to 10 MiB and 24 megapixels."
             )
@@ -1045,7 +1054,8 @@ def _image_records(images, *, answer: int, previous=()) -> list[dict]:
             raise ImageUnavailable("A review loop accepts up to 8 images and 24 MiB in total.")
         record.update(size=checked.size, sha256=hashlib.sha256(checked.image_data).hexdigest())
         records.append(record)
-    return records
+        verified.append(checked)
+    return records, verified
 
 
 def _read_images(state):
@@ -1088,23 +1098,55 @@ def loop_images(state: LoopState, answer: int | None = None) -> list:
 
 def _bind_images(panel, state):
     """Restore the builder's user messages, excluding app-generated continuations."""
-    if not state.images:
+    conversation = panel._current_conversation
+    if not conversation or not state.store:
+        state.image_warning = _warning(state, _read_images(state))
         return
+    turns = [
+        m
+        for m in conversation.messages
+        if m.role == "user" and m.origin != "app" and m.task_id == state.store
+    ][: 1 + len(state.answers)]
+    from .chat_attachments import ATTACH_DIR
+
+    # Reconcile before opening any loop path. The same records must reach
+    # the transcript, future builder/reviewer requests and restored forks.
+    conflict = False
+    changed = False
+    records_by_turn = {}
+    for index, message in enumerate(turns, -1):
+        records = [r for r in state.images if r["answer"] == index]
+        pinned = message.saved_images or []
+        resolved, mismatch = reconcile_images(pinned, records, directory=ATTACH_DIR)
+        # A verified move may add a fallback without changing the image.
+        conflict |= mismatch
+        records_by_turn[index] = [dict(r, answer=index) for r in resolved]
+        changed |= records_by_turn[index] != records
+    if changed:
+        # Keep answers which have not yet been appended to the chat.
+        updated = [r for records in records_by_turn.values() for r in records]
+        updated.extend(r for r in state.images if r["answer"] not in records_by_turn)
+        if len(updated) > MAX_LOOP_IMAGES or sum(r["size"] for r in updated) > MAX_LOOP_BYTES:
+            raise ImageUnavailable("Conflicting saved screenshots exceed review limits.")
+        state.images = updated
+    if conflict:
+        panel._add_system_message(
+            "Saved screenshot records disagree. Using the original chat fingerprints. "
+            "Check the screenshots before continuing."
+        )
     images = _read_images(state)
     state.image_warning = _warning(state, images)
-    conversation = panel._current_conversation
-    if conversation:
-        messages = (
-            m
-            for m in conversation.messages
-            if m.role == "user" and m.origin != "app" and m.task_id == state.store
-        )
-        for index, message in enumerate(messages, -1):
-            message.attachments = [
-                img
-                for record, img in zip(state.images, images)
-                if record["answer"] == index and img is not None
-            ] or None
+    for index, message in enumerate(turns, -1):
+        records = records_by_turn[index]
+        if not records:
+            continue
+        if all(r.get("sha256") for r in records):
+            message.saved_images = records
+        message.attachments = [
+            img
+            for record, img in zip(state.images, images)
+            if record["answer"] == index and img is not None
+        ] or None
 
 
 def _reattach(panel, state):
@@ -1129,6 +1171,8 @@ def _reattach(panel, state):
             if old.get("sha256") and new["sha256"] != old["sha256"]:
                 raise ImageUnavailable(f"Choose the original image for {old['filename']}.")
             new["filename"] = old["filename"]
+            if old.get("sha256"):
+                new["original_path"] = old.get("original_path") or old["path"]
             updated[index] = new
         if sum(r["size"] for r in updated) > MAX_LOOP_BYTES:
             raise ImageUnavailable("The images exceed the loop's 24 MiB limit.")
@@ -1208,6 +1252,26 @@ def _launch(panel: "ChatPanel", state: LoopState, *, resuming: bool) -> None:
     from polyglot_ai.core.async_utils import safe_task
 
     loop = ReviewLoop(panel, state)
+    if state.round or resuming or state.usage:
+        from polyglot_ai.core.review.loop import checks_summary
+
+        pending = [
+            f"R{i}"
+            for i, row in enumerate(state.requirements, 1)
+            if row.get("status") != "met" and not row.get("user_accepted")
+        ]
+        panel._add_system_message(
+            f"**Resuming** · {state.round} review rounds recorded · "
+            f"{len((state.files or '').splitlines())} changed files · "
+            f"{len(state.blocking())} open blockers. "
+            + ("Outstanding requirements " + ", ".join(pending) + ". " if pending else "")
+            + (
+                "Latest checks — " + checks_summary(state, numbered=True)[:400] + ". "
+                if state.project_checks
+                else ""
+            )
+            + f"Next step — {state.phase}."
+        )
     panel._saved_loop = state
     panel._review_loop = loop
     panel._workflow_running = True
@@ -1361,7 +1425,11 @@ async def restore(panel: "ChatPanel", conv_id: int) -> None:
         return
     if conversation and matches_project(panel, state):
         _recover_legacy_checks(state, conversation.messages)
-    _bind_images(panel, state)
+    try:
+        _bind_images(panel, state)
+    except ImageUnavailable as error:
+        panel._add_system_message(f"{error} Start a new review loop.")
+        return
     panel._saved_loop = state
     if state.stop is None and state.phase != Phase.DONE.value:
         # The app closed mid-loop.
@@ -1429,8 +1497,29 @@ class ReviewLoop:
                 self.invalidate_checkout(problem)
         return not self.checkout_error
 
+    def _controlled(self, provider, role):
+        run = self.panel._task_run
+        if run is None:
+            return provider
+        run.role = role
+
+        async def guard():
+            self.ensure_active()
+            if not await self.checkout_ready():
+                raise _CheckoutChanged(self.checkout_error)
+
+        return ReviewProvider(provider, run, guard)
+
+    async def tool_checkout_ready(self):
+        async def validate():
+            self.ensure_active()
+            return await self.checkout_ready()
+
+        run = self.panel._task_run
+        return await run.before_dispatch(validate) if run else await validate()
+
     async def _require_checkout(self):
-        if not await self.checkout_ready():
+        if not await self.tool_checkout_ready():
             raise _CheckoutChanged(self.checkout_error)
 
     async def _retry_changed(self, expected):
@@ -1465,13 +1554,21 @@ class ReviewLoop:
                 self.check_commands[call.id] = ("", "")
                 return "Blocked: verification only permits recognized checks."
         self.check_trees.pop(call.id, None)
-        before = await self.tracker.snapshot() if command else None
-        self.ensure_active()
-        if self.state.retrying_verification and before and before != self.state.last_tree:
-            return "Blocked: files changed since approval. Review the updated files."
 
-        if not await self.checkout_ready():
-            return self.checkout_error
+        async def validate():
+            # A pause can outlive both the checkout and the verification snapshot.
+            before = await self.tracker.snapshot() if command else None
+            self.ensure_active()
+            if self.state.retrying_verification and before and before != self.state.last_tree:
+                return before, "Blocked: files changed since approval. Review the updated files."
+            if not await self.checkout_ready():
+                return before, self.checkout_error
+            return before, None
+
+        run = self.panel._task_run
+        before, problem = await run.before_dispatch(validate) if run else await validate()
+        if problem is not None:
+            return problem
         # Both snapshotting and checking Git can take long enough for new instructions.
         if call.function_name not in _REVIEW_TOOLS and chat_queue.pending(self.panel):
             return tool_results.DeferredTool()
@@ -1694,8 +1791,9 @@ class ReviewLoop:
                     and only_templates_left(state)
                 ):
                     state.pending_tree = ""
-                    await self._settle(cumulative)  # pauses for your decision again
-                    return
+                    if await self._settle(cumulative):
+                        return
+                    continue
                 if tree == state.last_tree and state.reviewer_approved and state.requirements:
                     # A checks-only pass can invalidate a citation even without a file edit.
                     state.evidence_verified = not verification.evidence_problem(
@@ -1814,6 +1912,24 @@ class ReviewLoop:
                     return
                 state.phase, state.fix_reason = Phase.FIX.value, outcome[1]
                 await self._save()
+        except chat_queue.CorrectionUnavailable as error:
+            # The queue is still intact. _end returns it to the composer.
+            state.approved, state.draft, state.checks_waived = {}, {}, ""
+            state.evidence_verified = False
+            state.waiting_for_user = True
+            if state.phase == Phase.REVIEW.value:
+                state.phase, state.fix_reason = Phase.FIX.value, "follow_up"
+            state.phase_started = True
+            state.finish(
+                Stop.NEEDS_YOU,
+                f"Queued instructions were not sent. {error} "
+                "Correct the draft and resend it, or replace it with instructions to continue.",
+            )
+            if self.active():
+                await panel._persist_conversation()
+        except TaskLimit as error:
+            state.pause_kind = "budget"
+            state.finish(Stop.STOPPED, str(error))
         except _CheckoutChanged as error:
             state.finish(Stop.STOPPED, str(error))
         except ImageUnavailable as error:
@@ -1870,17 +1986,23 @@ class ReviewLoop:
                 "harmless, accept the risk; otherwise replace it with a placeholder.",
             )
             return True
+        if await self._redirect_corrections():
+            return state.phase == Phase.DONE.value
         stop = await self._security(cumulative)
         if not await self.checkout_ready():
             state.finish(Stop.STOPPED, self.checkout_error)
             return True
         if stop is None:
+            if await self._redirect_corrections():
+                return state.phase == Phase.DONE.value
             await self._approved(cumulative)
             if not await self.checkout_ready():
                 state.approved = {}
                 state.draft = {}
                 state.finish(Stop.STOPPED, self.checkout_error)
                 return True
+            if await self._redirect_corrections():
+                return state.phase == Phase.DONE.value
             state.finish(Stop.APPROVED)
             return True
         if stop[0]:
@@ -1892,6 +2014,27 @@ class ReviewLoop:
         return False
 
     # ── Phases ──
+
+    async def _redirect_corrections(self) -> bool:
+        """Never publish an approval while a correction for this builder is waiting."""
+        state, panel = self.state, self.panel
+        if not chat_queue.needs_builder(panel):
+            return False
+        state.approved, state.draft = {}, {}
+        state.checks_waived = ""
+        if state.verification_only or not chat_queue.deliver(panel):
+            state.finish(Stop.STOPPED, "Follow-up not applied. Check your draft before resuming.")
+            return True
+        state.phase, state.fix_reason = Phase.FIX.value, "follow_up"
+        state.phase_started = True
+        state.evidence_verified = False
+        # At the round cap no builder stream will persist these messages.
+        await panel._persist_conversation()
+        self.ensure_active()
+        panel._add_system_message(
+            "New instructions received. The builder and reviewer will check the updated request."
+        )
+        return True
 
     def _select_builder(self) -> bool:
         """Restore the pinned model if the picker changed between requests."""
@@ -1911,8 +2054,28 @@ class ReviewLoop:
                 f"The builder, {model_name(panel, state.builder_id)}, is no longer available.",
             )
         panel.set_agent_mode(True, save=False)
+        if panel._task_run:
+            panel._task_run.role = "Builder" if not state.round else "Fix"
         conversation = panel._current_conversation
         start = len(conversation.messages)
+        if not resuming:
+            state.completion_due = False
+        if state.completion_pending:
+            from polyglot_ai.core.ai.task_memory import COMPLETION_CHECK
+
+            tail = conversation.messages[-1] if conversation.messages else None
+            state.completion_pending = bool(
+                resuming
+                and tail
+                and (
+                    tail.role == "tool"
+                    or (
+                        tail.role == "user"
+                        and tail.origin == "app"
+                        and tail.content == COMPLETION_CHECK
+                    )
+                )
+            )
         if state.phase == Phase.BUILD.value and not resuming:
             panel._add_system_message(f"**Build** · {model_name(panel, state.builder_id)}")
             images = loop_images(state, -1)
@@ -1929,6 +2092,9 @@ class ReviewLoop:
                 Message(role="user", content=task, task_id=state.store, attachments=images or None)
             )
             panel._add_message_widget("user", task)
+        elif state.fix_reason == "follow_up" and not resuming:
+            # Already appended by _redirect_corrections. No synthetic findings.
+            state.fix_reason = "findings"
         elif resuming:
             panel._add_system_message(
                 f"**Resuming the loop** · {model_name(panel, state.builder_id)}"
@@ -1958,7 +2124,8 @@ class ReviewLoop:
                     )
                 )
                 panel._add_message_widget("user", state.answers[-1])
-            else:
+                state.completion_pending = False
+            elif not state.completion_pending:
                 conversation.messages.append(Message(role="user", content=_CONTINUE, origin="app"))
         else:
             reviewer = model_name(panel, state.reviewer_id)
@@ -1983,6 +2150,7 @@ class ReviewLoop:
         state.phase_started = True
         await self._save()
         self.ensure_active()
+        panel._pause_reason = ""
         panel._last_error_kind = None
         kept_going = 0
         since = start
@@ -1990,6 +2158,8 @@ class ReviewLoop:
             if not self._select_builder():
                 return Stop.FAILED, "The pinned builder is no longer available."
             outcome = await panel._stream_response()
+            if outcome == StreamOutcome.COMPLETED:
+                state.completion_pending = state.completion_due = False
             # The builder's stream turns the streaming UI off when it ends; the
             # loop goes on (snapshots, the review), so Stop stays in reach.
             panel._set_streaming_ui(True)
@@ -2030,7 +2200,6 @@ class ReviewLoop:
             await panel._persist_conversation()
         panel._set_agent_status("Review loop · recording the changes...")
         new = conversation.messages[start:]
-        self._record_usage("build" if state.round == 0 else "fix", state.builder_id, new)
         found = checks_run(
             new,
             self.check_trees,
@@ -2081,6 +2250,9 @@ class ReviewLoop:
                 )
             return Stop.FAILED, f"The builder's reply failed ({kind or 'unknown error'})."
         if outcome == StreamOutcome.PAUSED:
+            if panel._pause_reason:
+                state.pause_kind, detail = panel._pause_reason
+                return Stop.STOPPED, detail
             return Stop.NEEDS_YOU, "The builder paused; see its note above."
         last = next((m for m in reversed(new) if m.role == "assistant" and m.content), None)
         text = (last.content or "") if last else ""
@@ -2291,6 +2463,7 @@ class ReviewLoop:
         if not found or f"{found[0].name}:{found[1]}" != state.reviewer_id:
             return Stop.FAILED, f"The reviewer, {reviewer}, is no longer available."
         provider, model_id = found
+        provider = self._controlled(provider, "Security")
         panel._add_system_message(
             f"**Security check** · {reviewer}"
             + (f" · the changes touch {', '.join(touched)}" if touched else "")
@@ -2357,7 +2530,7 @@ class ReviewLoop:
                     loop_changes=loop_changes,
                     max_tool_rounds=DEPTH_TOOL_ROUNDS[state.config.depth],
                     ensure_active=self.ensure_active,
-                    check_checkout=self._require_checkout if self.state.pr_checkout else None,
+                    check_checkout=self._require_checkout,
                     on_status=lambda text: panel._set_agent_status(f"{label} · {text}"),
                     result=result,
                     follow_up=lambda reply: evidence_request(reply, floor),
@@ -2370,10 +2543,6 @@ class ReviewLoop:
                 if error.kind == "context":
                     raise engine.ResizeBatch from error
                 raise
-            finally:
-                self._record_requests(
-                    f"security {state.round}", state.reviewer_id, result.requests, result.metrics
-                )
             self.ensure_active()
             return result.reply
 
@@ -2464,6 +2633,8 @@ class ReviewLoop:
         panel.set_agent_mode(False, save=False)
         read_only = panel._workflow_read_only
         panel._workflow_read_only = True
+        if panel._task_run:
+            panel._task_run.role = "Commit draft"
         panel._set_agent_status("Review loop · drafting the commit message...")
         try:
             outcome = await panel._stream_response()
@@ -2471,18 +2642,30 @@ class ReviewLoop:
             panel._workflow_read_only = read_only
             panel._set_streaming_ui(True)
         new = conversation.messages[start:]
-        self._record_usage("commit message", state.builder_id, new)
         if outcome != StreamOutcome.COMPLETED:
             return None
         text = next((m.content for m in reversed(new) if m.role == "assistant" and m.content), "")
         return parse_draft(text)
 
-    def follow_up(self, item):
+    def prepare_follow_ups(self, items):
+        """Validate the entire batch before consuming any instructions or changing scope."""
+        previous = list(self.state.images)
+        prepared = []
+        try:
+            for answer, item in enumerate(items, start=len(self.state.answers)):
+                records, verified = _prepare_images(item.images, answer=answer, previous=previous)
+                prepared.append((records, verified))
+                previous.extend(records)
+        except ImageUnavailable as error:
+            raise chat_queue.CorrectionUnavailable(str(error)) from error
+        return prepared
+
+    def follow_up(self, item, prepared):
         """A message sent while the builder works: part of the request from here on."""
         from polyglot_ai.core.ai.models import Message
 
         state = self.state
-        added = _image_records(item.images, answer=len(state.answers), previous=state.images)
+        added, verified = prepared
         content = item.content or "See the attached file."
         if added:
             content += "\n\nAttached: " + ", ".join(image["filename"] for image in added)
@@ -2491,7 +2674,7 @@ class ReviewLoop:
         state.images += added
         say_who_sees_images(self.panel, state, len(added))
         return Message(
-            role="user", content=content, task_id=state.store, attachments=item.images or None
+            role="user", content=content, task_id=state.store, attachments=verified or None
         )
 
     def _ends_asking(self, since: int) -> bool:
@@ -2589,6 +2772,7 @@ class ReviewLoop:
             self.state.stop_detail = f"The reviewer, {reviewer}, is no longer available."
             return "done", Stop.FAILED
         provider, model_id = found
+        provider = self._controlled(provider, "Review")
         panel._add_system_message(
             f"**Review** · round {state.round} of {state.config.max_rounds} · {reviewer}"
         )
@@ -2707,15 +2891,6 @@ class ReviewLoop:
             return request
 
         result = ReviewRound(reply=None, text="")
-        recorded = False
-
-        def record_usage() -> None:
-            nonlocal recorded
-            if not recorded:
-                recorded = True
-                self._record_requests(
-                    f"review {state.round}", state.reviewer_id, result.requests, result.metrics
-                )
 
         async def verify_reply(reply):
             if not (
@@ -2757,7 +2932,7 @@ class ReviewLoop:
                 loop_changes=loop_changes,
                 max_tool_rounds=DEPTH_TOOL_ROUNDS[depth],
                 ensure_active=self.ensure_active,
-                check_checkout=self._require_checkout if self.state.pr_checkout else None,
+                check_checkout=self._require_checkout,
                 on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
                 result=result,
                 requirements=state.requirements,
@@ -2789,8 +2964,6 @@ class ReviewLoop:
             self.state.stop_detail = f"The reviewer's request failed: {str(error)[:300]}"
             return "done", Stop.FAILED
         finally:
-            # Tokens a failed or stopped review used are still in the report.
-            record_usage()
             panel._set_agent_status("Review loop · recording the review...")
         if not await self.checkout_ready():
             self.state.stop_detail = self.checkout_error
@@ -3010,6 +3183,7 @@ class ReviewLoop:
         if not found or f"{found[0].name}:{found[1]}" != state.reviewer_id:
             return Stop.FAILED, f"The reviewer, {reviewer}, is no longer available."
         provider, model_id = found
+        provider = self._controlled(provider, "Audit")
         conversation = panel._current_conversation
         if not any(m.role == "user" and m.task_id == state.store for m in conversation.messages):
             panel._add_system_message(
@@ -3095,7 +3269,7 @@ class ReviewLoop:
                     # An audit reads far more than a review of one change.
                     max_tool_rounds=DEPTH_TOOL_ROUNDS[depth] * 2,
                     ensure_active=self.ensure_active,
-                    check_checkout=self._require_checkout if self.state.pr_checkout else None,
+                    check_checkout=self._require_checkout,
                     on_status=lambda text: panel._set_agent_status(f"{reviewer} · {text}"),
                     result=result,
                     follow_up=lambda reply: evidence_request(reply, state.floor),
@@ -3106,8 +3280,6 @@ class ReviewLoop:
                     return Stop.LIMIT, f"{reviewer}: {error.kind.replace('_', ' ')}."
                 return Stop.FAILED, f"The reviewer's request failed: {str(error)[:300]}"
             finally:
-                # Tokens a failed or stopped audit used are still in the report.
-                self._record_requests("audit", state.reviewer_id, result.requests, result.metrics)
                 panel._set_agent_status("Review loop · recording the audit...")
         if await self.tracker.snapshot() != state.pending_tree:
             return self._invalidate_audit()
@@ -3266,41 +3438,10 @@ class ReviewLoop:
                 self.state.changed_reads += 1
             self._read_digests[key] = digest
 
-    def record_notes(self, request, usage):
-        self._record_requests(
-            "task notes",
-            self.state.builder_id,
-            [(usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0)],
-            [verification.request_metrics(request, usage)],
-        )
-
-    def _record_usage(self, phase: str, model: str, messages) -> None:
-        replies = [
-            m
-            for m in messages
-            if m.role == "assistant" and (m.tokens_in or m.tokens_out or m.loop_metrics)
-        ]
-        self._record_requests(
-            phase,
-            model,
-            [(m.tokens_in or 0, m.tokens_out or 0) for m in replies],
-            [m.loop_metrics or {} for m in replies],
-        )
-
-    def _record_requests(self, phase: str, model: str, requests, metrics) -> None:
-        for i, (tin, tout) in enumerate(requests):
-            self.state.usage.append(
-                {
-                    "phase": phase,
-                    "model": model,
-                    "in": tin,
-                    "out": tout,
-                    **(metrics[i] if i < len(metrics) else {}),
-                }
-            )
-
     async def _save(self) -> None:
         panel = self.panel
+        if panel._task_run and panel._task_run.state is self.state:
+            panel._task_run.snapshot()
         conversation = self._conversation
         if not panel._db or conversation is None:
             return
@@ -3321,7 +3462,7 @@ class ReviewLoop:
         panel._review_loop = None
         # The loop reports its own end (see ``_finished``), not as an ordinary reply.
         panel._turn_started = None
-        if panel._streaming:
+        if panel._streaming or panel._task_run:
             panel._set_streaming_ui(False)
         _lock_modes(panel, False)
         panel.set_agent_mode(self._agent_before, save=False)
@@ -4741,6 +4882,8 @@ def end_notification(state: LoopState, reviewer: str = "") -> tuple[str, str, bo
         if stop == Stop.APPROVED
         else "Review loop needs you"
         if waiting
+        else "Review loop paused"
+        if state.pause_kind
         else "Review loop stopped"
     )
     body = text + (f" (round {state.round} of {state.config.max_rounds})" if state.round else "")

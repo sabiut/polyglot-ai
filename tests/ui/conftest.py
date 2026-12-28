@@ -33,6 +33,23 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("POLYGLOT_AI_DISABLE_UPDATE_CHECK", "1")
 
 
+@pytest.fixture(autouse=True)
+def _no_saved_database_connections(monkeypatch, tmp_path):
+    """No test reads or rewrites the developer's saved database connections.
+
+    The database panel loads ``~/.config/polyglot-ai/db_connections.json``
+    when it is built, and saves there when a connection is added, so any
+    test that built the main window read the real file and one that added
+    a connection could overwrite it. Tests of saving point the panel at a
+    file of their own, on top of this.
+    """
+    from polyglot_ai.ui.panels import database_panel
+
+    monkeypatch.setattr(
+        database_panel.DatabasePanel, "_CONFIG_PATH", tmp_path / "no-db-connections.json"
+    )
+
+
 @pytest.fixture
 def task_manager(tmp_path):
     """Return a TaskManager bound to a fresh temp SQLite store.

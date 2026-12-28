@@ -355,6 +355,12 @@ class LoopState:
     usage: list[dict] = field(default_factory=list)
     #: What the next FIX phase is for: "findings", "verify" or "checks".
     fix_reason: str = "findings"
+    pause_kind: str = ""
+    completion_pending: bool = False
+    completion_due: bool = False
+    active_ms: int = 0
+    task_input: int = 0
+    recoveries: int = 0
     #: Names the loop's private folder of snapshots.
     store: str = ""
     #: The phase the loop was in when it stopped, where Resume picks up.
@@ -512,6 +518,7 @@ class LoopState:
         from polyglot_ai.core.review import loop_scope
 
         before = [dict(row) for row in self.requirements]
+        self.completion_pending = False
         self.answers.append(content)
         self.unproven = []
         if self.audit or self.verification_only:
@@ -788,6 +795,12 @@ class LoopState:
             "checks",
             "usage",
             "fix_reason",
+            "pause_kind",
+            "completion_pending",
+            "completion_due",
+            "active_ms",
+            "task_input",
+            "recoveries",
             "store",
             "pending_tree",
             "pause_tree",
@@ -1018,10 +1031,48 @@ def _valid_requirement(item):
     )
 
 
+def reconcile_images(
+    pinned: list[dict], records: list[dict], *, directory=None
+) -> tuple[list[dict], bool]:
+    """Keep the transcript's image identity and order. Only matching copies may move."""
+    if not pinned:
+        return list(records), False
+    from ..attachment_store import image_bytes
+
+    expected = [image["sha256"] for image in pinned]
+    supplied = [record.get("sha256") for record in records]
+    copies = {}
+    for record in reversed(records):
+        copies.setdefault(record.get("sha256"), []).append(record)
+    resolved = []
+    for image in pinned:
+        matches = copies.get(image["sha256"])
+        if matches:
+            candidate = matches.pop()["path"]
+            if candidate != image["path"]:
+                replacement = {**image, "path": candidate}
+                replacement.setdefault("original_path", image["path"])
+                if image_bytes(replacement, directory) is not None:
+                    image = replacement
+        resolved.append(image)
+    # A matching digest authorizes a replacement path only. A stale size
+    # or MIME type would otherwise make the loop reject a valid chat image.
+    mismatch = expected != supplied or any(
+        key in image and image[key] != record.get(key)
+        for image, record in zip(resolved, records)
+        for key in ("filename", "mime_type", "size", "path")
+    )
+    return resolved, mismatch
+
+
 def _valid_image(item) -> bool:
     return (
         isinstance(item, dict)
         and all(isinstance(item.get(key), str) for key in ("path", "filename", "mime_type"))
+        and (
+            "original_path" not in item
+            or (item.get("sha256") and isinstance(item["original_path"], str))
+        )
         and item["mime_type"].startswith("image/")
         and item["filename"]
         and item["filename"].isprintable()
@@ -1173,7 +1224,16 @@ def _checked(name: str, value, default):
             return value
     elif isinstance(default, int):
         if type(value) is int and (
-            name not in ("repeated_reads", "identical_reads", "changed_reads") or value >= 0
+            name
+            not in (
+                "task_input",
+                "recoveries",
+                "active_ms",
+                "repeated_reads",
+                "identical_reads",
+                "changed_reads",
+            )
+            or value >= 0
         ):
             return value
     elif isinstance(default, str):
@@ -3362,6 +3422,13 @@ def needs_manual_review(state, *, require_checks=True):
 
 
 def stop_title(state: LoopState, stop: Stop | None) -> str:
+    if stop == Stop.STOPPED and state.pause_kind:
+        return {
+            "repeat": "Paused: repeated tool calls",
+            "rounds": "Paused: tool round limit reached",
+            "progress": "Paused: no progress detected",
+            "budget": "Paused: task limit reached",
+        }.get(state.pause_kind, "Stopped")
     if stop == Stop.FAILED and security.verdict_gap(state):
         return "Paused: security verdict unreadable"
     if stop == Stop.FAILED and state.security.get("reply_issue") == "budget":

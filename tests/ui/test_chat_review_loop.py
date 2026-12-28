@@ -3544,7 +3544,9 @@ async def test_stop_during_the_audit_and_start_it_again(qtbot, project):
     # The request is in the conversation once, however often the audit ran.
     asked = [m for m in panel._current_conversation.messages if m.role == "user"]
     assert [m.content for m in asked] == [AUDIT]
-    assert [u["phase"] for u in state.usage] == ["audit", "audit"]
+    # Include the cancelled request without inventing usage for it.
+    assert [u["phase"] for u in state.usage] == ["audit", "audit", "audit"]
+    assert state.usage[0]["in"] == state.usage[0]["out"] == 0
 
 
 @pytest.mark.asyncio
@@ -3983,6 +3985,7 @@ def attachment_store(monkeypatch, tmp_path):
     directory = tmp_path / "attachments"
     directory.mkdir(exist_ok=True)
     monkeypatch.setattr(chat_attachments, "ATTACH_DIR", directory)
+    monkeypatch.setattr("polyglot_ai.core.attachment_store.ATTACH_DIR", directory)
 
 
 def _screenshot(tmp_path, name="shot.png", color=0xFF334455):
@@ -12144,3 +12147,670 @@ def test_legacy_checks_without_runner_identity_stay_separate():
         chat_review_loop.LoopConfig(), "task", last_tree="new", checks=[check, dict(check)]
     )
     assert "C1 (4 passed), C2 (4 passed)" in v.summary(LoopState.from_json(state.to_json()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["review", "draft", "last round"])
+async def test_new_scope_before_publication_requires_another_review(qtbot, project, during):
+    async def correct():
+        panel._input.setPlainText("Use five retries instead")
+        panel._on_send()
+        return _say("Draft") if during == "draft" else _verdict("approve")
+
+    script = [_write(1, "src/upload.py", "retries = 3\n"), _say("Done")]
+    if during == "draft":
+        script.append(correct)
+    script.extend([_write(2, "src/upload.py", "retries = 5\n"), _say("Updated")])
+    builder = _Model("claude_oauth", script)
+    reviewer = _Model(
+        "openai_oauth", [_verdict("approve") if during == "draft" else correct, _verdict("approve")]
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=1 if during == "last round" else 3)
+    state = await _run(panel)
+    assert state.answers == ["Use five retries instead"]
+    if during == "last round":
+        assert state.stop == Stop.ROUND_CAP and not state.reviewer_approved
+        assert not state.approved and not state.draft
+        assert chat_review_loop.resume_loop(panel, state, more=True)
+        await panel._workflow_task
+    assert state.stop == Stop.APPROVED
+    assert state.round == 2 and len(reviewer.requests) == 2
+    assert "Use five retries instead" in str(reviewer.requests[-1]["messages"])
+    assert (project / "src/upload.py").read_text() == "retries = 5\n"
+
+
+@pytest.mark.asyncio
+async def test_builder_tool_limit_is_resumable_without_a_question(qtbot, project):
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "limit = 4\n"), _say("Done")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._settings_for_test["ai.max_tool_rounds_total"] = 1
+    state = await _run(panel)
+    assert state.stop == Stop.STOPPED and not state.waiting_for_user
+    assert "tool round limit reached" in "\n".join(_texts(panel))
+    _resume(panel).click()
+    await panel._workflow_task
+    assert state.stop == Stop.APPROVED
+
+
+@pytest.mark.asyncio
+async def test_budget_shared_by_builder_and_reviewer_and_resumable(qtbot, project):
+    answer = _say("Done")
+    answer[-1].usage = {"prompt_tokens": 100}
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "limit = 4\n"), answer])
+    builder.script[0][-1].usage = {"prompt_tokens": 10}
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._settings_for_test["ai.task_tokens"] = 105
+    state = await _run(panel)
+    assert state.stop == Stop.STOPPED and not reviewer.requests
+    assert LoopState.from_json(state.to_json()).task_input == 110
+    panel._settings_for_test["ai.task_tokens"] = 0
+    assert chat_review_loop.resume_loop(panel, state)
+    await panel._workflow_task
+    assert state.stop == Stop.APPROVED
+    assert len([r for r in builder.requests if r["tools"]]) <= 3
+
+
+@pytest.mark.asyncio
+async def test_multiple_corrections_persist_before_extra_round(qtbot, project, db):
+    corrections = ["Use five retries", "Update the docs too"]
+
+    async def correct():
+        for text in corrections:
+            panel._input.setPlainText(text)
+            panel._on_send()
+        return _verdict("approve")
+
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "limit = 4\n"), _say("Done")])
+    reviewer = _Model("openai_oauth", [correct])
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=1)
+    panel._db = db
+    state = await _run(panel)
+    assert state.stop == Stop.ROUND_CAP
+    conv_id = panel._current_conversation.id
+    saved = LoopState.from_json(await db.get_review_loop(conv_id))
+    assert saved.answers == corrections and not saved.reviewer_approved
+    messages = await db.get_messages(conv_id)
+    assert [m["content"] for m in messages if m.get("task_id") == state.store][-2:] == corrections
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text", ["Can you use five retries instead?", "Any progress? Add tests too."]
+)
+async def test_questions_with_actionable_scope_still_require_review(qtbot, project, text):
+    ref = []
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "limit = 3\n"), _say("Done")])
+    reviewer = _Model("openai_oauth", [_sends(ref, text, _verdict("approve"))])
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=1)
+    ref.append(panel)
+    state = await _run(panel)
+    assert state.stop == Stop.ROUND_CAP and state.answers == [text]
+    assert not state.reviewer_approved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["resume", "stop", "changed", "correction"])
+async def test_pause_during_checkout_holds_builder_write(qtbot, project, monkeypatch, action):
+    from polyglot_ai.core.ai.task_run import TaskRun
+    from polyglot_ai.core.ai.models import ToolCall
+    from polyglot_ai.core.ai.tool_results import DeferredTool
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    state = LoopState(config=chat_review_loop.LoopConfig(), task="Build")
+    state.builder_id = panel._get_selected_model()[0]
+    loop = chat_review_loop.ReviewLoop(panel, state)
+    panel._review_loop = loop
+    run = panel._task_run = TaskRun(panel._setting, panel._add_system_message)
+    monkeypatch.setattr(loop, "active", lambda: True)
+    paused = asyncio.Event()
+    validations = []
+
+    async def checkout():
+        validations.append(True)
+        if len(validations) == 1:
+            run.pause(True)
+            paused.set()
+        elif action == "changed":
+            loop.checkout_error = "Checkout changed"
+            return False
+        return True
+
+    monkeypatch.setattr(loop, "checkout_ready", checkout)
+    path = project / "src/upload.py"
+    original = path.read_text()
+    args = json.dumps({"path": "src/upload.py", "content": "retries = 3\n"})
+    call = ToolCall(id="write", function_name="file_write", arguments=args)
+    task = asyncio.create_task(loop.execute(call, args))
+    await asyncio.wait_for(paused.wait(), 2)
+    assert not task.done() and path.read_text() == original
+    if action == "stop":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert path.read_text() == original
+        return
+    if action == "correction":
+        panel._streaming = True
+        panel._input.setPlainText("Leave upload.py alone")
+        panel._on_send()
+    run.pause(False)
+    result = await asyncio.wait_for(task, 5)
+    assert len(validations) == 2
+    if action == "correction":
+        assert isinstance(result, DeferredTool)
+    if action == "changed":
+        assert result == "Checkout changed"
+    assert path.read_text() == ("retries = 3\n" if action == "resume" else original)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [10, 15])
+async def test_resume_builder_completion_check_once_after_budget_pause(qtbot, project, limit, db):
+    from polyglot_ai.core.ai.task_memory import COMPLETION_CHECK
+
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = 3\n"),
+            _say("Done."),
+            _write(2, "src/upload.py", "retries = 4\n"),
+            _say("Checked."),
+            _say("Draft"),
+        ],
+    )
+    for step in builder.script:
+        step[-1].usage = {"prompt_tokens": 5}
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._db = db
+    panel._settings_for_test.update({"ai.task_tokens": limit, "ai.completion_check": True})
+    paused = await _run(panel)
+    assert paused.stop == Stop.STOPPED and paused.pause_kind == "budget"
+    conversation_id = panel._current_conversation.id
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._db = db
+    await panel._load_conversation(conversation_id)
+    state = panel._saved_loop
+    assert state.completion_pending
+    panel._settings_for_test.update({"ai.task_tokens": 0, "ai.completion_check": True})
+    assert chat_review_loop.resume_loop(panel, state)
+    await panel._workflow_task
+    assert state.stop == Stop.APPROVED and not state.completion_pending
+    assert builder.requests[2]["messages"][-1]["content"] == COMPLETION_CHECK
+    assert builder.requests[3]["messages"][-1]["role"] == "tool"
+    assert sum(m.content == COMPLETION_CHECK for m in panel._current_conversation.messages) == 1
+    assert (project / "src/upload.py").read_text() == "retries = 4\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply,enabled,checks",
+    [("Done.", True, 1), ("STATUS: completed", True, 0), ("Done.", False, 0)],
+)
+async def test_reopened_builder_remembers_tool_work_before_check(
+    qtbot, project, db, reply, enabled, checks
+):
+    from polyglot_ai.core.ai.task_memory import COMPLETION_CHECK
+
+    write = _write(1, "src/upload.py", "retries = 3\n")
+    write[-1].usage = {"prompt_tokens": 5}
+    builder = _Model("claude_oauth", [write, _say(reply), _say("Checked."), _say("Draft")])
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._db = db
+    panel._settings_for_test.update({"ai.task_tokens": 5, "ai.completion_check": enabled})
+    paused = await _run(panel)
+    assert paused.stop == Stop.STOPPED and paused.pause_kind == "budget"
+    other = _panel(qtbot, project, builder, reviewer)
+    other._db = db
+    other._settings_for_test.update({"ai.task_tokens": 0, "ai.completion_check": enabled})
+    await other._load_conversation(panel._current_conversation.id)
+    state = other._saved_loop
+    assert state.completion_due and not state.completion_pending
+    assert chat_review_loop.resume_loop(other, state)
+    await other._workflow_task
+    assert state.stop == Stop.APPROVED and not state.completion_due
+    assert (
+        sum(m.content == COMPLETION_CHECK for m in other._current_conversation.messages) == checks
+    )
+    assert len(builder.requests) == 3 + checks
+
+
+@pytest.mark.asyncio
+async def test_guarded_retry_report_matches_budget(qtbot, project):
+    from polyglot_ai.core.ai.stream_guard import guarded
+
+    class Builder(_Model):
+        first = True
+
+        @guarded
+        async def stream_chat(self, **kwargs):
+            if self.first:
+                self.first = False
+                yield StreamChunk(
+                    tool_calls=[{"index": 0, "function": {"name": "file_read", "arguments": "{"}}]
+                )
+                yield StreamChunk(
+                    finish_reason="error",
+                    error_kind="network",
+                    usage={"prompt_tokens": 43, "completion_tokens": 2},
+                )
+                return
+            async for chunk in super().stream_chat(**kwargs):
+                yield chunk
+
+    builder = Builder(
+        "claude_oauth", [_write(1, "src/upload.py", "retries = 3\n"), _say("Done."), _say("Draft")]
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    for step in builder.script + reviewer.script:
+        step[-1].usage = {"prompt_tokens": 5}
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._settings_for_test["ai.task_retries"] = 1
+    state = await _run(panel)
+    assert state.stop == Stop.APPROVED and state.recoveries == 1
+    assert sum(row["in"] for row in state.usage) == state.task_input == 63
+    assert sum(row["out"] for row in state.usage) == 2
+    assert len(state.usage) == 5
+
+
+@pytest.mark.asyncio
+async def test_switch_project_during_agent_reply_cannot_redirect_write(qtbot, project, tmp_path):
+    from polyglot_ai.core.ai.models import Message
+    from polyglot_ai.ui.panels.chat_panel import StreamOutcome
+
+    other = tmp_path / "other"
+    (other / "src").mkdir(parents=True)
+    path = "src/upload.py"
+    (other / path).write_text("second project")
+    before = (project / path).read_text()
+
+    async def switch():
+        ops = FileOperations(EventBus())
+        ops.set_project_root(other)
+        panel._get_project_root = lambda: other
+        panel.set_tools([], ToolRegistry(Sandbox(other), ops))
+        return _write(1, path, "retries = 123\n")
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", [switch]), _Model("openai_oauth", []))
+    panel._model_picker.select(BUILDER)
+    panel.set_agent_mode(True, save=False)
+    panel._current_conversation.messages.append(Message(role="user", content="Update retry limit"))
+    assert await panel._stream_response() == StreamOutcome.CANCELLED
+    assert (project / path).read_text() == before and (other / path).read_text() == "second project"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["network", "billing"])
+async def test_failed_correction_during_completion_retry_stops_before_review(qtbot, project, error):
+    text = "Also update README"
+
+    async def correction():
+        panel._input.setPlainText(text)
+        panel._on_send()
+        return [StreamChunk(finish_reason="error", error_kind="network", delta_content="Dropped")]
+
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = 3\n"),
+            _say("Done."),
+            correction,
+            [StreamChunk(finish_reason="error", error_kind=error, delta_content="Request failed")],
+        ],
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._settings_for_test.update({"ai.task_retries": 1, "ai.completion_check": True})
+    state = await _run(panel)
+    assert state.stop == (Stop.LIMIT if error == "billing" else Stop.FAILED)
+    assert not reviewer.requests and len(builder.requests) == 4
+    assert builder.requests[-1]["messages"][-1]["content"] == text
+    assert state.answers == [text] and not state.reviewer_approved
+
+
+@pytest.mark.asyncio
+async def test_failed_reviewer_retry_keeps_both_attempts(qtbot, project):
+    from polyglot_ai.core.ai.stream_guard import guarded
+
+    class Reviewer(_Model):
+        @guarded
+        async def stream_chat(self, **kwargs):
+            async for chunk in super().stream_chat(**kwargs):
+                yield chunk
+
+    builder = _Model("claude_oauth", [_write(1, "src/upload.py", "retries = 3\n"), _say("Done.")])
+    for step in builder.script:
+        step[-1].usage = {"prompt_tokens": 5}
+    reviewer = Reviewer(
+        "openai_oauth",
+        [
+            [
+                StreamChunk(delta_reasoning="Thinking"),
+                StreamChunk(
+                    finish_reason="error", error_kind="network", usage={"prompt_tokens": 43}
+                ),
+            ],
+            [
+                StreamChunk(
+                    finish_reason="error",
+                    error_kind="network",
+                    delta_content="Dropped",
+                    usage={"prompt_tokens": 5},
+                )
+            ],
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._settings_for_test["ai.task_retries"] = 1
+    state = LoopState.from_json((await _run(panel)).to_json())
+    assert state.stop == Stop.FAILED and state.recoveries == 1
+    assert [row["in"] for row in state.usage] == [5, 5, 43, 5]
+    assert sum(row["in"] for row in state.usage) == state.task_input == 58
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["builder", "reviewer"])
+async def test_missing_queued_screenshot_blocks_approval_and_keeps_entire_batch(
+    qtbot, project, tmp_path, stage, db
+):
+    shot = _screenshot(tmp_path)
+    requests = ["Also add tests", "Apply this screenshot before approval"]
+
+    async def queue():
+        for text in requests:
+            panel._input.setPlainText(text)
+            panel._on_send()
+        panel._message_queue.items[-1].images = [shot]
+        Path(shot.path).unlink()
+        return _say("Done.") if stage == "builder" else _verdict("approve")
+
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = 3\n"),
+            queue if stage == "builder" else _say("Done."),
+            _say("STATUS: completed"),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [queue if stage == "reviewer" else _verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer)
+    panel._db = db
+    panel._settings_for_test["ai.completion_check"] = stage == "builder"
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user
+    assert not state.answers and not state.approved and not state.draft
+    assert panel._input.toPlainText() == "\n\n".join(requests)
+    assert len(reviewer.requests) == int(stage == "reviewer")
+    saved = LoopState.from_json(await db.get_review_loop(panel._current_conversation.id))
+    assert saved.waiting_for_user and "Queued instructions" in saved.stop_detail
+    assert not chat_review_loop.resume_loop(panel, state)
+    answer = "Continue without the screenshot"
+    panel._input.setPlainText(answer)
+    panel._on_send()
+    await panel._workflow_task
+    assert state.answers == [answer]
+    assert builder.requests[2]["messages"][-1]["content"] == answer
+
+
+@pytest.mark.parametrize("change", ["deleted", "replaced"])
+def test_queued_screenshot_dispatches_only_verified_bytes(qtbot, project, tmp_path, change):
+    from polyglot_ai.core.review.loop import LoopConfig
+    import base64
+    from polyglot_ai.ui.panels.chat_queue import QueuedMessage
+
+    panel = _panel(qtbot, project, _Model("claude_oauth", []), _Model("openai_oauth", []))
+    state = LoopState(LoopConfig(), "Task", "openai:gpt-4o", "openai:gpt-4o")
+    loop = chat_review_loop.ReviewLoop(panel, state)
+    shot = _screenshot(tmp_path)
+    path = Path(shot.path)
+    expected = base64.b64encode(path.read_bytes()).decode()
+    item = QueuedMessage("look", "look", panel._current_conversation, [shot])
+    (prepared,) = loop.prepare_follow_ups([item])
+    message = loop.follow_up(item, prepared)
+    if change == "deleted":
+        path.unlink()
+    else:
+        _screenshot(tmp_path, color=0xFF123456)
+    (image,) = _image_parts(message.to_api_dict(include_images=True))
+    assert image["image_url"]["url"] == "data:image/png;base64," + expected
+    assert expected not in state.to_json()
+
+
+@pytest.mark.asyncio
+async def test_fork_saved_loop_keeps_verified_screenshot_without_approval(
+    qtbot, project, tmp_path, db
+):
+    from types import SimpleNamespace
+    from polyglot_ai.core.ai.models import Message
+    from pathlib import Path
+
+    panel = _panel(qtbot, project, _Model("openai_oauth", []), _Model("claude_oauth", []))
+    panel._db = db
+    state = LoopState(chat_review_loop.LoopConfig(), "Look", store="a" * 32)
+    state.images = chat_review_loop._image_records([_screenshot(tmp_path)], answer=-1)
+    image = chat_review_loop.loop_images(state, -1)[0]
+    conv = panel._current_conversation
+    conv.messages = [Message(role="user", task_id=state.store, content="Look", attachments=[image])]
+    panel._review_loop = SimpleNamespace(state=state)
+    await panel._persist_conversation()
+    panel._review_loop = None
+    row = (await db.get_messages(conv.id))[0]
+    assert row["saved_images"][0]["sha256"] == state.images[0]["sha256"]
+    await db.set_review_loop(conv.id, state.to_json())
+    fork = await db.fork_conversation(conv.id, row["id"])
+    assert not await db.get_review_loop(fork)
+    await panel._load_conversation(fork)
+    message = panel._current_conversation.messages[0]
+    assert len(message.attachments) == 1
+    assert message.attachments[0].image_data == image.image_data
+    Path(image.path).unlink()
+    await panel._load_conversation(fork)
+    assert not panel._current_conversation.messages[0].attachments
+
+
+@pytest.mark.asyncio
+async def test_reopen_loop_resolves_identical_replacement_before_warning(
+    qtbot, project, tmp_path, db, monkeypatch
+):
+    from pathlib import Path
+    from polyglot_ai.core.ai.models import Message
+
+    panel = _panel(qtbot, project, _Model("openai_oauth", []), _Model("claude_oauth", []))
+    panel._db = db
+    state = LoopState(chat_review_loop.LoopConfig(), "Look", store="a" * 32)
+    state.project_key = panel._context_key(project)
+    state.finish(Stop.STOPPED)
+    state.images = chat_review_loop._image_records([_screenshot(tmp_path)], answer=-1)
+    image = chat_review_loop.loop_images(state, -1)[0]
+    conv = panel._current_conversation
+    conv.messages = [Message(role="user", task_id=state.store, content="Look", attachments=[image])]
+    await panel._persist_conversation()
+    replacement = Path(image.path).rename(tmp_path / "attachments" / "replacement.png")
+    state.images[0]["path"] = str(replacement)
+    await db.set_review_loop(conv.id, state.to_json())
+    notices = []
+    monkeypatch.setattr(panel, "_add_system_message", notices.append)
+    await panel._load_conversation(conv.id)
+    message = panel._current_conversation.messages[0]
+    assert message.attachments[0].image_data == image.image_data
+    assert not any("saved screenshot is missing" in text for text in notices)
+    replacement.unlink()
+    await panel._load_conversation(conv.id)
+    assert not panel._current_conversation.messages[0].attachments
+    assert any("saved screenshot is missing" in text for text in notices)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True])
+async def test_conflicting_saved_screenshot_uses_transcript_for_review_and_fork(
+    qtbot, project, tmp_path, db, monkeypatch, missing
+):
+    from pathlib import Path
+    from polyglot_ai.core.ai.models import Message
+
+    panel = _panel(qtbot, project, _Model("openai_oauth", []), _Model("claude_oauth", []))
+    panel._db = db
+    state = LoopState(chat_review_loop.LoopConfig(), "Look", store="a" * 32)
+    state.project_key = panel._context_key(project)
+    state.finish(Stop.STOPPED)
+    state.images = chat_review_loop._image_records(
+        [_screenshot(tmp_path, "original.png")], answer=-1
+    )
+    original = chat_review_loop.loop_images(state, -1)[0]
+    conv = panel._current_conversation
+    conv.messages = [
+        Message(role="user", task_id=state.store, content="Look", attachments=[original])
+    ]
+    await panel._persist_conversation()
+    if missing:
+        Path(original.path).unlink()
+    state.images = chat_review_loop._image_records(
+        [_screenshot(tmp_path, "different.png", 0xFF000000)], answer=-1
+    )
+    await db.set_review_loop(conv.id, state.to_json())
+    notices = []
+    monkeypatch.setattr(panel, "_add_system_message", notices.append)
+    await panel._load_conversation(conv.id)
+    assert any("screenshot records disagree" in n for n in notices)
+    restored = panel._saved_loop
+    assert restored.images[0]["path"] == original.path
+    if missing:
+        with pytest.raises(chat_review_loop.ImageUnavailable):
+            chat_review_loop.loop_images(restored)
+    else:
+        assert chat_review_loop.loop_images(restored)[0].image_data == original.image_data
+    mid = (await db.get_messages(conv.id))[0]["id"]
+    fork = await db.fork_conversation(conv.id, mid)
+    for cid in (conv.id, fork):
+        await panel._load_conversation(cid)
+        message = panel._current_conversation.messages[0]
+        assert message.saved_images[0]["path"] == original.path
+        if missing:
+            assert not message.attachments
+        else:
+            assert message.attachments[0].image_data == original.image_data
+
+
+@pytest.mark.parametrize(
+    "change", [{"size": 12345}, {"mime_type": "image/jpeg"}, {"filename": "wrong.png"}]
+)
+def test_matching_digest_restores_chat_metadata_at_new_path(qapp, tmp_path, change):
+    from types import SimpleNamespace
+    from polyglot_ai.core.ai.models import Message
+
+    state = LoopState(chat_review_loop.LoopConfig(), "Look", store="a" * 32)
+    (original,) = chat_review_loop._image_records([_screenshot(tmp_path)], answer=-1)
+    (copy,) = chat_review_loop._image_records([_screenshot(tmp_path, "copy.png")], answer=-1)
+    state.images = [dict(original, path=copy["path"], **change)]
+    msg = Message(role="user", task_id=state.store, content="Look", saved_images=[original])
+    notices = []
+    panel = SimpleNamespace(
+        _current_conversation=SimpleNamespace(messages=[msg]), _add_system_message=notices.append
+    )
+    chat_review_loop._bind_images(panel, state)
+    assert notices and not state.image_warning
+    assert (
+        state.images
+        == msg.saved_images
+        == [dict(original, path=copy["path"], original_path=original["path"])]
+    )
+    assert chat_review_loop.loop_images(state)[0].image_data == msg.attachments[0].image_data
+    chat_review_loop._bind_images(panel, state)
+    assert len(notices) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["missing", "changed", "valid"])
+async def test_restore_and_fork_choose_only_verified_replacement(
+    qtbot, project, tmp_path, db, replacement
+):
+    from pathlib import Path
+    from polyglot_ai.core.ai.models import Message
+
+    panel = _panel(qtbot, project, _Model("openai_oauth", []), _Model("claude_oauth", []))
+    panel._db = db
+    state = LoopState(chat_review_loop.LoopConfig(), "Look", store="a" * 32)
+    state.project_key = panel._context_key(project)
+    state.finish(Stop.STOPPED)
+    state.images = chat_review_loop._image_records(
+        [_screenshot(tmp_path, "original.png")], answer=-1
+    )
+    original = chat_review_loop.loop_images(state)[0]
+    conv = panel._current_conversation
+    conv.messages = [
+        Message(role="user", task_id=state.store, content="Look", attachments=[original])
+    ]
+    await panel._persist_conversation()
+    copy = _screenshot(tmp_path, "replacement.png")
+    state.images[0]["path"] = copy.path
+    if replacement == "missing":
+        Path(copy.path).unlink()
+    elif replacement == "changed":
+        Path(copy.path).write_bytes(b"x" * original.size)
+    else:
+        Path(original.path).unlink()
+    await db.set_review_loop(conv.id, state.to_json())
+    mid = (await db.get_messages(conv.id))[0]["id"]
+    fork = await db.fork_conversation(conv.id, mid)
+    for cid in (conv.id, fork):
+        await panel._load_conversation(cid)
+        message = panel._current_conversation.messages[0]
+        assert message.attachments[0].image_data == original.image_data
+        assert message.saved_images[0]["path"] == (
+            copy.path if replacement == "valid" else original.path
+        )
+        if cid == conv.id:
+            assert not panel._saved_loop.image_warning
+            assert (
+                chat_review_loop.loop_images(panel._saved_loop)[0].image_data == original.image_data
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["delete", "change"])
+async def test_screenshot_fallback_after_loading_chat_and_fork(
+    qtbot, project, tmp_path, db, damage
+):
+    from pathlib import Path
+    from polyglot_ai.core.ai.models import Message
+
+    panel = _panel(qtbot, project, _Model("openai_oauth", []), _Model("claude_oauth", []))
+    panel._db = db
+    state = LoopState(chat_review_loop.LoopConfig(), "Look", store="a" * 32)
+    state.project_key = panel._context_key(project)
+    state.finish(Stop.STOPPED)
+    state.images = chat_review_loop._image_records(
+        [_screenshot(tmp_path, "original.png")], answer=-1
+    )
+    original = chat_review_loop.loop_images(state)[0]
+    conv = panel._current_conversation
+    conv.messages = [
+        Message(role="user", task_id=state.store, content="Look", attachments=[original])
+    ]
+    await panel._persist_conversation()
+    copy = _screenshot(tmp_path, "replacement.png")
+    state.images[0]["path"] = copy.path
+    await db.set_review_loop(conv.id, state.to_json())
+    mid = (await db.get_messages(conv.id))[0]["id"]
+    fork = await db.fork_conversation(conv.id, mid)
+    await panel._load_conversation(conv.id)
+    saved = panel._saved_loop
+    assert chat_review_loop.loop_images(saved)[0].path == copy.path
+    if damage == "delete":
+        Path(copy.path).unlink()
+    else:
+        Path(copy.path).write_bytes(b"x" * original.size)
+    assert chat_review_loop._ready_to_resume(panel, saved)
+    assert panel._current_conversation.messages[0].attachments[0].path == original.path
+    restored = LoopState.from_json(saved.to_json())
+    assert chat_review_loop.loop_images(restored)[0].image_data == original.image_data
+    await panel._load_conversation(fork)
+    message = panel._current_conversation.messages[0]
+    assert message.attachments[0].path == original.path
+    Path(original.path).write_bytes(b"x" * original.size)
+    assert not panel._verify_saved_images([message]) and not message.attachments
+    with pytest.raises(chat_review_loop.ImageUnavailable):
+        chat_review_loop.loop_images(restored)
