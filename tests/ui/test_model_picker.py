@@ -363,9 +363,11 @@ class TestPopup:
         starred = [r.full_id for r in popup.list.rows() if r.kind == "model" and r.default]
         assert starred == ["google:gemini-3-flash-preview"]
 
-    def test_show_more_unfolds_in_place(self, qtbot):
-        p = ModelPicker()
-        qtbot.addWidget(p)
+    def test_show_more_unfolds_in_place(self, picker):
+        # The list stays open when this test ends. The fixture keeps the
+        # picker alive while pytest-qt paints it; a local one can be
+        # collected in the middle of that paint, which crashes Qt.
+        p = picker
         p.set_options(TestFolding.OPTIONS)
         p.select("anthropic:claude-opus-4-8")
         p.open_popup()
