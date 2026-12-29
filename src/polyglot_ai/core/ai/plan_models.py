@@ -48,6 +48,10 @@ class PlanStep:
     status: PlanStepStatus = PlanStepStatus.PENDING
     result: str | None = None
     verification: str | None = None
+    verification_mode: str = "exact"
+    verification_outputs: list[str] = field(default_factory=list)
+    changed_paths: list[str] = field(default_factory=list, init=False, repr=False, compare=False)
+    checks: list[dict] = field(default_factory=list, init=False, repr=False, compare=False)
     inputs: list[StepInput] = field(default_factory=list, init=False, repr=False, compare=False)
 
     def ask(self, question: str) -> None:
@@ -80,6 +84,11 @@ class PlanStep:
             "status": PlanStepStatus.NEEDS_INPUT.value if questions else self.status.value,
             "result": questions or self.result,
             "verification": self.verification,
+            "verification_mode": self.verification_mode,
+            "verification_outputs": self.verification_outputs,
+            # Never restore success or store tool logs. Failed checks survive
+            # a checkpoint so a fresh executor cannot simply declare success.
+            "pending_checks": [c for c in self.checks if not c["passed"]],
         }
 
     @classmethod
@@ -92,7 +101,16 @@ class PlanStep:
             status=PlanStepStatus(data.get("status", "pending")),
             result=data.get("result"),
             verification=data.get("verification"),
+            verification_mode=data.get("verification_mode", "exact"),
+            verification_outputs=data.get("verification_outputs", []),
         )
+        step.checks = [
+            dict(c, passed=False)
+            for c in data.get("pending_checks", [])
+            if isinstance(c, dict)
+            and isinstance(c.get("identity"), str)
+            and isinstance(c.get("command"), str)
+        ]
         if step.status == PlanStepStatus.NEEDS_INPUT:
             step.ask(step.result or "")
         return step

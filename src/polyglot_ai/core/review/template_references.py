@@ -1018,6 +1018,74 @@ def parse(parser, file, text, record):
             record(_template_name(match), advisory=True)
 
 
+def discovery_file(file):
+    """Fixture/example files are not new setup dependencies."""
+    return not (
+        any(part.lower() in {"tests", "__tests__", "fixtures"} for part in file.parts[:-1])
+        or (
+            file.suffix.lower() in (".py", ".js", ".ts", ".cjs", ".mjs")
+            and (file.name.startswith("test_") or file.stem.endswith(("_test", ".spec", ".test")))
+        )
+    )
+
+
+def python_inputs(text, source):
+    """Resolve reads through assignments within a single bounded Python file.
+
+    Retain the line scanner for known exclusions and unsupported expressions
+    such as an application-specific root joined to a literal path.
+    """
+    try:
+        result = inspect_python(text, source=source)
+        paths = [path for path, access in result.accesses if access.requires_input]
+        for directory, command in result.commands:
+            paths.extend(directory.paths(_command_paths(command)))
+        spans = {}
+        for line, start, end in result.resolved_literals:
+            spans.setdefault(line, []).append((start, end))
+        return paths, spans
+    except (ValueError, RecursionError):
+        return [], {}
+
+
+def unresolved_line(line, spans):
+    """Keep unresolved expressions and comments on the same source line."""
+    if not spans:
+        return line
+    data = bytearray(line.encode("utf-8", errors="surrogateescape"))
+    for start, end in spans:
+        data[start:end] = b" " * (end - start)
+    return data.decode("utf-8", errors="surrogateescape")
+
+
+def discovery_source(file, line):
+    """Require input evidence before promoting a previously unknown path.
+
+    Known withheld paths still receive the conservative lexical scan. A
+    constant, test fixture or example string alone isn't a setup dependency.
+    """
+    if not discovery_file(file):
+        return False
+    if file.suffix.lower() not in (".py", ".js", ".ts", ".cjs", ".mjs"):
+        return True
+    if _COMMAND_CALL.search(line):
+        return True
+    if not re.search(
+        r"\b(?:open|read_text|read_bytes|readFile(?:Sync)?|createReadStream|copy(?:2|file|File(?:Sync)?)?|"
+        r"load_dotenv|dotenv_values|config)\s*\(",
+        line,
+    ):
+        return False
+    if file.suffix.lower() == ".py":
+        try:
+            return any(_interpreter_paths(Input.PYTHON, line.strip(), []))
+        except (ValueError, RecursionError):
+            # A project root such as ROOT / ".env.example" is often
+            # defined elsewhere. Keep the literal for the path resolver.
+            return True
+    return True
+
+
 def parse_line(file, line, in_block, record):
     """Other source languages use a lexical scan of matching lines."""
     comments, open_block = _comment_ranges(line, file, in_block)

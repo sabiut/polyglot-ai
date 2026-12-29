@@ -404,11 +404,11 @@ class ChangeTracker:
         self._redacted: dict[str, str] = {}
 
     @classmethod
-    async def open(cls, root: Path, store: Path, *, key: bytes = b"") -> ChangeTracker:
+    def _for_root(cls, root, store, key):
         root = Path(root).resolve()
         if not root.is_dir():
             raise TrackingError(f"The project folder {root.name} doesn't exist.")
-        if store.is_symlink() or store.resolve().is_relative_to(root):
+        if store is not None and (store.is_symlink() or store.resolve().is_relative_to(root)):
             raise TrackingError("The snapshot store must be outside the project.")
         git = None
         if (root / ".git").exists() or any(
@@ -419,16 +419,35 @@ class ChangeTracker:
             if not git:
                 raise TrackingError("Git is needed to respect this repository's ignore rules.")
         ignored = bool(git) and _ignored_by_repo(git, root)
-        store.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.utime(store, None)
         # A folder its repository ignores (a project under a home folder
         # kept in Git with "*" in .gitignore) has no files for Git to
         # list, so every change in it used to read as "nothing changed".
         return cls(root, store, None if ignored else git, ignored=ignored, key=key)
 
-    def _paths(self):
+    @classmethod
+    async def open(cls, root: Path, store: Path, *, key: bytes = b"") -> ChangeTracker:
+        tracker = cls._for_root(root, store, key)
+        store.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.utime(store, None)
+        return tracker
+
+    @classmethod
+    def project_fingerprint(cls, root: Path, key: bytes) -> str:
+        """Use review file selection without saving a copy of a Plan user's files."""
+        return cls.project_snapshot(root, key)[0]
+
+    @classmethod
+    def project_snapshot(cls, root, key):
+        """Ephemeral Plan snapshot. Only its keyed digest goes in check history."""
+        tracker = cls._for_root(root, None, key)
+        untracked = set()
+        entries = tracker._entries(fingerprint_only=True, untracked=untracked)
+        digest = hmac.new(key, json.dumps(entries, sort_keys=True).encode(), "sha256").hexdigest()
+        return digest, entries, untracked if tracker.git else None
+
+    def _paths(self, untracked=None):
         if self.git:
-            yield from self._git_paths(self.root)
+            yield from self._git_paths(self.root, untracked)
             return
 
         def fail(error):
@@ -461,21 +480,26 @@ class ChangeTracker:
                 ):
                     yield (start / name).relative_to(self.root).as_posix()
 
-    def _git_paths(self, root: Path):
+    def _git_paths(self, root: Path, untracked=None):
         # Git lists an untracked nested repository as a directory. Ask
         # that repository for its files so its own exclusions still apply.
         git = self.git or shutil.which("git")
         if not git:
             raise TrackingError("Git is needed to respect nested repository ignore rules.")
         result = subprocess.run(
-            [git, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+            [git, "ls-files", "-t", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
             cwd=root,
             capture_output=True,
             timeout=_TIMEOUT,
         )
         if result.returncode:
             raise TrackingError("Could not enumerate project files with Git.")
-        for name in os.fsdecode(result.stdout).split("\0"):
+        for row in os.fsdecode(result.stdout).split("\0"):
+            tag, _, name = row.partition(" ")
+            # Git's '?' distinguishes generated files from deliberately tracked
+            # artifacts. Preserve source files even inside a cache directory.
+            if tag == "?" and "__pycache__" in Path(name).parts and name.endswith((".pyc", ".pyo")):
+                continue
             if not name or _is_backup(name):
                 continue
             path = root / name
@@ -488,6 +512,8 @@ class ChangeTracker:
             elif path.is_dir() and not path.is_symlink():
                 self.skipped.add(relative)
             else:
+                if tag == "?" and untracked is not None:
+                    untracked.add(relative)
                 yield relative
 
     def _path(self, key):
@@ -580,8 +606,11 @@ class ChangeTracker:
         return await asyncio.to_thread(self._new_secrets, old, new)
 
     def _snapshot(self):
+        return self._put(json.dumps(self._entries(), sort_keys=True).encode())
+
+    def _entries(self, *, fingerprint_only=False, untracked=None):
         entries = {}
-        for name in self._paths():
+        for name in self._paths(untracked):
             try:
                 path, _ = resolve_project_path(self.root, name)
             except (PermissionError, OSError):
@@ -592,7 +621,18 @@ class ChangeTracker:
             if not path.is_file():
                 continue
             try:
-                entries[name] = self._file_entry(path, name)
+                if fingerprint_only:
+                    info = path.stat()
+                    if is_secret_file(path) or any(check_blocked_file(p) for p in Path(name).parts):
+                        entries[name] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+                    else:
+                        with path.open("rb") as source:
+                            entries[name] = [
+                                info.st_mode,
+                                hashlib.file_digest(source, "sha256").hexdigest(),
+                            ]
+                else:
+                    entries[name] = self._file_entry(path, name)
             except OSError:
                 # One file the app may not read (a root-owned file from a
                 # Docker volume, say) or that vanished mid-scan used to
@@ -608,7 +648,7 @@ class ChangeTracker:
                     info.st_mtime_ns,
                     info.st_ctime_ns,
                 ]
-        return self._put(json.dumps(entries, sort_keys=True).encode())
+        return entries
 
     def _blocked_template(self, name: str) -> list:
         # Stop at the first link. Neither the target nor its path belongs in the store.

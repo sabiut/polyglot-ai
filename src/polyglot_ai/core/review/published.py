@@ -114,7 +114,7 @@ def validate_revision(sha):
         raise ship.ShipError("Invalid commit ID.")
 
 
-SETUP_SCAN = 19
+SETUP_SCAN = 26
 AmbiguousShell = template_references.AmbiguousShell
 
 
@@ -140,22 +140,23 @@ def _source_text(root, source, sha):
         raise ship.ShipError("Could not decode setup file for template inspection.") from None
 
 
-def references(root, paths, sha=None, *, advisories=None):
+def _committed_templates(root, sha):
+    """Only ordinary tracked blobs satisfy setup dependencies, never local files."""
+    tree = _git(root, "ls-tree", "-rz", sha, "--", ".")
+    return {
+        os.fsdecode(row.partition(b"\t")[2])
+        for row in tree.split(b"\0")
+        if row.startswith((b"100644 blob ", b"100755 blob ")) and b".env." in row
+    }
+
+
+def references(root, paths, sha=None, *, advisories=None, discover=False):
     """Inspect matching lines locally. Only paths enter the saved inspection."""
     if sha is not None:
         validate_revision(sha)
-    targets = {
-        path
-        for path in paths
-        if env_template.is_template(path)
-        and not (
-            sha
-            and _git(root, "--literal-pathspecs", "ls-tree", "-z", sha, "--", path).startswith(
-                (b"100644 ", b"100755 ")
-            )
-        )
-    }
-    if not targets:
+    present = _committed_templates(root, sha) if sha else set()
+    targets = {p for p in paths if env_template.is_template(p)} - present
+    if not targets and not discover:
         return []
     matches = _git(
         root,
@@ -164,6 +165,7 @@ def references(root, paths, sha=None, *, advisories=None):
         "-c",
         "grep.column=false",
         "grep",
+        "-n",
         "--no-textconv",
         "-I",
         "-z",
@@ -202,7 +204,17 @@ def references(root, paths, sha=None, *, advisories=None):
 
     sources, docs, triggers = {}, {}, {}
 
-    def record(source, name, *, advisory=False, local=False, deferred=False, anywhere=False):
+    def record(
+        source,
+        name,
+        *,
+        infer,
+        advisory=False,
+        local=False,
+        deferred=False,
+        anywhere=False,
+        project=False,
+    ):
         name = name.replace("\\", "/")
         if anywhere:
             # The folder in front is unknown, so any template ending in this path may be meant.
@@ -210,30 +222,71 @@ def references(root, paths, sha=None, *, advisories=None):
             while tail.startswith("../"):
                 tail = tail[3:]
             found = {path for path in targets if path == tail or path.endswith("/" + tail)}
+            # An unknown working directory can match a known exclusion,
+            # but cannot establish a new project-relative path.
+            candidates = set()
         else:
-            candidates = {posixpath.normpath(posixpath.join(posixpath.dirname(source), name))}
+            candidates = set()
+            if not project:
+                candidates.add(posixpath.normpath(posixpath.join(posixpath.dirname(source), name)))
             if not local:
                 candidates.add(posixpath.normpath(name))
             found = targets.intersection(candidates)
+        if infer and not found and not candidates.intersection(present):
+            # The command can be relative to the project or its setup file.
+            # Report one path only when neither location supplies the input.
+            # Never turn arbitrary command text into a saved path.
+            for path in sorted(candidates, key=lambda p: (p.count("/"), p)):
+                if (
+                    len(path) <= 512
+                    and not path.startswith("../")
+                    and not re.match(r"(?i)(?:cat|cp|mv|echo|printf|type|source|copy)\s+", name)
+                    and re.fullmatch(r"(?:[\w. -]+/)*\.env\.(?:example|sample|template)", path)
+                ):
+                    found.add(path)
+                    break
         for path in found:
             bucket = triggers if deferred else docs if advisory else sources
             bucket.setdefault(path, source)
 
     blocks = set()
     inspected = set()
+    python_files = {}
     for row in matches.split(b"\n"):
         raw, sep, hit = row.partition(b"\0")
         if not sep:
             continue
         source = os.fsdecode(raw).removeprefix(f"{sha}:")
         file = Path(source)
+        number, _, hit = hit.partition(b"\0")
         line = os.fsdecode(hit)
         if source in inspected:
             continue
-        emit = partial(record, source)
+        if (
+            discover
+            and file.suffix.lower() == ".py"
+            and ".env." in line
+            and source not in python_files
+            and template_references.discovery_file(file)
+        ):
+            paths, python_files[source] = template_references.python_inputs(
+                _source_text(root, source, sha), source
+            )
+            for path in paths:
+                record(
+                    source,
+                    path,
+                    infer=True,
+                    project=True,
+                    anywhere=isinstance(path, template_references.Anywhere),
+                )
+        if source in python_files:
+            line = template_references.unresolved_line(line, python_files[source].get(int(number)))
         parser = template_references.parser_for(file)
+        infer = discover and ".env." in line and template_references.discovery_source(file, line)
+        emit = partial(record, source, infer=infer)
         if parser:
-            if ".env." in line:
+            if ".env." in line and (targets or infer):
                 inspected.add(source)
                 template_references.parse(parser, file, _source_text(root, source, sha), emit)
         elif template_references.parse_line(file, line, source in blocks, emit):
@@ -255,7 +308,7 @@ def references(root, paths, sha=None, *, advisories=None):
 def inspect_commit(root, sha, excluded):
     try:
         advisories = []
-        refs = references(root, excluded, sha, advisories=advisories)
+        refs = references(root, excluded, sha, advisories=advisories, discover=True)
     except (ship.ShipError, OSError, subprocess.SubprocessError) as error:
         return dict(
             snapshot_sha=sha,
@@ -414,7 +467,7 @@ def blocker(record):
             return "Commit inspection incomplete"
         if record.get("missing_inputs"):
             return "Missing setup inputs · " + str(record["missing_inputs"])
-        if record.get("excluded") and record.get("setup_scan") != SETUP_SCAN:
+        if record.get("setup_scan") != SETUP_SCAN:
             return "Commit inspection pending · reopen the original review"
     if legacy_failure(record):
         return (
@@ -442,7 +495,7 @@ def summary(record):
     if not sha:
         return ""
     checked = record.get("snapshot_sha") == sha and record.get("setup_check") == "checked"
-    if record.get("excluded") and record.get("setup_scan") != SETUP_SCAN:
+    if record.get("setup_scan") != SETUP_SCAN:
         checked = False
     outcome = "Included changes match the reviewed files" if checked else "Unverified"
     if record.get("excluded"):

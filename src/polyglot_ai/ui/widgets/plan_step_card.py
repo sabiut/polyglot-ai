@@ -111,6 +111,24 @@ class PlanStepCard(QWidget):
         top_row.addWidget(self._btn_container)
         layout.addLayout(top_row)
 
+        if step.verification:
+            required = QLabel()
+            required.setTextFormat(Qt.TextFormat.PlainText)
+            required.setWordWrap(True)
+            label = (
+                "Equivalent pytest check"
+                if step.verification_mode == "equivalent"
+                else "Required check"
+            )
+            required.setText(f"{label} · {step.verification}")
+            layout.addWidget(required)
+        if step.verification_outputs:
+            required = QLabel()
+            required.setTextFormat(Qt.TextFormat.PlainText)
+            required.setWordWrap(True)
+            required.setText("Generated reports · " + ", ".join(step.verification_outputs))
+            layout.addWidget(required)
+
         # Row 2: files affected (as chips)
         if step.files_affected:
             files_row = QHBoxLayout()

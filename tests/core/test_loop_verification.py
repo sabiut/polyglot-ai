@@ -8,6 +8,7 @@ from polyglot_ai.core.ai.context_budget import RequestContext, estimate
 from polyglot_ai.core.review import loop_verification as v
 from polyglot_ai.core.review.loop import LoopConfig, LoopState, RoundRecord, Stop, report
 from polyglot_ai.core.review.loop_ship import review_section
+from polyglot_ai.core.review.published import SETUP_SCAN
 
 
 def test_plan_for_full_stack_and_small_change():
@@ -912,7 +913,9 @@ def test_patch_readiness_and_merge_presets():
     state = _state()
     state.patch_coverage = {"a": "a" * 64, "b": "partial:" + "b" * 64, "c": "omitted"}
     state.patch_manifest = {p: p * 64 for p in "abc"}
-    state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+    state.shipped = dict(
+        commit="head", snapshot_sha="head", setup_check="checked", setup_scan=SETUP_SCAN
+    )
     state = LoopState.from_json(state.to_json())
     text = report(state, {})
     assert "Publication readiness" in text and "1/3 complete · 1 partial · 1 omitted" in text
@@ -947,7 +950,9 @@ def test_unknown_patch_evidence_blocks_every_preset(change):
     state.rename_sources = ["old"]
     state.patch_manifest = {p: "a" * 64 for p in ("new", "removed", ".env.example")}
     state.patch_coverage = state.patch_manifest.copy()
-    state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+    state.shipped = dict(
+        commit="head", snapshot_sha="head", setup_check="checked", setup_scan=SETUP_SCAN
+    )
     assert valid_manifest(LoopState.from_json(state.to_json()))
     if change == "missing":
         state.patch_coverage.pop("new")
@@ -975,7 +980,9 @@ def test_outstanding_checks_block_all_publication_actions():
     state.security = dict(tree=state.last_tree, needed=False)
     state.patch_manifest = {"file": "a" * 64}
     state.patch_coverage = state.patch_manifest.copy()
-    state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+    state.shipped = dict(
+        commit="head", snapshot_sha="head", setup_check="checked", setup_scan=SETUP_SCAN
+    )
     assert published.eligibility(state, "direct")
     for action in ("merge", "direct", "release"):
         assert not published.eligibility(state, action, direct=True)
@@ -994,7 +1001,9 @@ def test_prevent_publication_with_incomplete_verification(problem):
     state = _verified_stack()
     state.security = dict(tree=state.last_tree, needed=False)
     state.patch_manifest = state.patch_coverage = {"file": "a" * 64}
-    state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+    state.shipped = dict(
+        commit="head", snapshot_sha="head", setup_check="checked", setup_scan=SETUP_SCAN
+    )
     if problem == "waived":
         state.checks_waived = state.last_tree
     elif problem == "security":
@@ -1360,3 +1369,34 @@ def test_php_failure_banner_is_read_with_either_line_ending(word, newline):
 def test_php_pass_is_still_read_with_either_line_ending(newline):
     output = newline.join(["it flags FAILURES! in the log", "OK (5 tests, 8 assertions)", ""])
     assert v.php_summary("phpunit", output) == ("passed", 5)
+
+
+@pytest.mark.parametrize(
+    "summary,failed",
+    [
+        ("1 failed in 0.08s", True),
+        ("=== 1 failed, 2 passed in 0.08s ===", True),
+        ("\x1b[31m== 1 error in 60.00s (0:01:00) ==\x1b[0m\r\n", True),
+        ("12 passed, 0 failed in 0.1s", False),
+        ("1 xfailed, 9 passed in 0.1s", False),
+        ("test titled 2 failed in 0.1s", False),
+        ("12 passed in 0.08s", False),
+    ],
+)
+def test_pytest_wrapper_summary_evidence(summary, failed):
+    assert v.runner_results(summary).failed == failed
+
+
+@pytest.mark.parametrize(
+    "summary,failed,empty",
+    [
+        ("1 deselected, 1 error in 0.04s", True, False),
+        ("1 xfailed, 1 error in 0.05s", True, False),
+        ("=== 2 skipped, 1 deselected in 0.08s ===", False, True),
+        ("1 skipped in 0.01s", False, True),
+        ("1 skipped, 2 passed in 0.04s", False, False),
+    ],
+)
+def test_pytest_summary_distinguishes_errors_and_empty_runs(summary, failed, empty):
+    result = v.runner_results(summary)
+    assert (result.failed, result.empty) == (failed, empty)

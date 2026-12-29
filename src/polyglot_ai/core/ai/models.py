@@ -209,3 +209,5 @@ class StreamChunk:
     activity: str | None = None
     #: On a failed reply: the failure in a few words, for a notification.
     error_summary: str | None = None
+    # Discard provisional reply data, but retain per-attempt accounting.
+    restart_reply: bool = False

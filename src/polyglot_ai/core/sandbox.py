@@ -99,12 +99,17 @@ class SandboxBlocked(ToolFailure):
 
 
 def env_command(
-    parts: list[str], *, reject_assignment: Callable[[str], bool] | None = None
+    parts: list[str],
+    *,
+    reject_assignment: Callable[[str], bool] | None = None,
+    on_environment: Callable[[str | None, str | None], None] | None = None,
 ) -> list[str] | None:
     """Unwrap env without executing it. Unknown syntax cannot establish a check.
 
     Verification supplies a predicate for variables that steer test coverage.
     Directory overrides cannot be credited to the caller's working directory.
+    The optional observer receives assignments in order. A missing value
+    unsets a name and a missing name clears the inherited environment.
     """
     at = 0
     while at < len(parts):
@@ -120,10 +125,14 @@ def env_command(
             while at < len(parts) and parts[at].startswith("-"):
                 option, sep, value = parts[at].partition("=")
                 at += 1
-                if option in ("--", "-") and not sep:
-                    break
-                if option in ("-i", "--ignore-environment") and not sep:
+                if option in ("-", "-i", "--ignore-environment") and not sep:
+                    if on_environment:
+                        on_environment(None, None)
+                    if option == "-":
+                        break
                     continue
+                if option == "--" and not sep:
+                    break
                 if option not in ("-u", "--unset", "-C", "--chdir") or (
                     sep and option in ("-u", "-C")
                 ):
@@ -137,11 +146,16 @@ def env_command(
                     option in ("-C", "--chdir") or "=" in value or reject_assignment(value)
                 ):
                     return None
+                if on_environment and option in ("-u", "--unset"):
+                    on_environment(value, None)
         elif reject_assignment is None:
             break
         while at < len(parts) and "=" in parts[at]:
             if reject_assignment is not None and reject_assignment(parts[at]):
                 return None
+            if on_environment:
+                name, _, value = parts[at].partition("=")
+                on_environment(name, value)
             at += 1
         if at == len(parts) or Path(parts[at]).name != "env":
             break

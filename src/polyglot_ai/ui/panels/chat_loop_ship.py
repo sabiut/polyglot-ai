@@ -267,14 +267,10 @@ def _verification_actions(panel, state):
 
     def inspection_needed():
         record = state.shipped
-        if not record.get("snapshot_sha") or record.get("setup_check") == "incomplete":
-            return True
-        return bool(
-            (record.get("excluded") or published.excluded_paths(state))
-            and (
-                record.get("setup_scan") != published.SETUP_SCAN
-                or record.get("setup_check") != "checked"
-            )
+        return (
+            not record.get("snapshot_sha")
+            or record.get("setup_scan") != published.SETUP_SCAN
+            or record.get("setup_check") != "checked"
         )
 
     async def inspect_saved():

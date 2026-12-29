@@ -1773,17 +1773,39 @@ class ChatPanel(QWidget):
             return None
         return next((call for call in calls if call.function_name == "create_plan"), None)
 
-    async def _handle_plan_creation(self, tool_call, assistant_text: str) -> None:
+    async def _handle_plan_creation(
+        self, tool_call, assistant_text: str, *, allow_repair=False
+    ) -> bool | None:
         """Handle create_plan tool call — parse, display, and offer execution."""
-        from polyglot_ai.core.ai.plan_parser import parse_plan_from_tool_call
+        from polyglot_ai.core.ai.plan_parser import InvalidVerification, parse_plan_from_tool_call
 
         instruction = _PlanResumeState.latest_instruction(self._current_conversation)
         try:
             plan = parse_plan_from_tool_call(
                 tool_call.arguments,
                 original_request=instruction.content if instruction else "",
+                root=self._get_project_root(),
             )
         except Exception as e:
+            if (
+                allow_repair
+                and isinstance(e, InvalidVerification)
+                and not chat_queue.interrupts_plan(self)
+            ):
+                self._current_conversation.messages.append(
+                    Message(
+                        role="tool",
+                        tool_call_id=tool_call.id,
+                        content=tool_results.ToolFailure(
+                            f"{e} Return the complete corrected create_plan draft only. "
+                            "Preserve the requested work and verification. Do not execute any steps."
+                        ),
+                    )
+                )
+                self._add_system_message(
+                    "Asking for a corrected verification step before showing the plan."
+                )
+                return True
             logger.error("Failed to parse plan: %s", e)
             self._add_system_message(f"Failed to parse plan: {e}")
             return
@@ -2034,6 +2056,7 @@ class ChatPanel(QWidget):
             return plan.status != PlanStatus.EXECUTING
 
         executor = PlanExecutor(
+            project_root=binding.root,
             provider=provider,
             model_id=model_id,
             tool_registry=registry,
@@ -2921,7 +2944,11 @@ class ChatPanel(QWidget):
             )
             system_prompt = (system_prompt or "") + plan_instruction
         elif self._agent_mode:
+            from polyglot_ai.core.review.loop import PERMISSION_INSTRUCTION
+
             system_prompt = (system_prompt or "") + _AGENT_MODE_INSTRUCTION
+            if not self._loop_running:
+                system_prompt += PERMISSION_INSTRUCTION
         if self._loop_running and self._review_loop is not None:
             # Without this the builder didn't know a review follows: it
             # asked the user how to start one, and whether to commit first.
@@ -2987,6 +3014,13 @@ class ChatPanel(QWidget):
                     self._message_layout.addWidget(self._current_assistant_msg)
 
                 self._show_stream_progress(chunk)
+                if getattr(chunk, "restart_reply", False):
+                    full_content = full_reasoning = ""
+                    tool_acc = ToolCallAccumulator()
+                    usage_info = {}
+                    if self._current_assistant_msg:
+                        self._current_assistant_msg.restart_reply()
+                    continue
                 if chunk.delta_content:
                     full_content += chunk.delta_content
                     self._current_assistant_msg.append_content(chunk.delta_content)
@@ -3021,6 +3055,9 @@ class ChatPanel(QWidget):
             elif full_content and tool_acc.stopped_early:
                 self._say_reply_was_not_whole(tool_acc.stopped_early)
 
+            waiting = self._waiting_for_decision(full_content)
+            if waiting:
+                tool_calls_list = None
             if tool_calls_list:
                 self._validate_execution_binding()
             assistant_msg = Message(
@@ -3088,6 +3125,7 @@ class ChatPanel(QWidget):
             # cut short or just stopped coming is half a job.
             if (
                 full_content
+                and not waiting
                 and not self._workflow_read_only
                 and outcome == StreamOutcome.COMPLETED
                 and not tool_acc.incomplete
@@ -3362,19 +3400,30 @@ class ChatPanel(QWidget):
         if progress is None:
             progress = self._new_run_progress()
         conversation = self._current_conversation
+        correcting_plan = False
         while tool_calls:
             before = len(conversation.messages) if conversation is not None else 0
             with tool_results.tool_batch(conversation, tool_calls):
                 # Initial, follow-up and Continue turns share this boundary.
                 # A draft always stops dispatch, including sibling calls.
                 if plan_call := self._plan_call(tool_calls):
-                    await self._handle_plan_creation(
-                        plan_call, conversation.messages[-1].content or ""
+                    repair = await self._handle_plan_creation(
+                        plan_call,
+                        conversation.messages[-1].content or "",
+                        allow_repair=not correcting_plan and progress.rounds + 1 < progress.ceiling,
+                    )
+                    if not repair:
+                        return StreamOutcome.PAUSED
+                    correcting_plan = True
+                elif correcting_plan:
+                    self._add_system_message(
+                        "No corrected plan was returned. No proposed tools ran."
                     )
                     return StreamOutcome.PAUSED
-                await self._execute_tool_calls(
-                    tool_calls, provider, model_id, display_model, system_prompt
-                )
+                else:
+                    await self._execute_tool_calls(
+                        tool_calls, provider, model_id, display_model, system_prompt
+                    )
             self._validate_execution_binding()
             if self._review_loop and (
                 self._review_loop.rejected or self._review_loop.checkout_error
@@ -3441,6 +3490,8 @@ class ChatPanel(QWidget):
                 conversation.messages.append(
                     Message(role="user", content=progress.nudge().strip(), origin="app")
                 )
+            if correcting_plan and chat_queue.interrupts_plan(self):
+                return StreamOutcome.PAUSED
             if chat_queue.deliver(self):
                 self._expect_turn(PendingTurn.INSTRUCTION)
             elif progress.needs_nudge:
@@ -3452,10 +3503,16 @@ class ChatPanel(QWidget):
                 system_prompt,
                 round_no=progress.rounds,
                 budget=progress.ceiling,
+                **({"draft_only": True} if correcting_plan else {}),
             )
 
             if tool_calls is None:
                 return StreamOutcome.FAILED
+            if correcting_plan and not tool_calls:
+                self._add_system_message(
+                    "No corrected plan was returned. Request a revised plan to continue."
+                )
+                return StreamOutcome.PAUSED
         return StreamOutcome.COMPLETED
 
     def _wants_completion_check(self, progress) -> bool:
@@ -3487,9 +3544,15 @@ class ChatPanel(QWidget):
             not self._loop_running and status in ("partial", "verification_failed")
         )
 
+    @staticmethod
+    def _waiting_for_decision(text):
+        from polyglot_ai.core.review.loop import execution_decision
+
+        return execution_decision(text)[0] in ("needs_input", "blocked")
+
     def _stated_outcome(self) -> str:
         """The last ``STATUS:`` the model gave since it was last written to."""
-        from polyglot_ai.core.review.loop import parse_builder_completion
+        from polyglot_ai.core.review.loop import latest_execution_decision
 
         said = []
         for message in reversed(self._current_conversation.messages):
@@ -3497,7 +3560,7 @@ class ChatPanel(QWidget):
                 break
             if message.role == "assistant" and message.content:
                 said.insert(0, message.content)
-        return parse_builder_completion("\n".join(said))[0]
+        return latest_execution_decision(said)[0]
 
     async def _finish_work(
         self, provider, model_id, display_model, system_prompt, progress
@@ -4079,6 +4142,7 @@ class ChatPanel(QWidget):
         *,
         round_no: int = 0,
         budget: int | None = None,
+        draft_only: bool = False,
     ) -> list | None:
         """Give the model its turn after a round of tool results.
 
@@ -4120,12 +4184,23 @@ class ChatPanel(QWidget):
             )
             if refreshed or (request.used_notes and self._setting("ai.task_notes") is False):
                 request, tools = self._prepare_request(messages, system_prompt, provider, model_id)
+            if draft_only:
+                tools = [
+                    t for t in tools or [] if t.get("function", t).get("name") == "create_plan"
+                ]
             if not await self._checkout_ready():
                 return None
             async for chunk, request in self._reply_stream(
                 provider, model_id, system_prompt, request, tools, has_vision
             ):
                 self._show_stream_progress(chunk)
+                if getattr(chunk, "restart_reply", False):
+                    full_content = full_reasoning = ""
+                    tool_acc = ToolCallAccumulator()
+                    usage_info = {}
+                    if self._current_assistant_msg:
+                        self._current_assistant_msg.restart_reply()
+                    continue
                 if chunk.delta_content:
                     full_content += chunk.delta_content
                     self._current_assistant_msg.append_content(chunk.delta_content)
@@ -4138,7 +4213,8 @@ class ChatPanel(QWidget):
                 if chunk.usage:
                     usage_info = chunk.usage
 
-            tool_calls_list = tool_acc.finished_calls() or None
+            waiting = self._waiting_for_decision(full_content)
+            tool_calls_list = None if waiting else (tool_acc.finished_calls() or None)
             if tool_acc.unfinished:
                 self._say_tools_were_not_run(tool_acc.unfinished)
             elif full_content and tool_acc.stopped_early:
@@ -4191,7 +4267,7 @@ class ChatPanel(QWidget):
                 return tool_calls_list
             if tool_acc.incomplete or not full_content.strip():
                 return None
-            if not self._workflow_read_only:
+            if not draft_only and not waiting and not self._workflow_read_only:
                 await self._auto_apply(full_content)
             return []
         except asyncio.CancelledError:
@@ -5872,6 +5948,10 @@ class ChatPanel(QWidget):
                 system_prompt=system_prompt,
                 **params,
             ):
+                if getattr(chunk, "restart_reply", False):
+                    parts.clear()
+                    finished = False
+                    continue
                 if chunk.tool_calls or (chunk.finish_reason and chunk.finish_reason != FINISH_STOP):
                     return False
                 if chunk.delta_content:

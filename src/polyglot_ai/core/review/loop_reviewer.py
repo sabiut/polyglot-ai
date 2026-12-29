@@ -681,6 +681,9 @@ async def _one_reply(provider, model_id, system_prompt, messages, tools, max_tok
         temperature=0.1,
         max_tokens=max_tokens,
     ):
+        if getattr(chunk, "restart_reply", False):
+            text, usage, acc = "", {}, ToolCallAccumulator()
+            continue
         if chunk.finish_reason == FINISH_ERROR:
             raise ReviewerFailed(
                 chunk.delta_content or "The reviewer's request failed.", chunk.error_kind

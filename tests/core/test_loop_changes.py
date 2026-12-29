@@ -921,7 +921,12 @@ async def test_placeholder_is_not_reviewed_content(repo, tmp_path, size):
         state.approved = await tracker.fingerprints(tree, ["data.bin"])
         state.patch_manifest = changes.fingerprints()
         state.patch_coverage = delivery.snapshot()
-        state.shipped = dict(commit="head", snapshot_sha="head", setup_check="checked")
+        state.shipped = dict(
+            commit="head",
+            snapshot_sha="head",
+            setup_check="checked",
+            setup_scan=published.SETUP_SCAN,
+        )
         saved = LoopState.from_json(state.to_json())
         assert "0/1 complete" in patch_status(saved)[0]
         assert "binary or oversized" in patch_status(saved)[0]
@@ -975,3 +980,23 @@ def test_laravel_template_keeps_unknown_keys_private(row):
     result = env.validate(row.encode())
     assert result.startswith(env.CHECK)
     assert row.partition("=")[2].splitlines()[0] not in result
+
+
+async def test_freshness_ignores_only_generated_untracked_bytecode(repo, tmp_path):
+    import py_compile
+
+    tracker = await _tracker(repo, tmp_path)
+    initial = await tracker.snapshot()
+    key = os.urandom(32)
+    before = ChangeTracker.project_fingerprint(repo, key)
+    cache = py_compile.compile(str(repo / "a.py"), doraise=True)
+    assert ChangeTracker.project_fingerprint(repo, key) == before
+    assert await tracker.snapshot() == initial
+    _git(repo, "add", "-f", cache)
+    tracked = ChangeTracker.project_fingerprint(repo, key)
+    assert tracked != before
+    with open(cache, "ab") as out:
+        out.write(b"changed")
+    assert ChangeTracker.project_fingerprint(repo, key) != tracked
+    (repo / "a.py").write_text("x=2")
+    assert await tracker.snapshot() != initial

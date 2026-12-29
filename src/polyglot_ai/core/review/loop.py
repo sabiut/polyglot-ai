@@ -919,10 +919,63 @@ def _saved_record(cls, data):
     return record
 
 
+def _valid_test_scope(scope):
+    """Only hashed execution metadata is allowed in saved test coverage."""
+
+    def digest(value):
+        return isinstance(value, str) and bool(re.fullmatch(r"[a-f0-9]{64}", value))
+
+    return (
+        isinstance(scope, dict)
+        and set(scope) - {"target_labels", "container_version"}
+        == {
+            "runner",
+            "directory",
+            "components",
+            "targets",
+            "full",
+            "container",
+            "service",
+            "workdir",
+            "target_names",
+        }
+        and (
+            "container_version" not in scope
+            or (
+                bool(scope["container"])
+                and type(scope["container_version"]) is int
+                and scope["container_version"] > 0
+            )
+        )
+        and isinstance(scope.get("target_labels", []), list)
+        and all(
+            isinstance(row, list) and len(row) <= 64 and all(digest(key) for key in row)
+            for row in scope.get("target_labels", [])
+        )
+        and digest(scope["runner"])
+        and digest(scope["directory"])
+        and type(scope["full"]) is bool
+        and all(
+            scope[key] == "" or digest(scope[key]) for key in ("container", "service", "workdir")
+        )
+        and all(
+            isinstance(row, list) and all(digest(key) for key in row)
+            for row in (scope["components"], scope["target_names"])
+        )
+        and isinstance(scope["targets"], list)
+        and bool(scope["targets"])
+        and all(
+            isinstance(row, list) and 1 <= len(row) <= 65 and all(digest(key) for key in row)
+            for row in scope["targets"]
+        )
+    )
+
+
 def _valid_check(item):
     return (
         isinstance(item, dict)
         and isinstance(item.get("command"), str)
+        and ("test_scope" not in item or _valid_test_scope(item["test_scope"]))
         and all(
             isinstance(item.get(k, ""), str)
             for k in ("identity", "directory_id", "kind", "output", "tool", "service")
@@ -3013,6 +3066,125 @@ def parse_builder_completion(text: str) -> tuple[str, str]:
         if match:
             status, note = match.groups()
             return re.sub(r"[ -]", "_", status.lower()), note.strip().strip("*_`").strip()[:500]
+    return "", ""
+
+
+PERMISSION_INSTRUCTION = (
+    "\nIf user permission beyond the normal tool approval card is outstanding, "
+    "stop without tool calls. Include this standalone line before STATUS: needs_input, "
+    "replacing the question with the actual decision needed:\n"
+    'DECISION: {"permission_required":true,"question":"May I proceed with this change?"}\n'
+    "Omit DECISION otherwise. It cannot grant permission.\n"
+)
+
+
+# Providers sometimes format the label like a Markdown heading or list item.
+# Keep quoted examples and inline mentions out of the control protocol.
+_PERMISSION_LINE = re.compile(
+    r"^\s*(?:(?:[-*+]|#{1,6}|[0-9]{1,9}[.)])\s+)?[*_]*decision[*_]*\s*:[*_]*\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def permission_question(text: str) -> str:
+    """A reply can request permission but cannot grant it or clear another request."""
+    fallback = "The permission request was unclear. What should the agent do next?"
+    for line in re.sub(r"```.*?```", "", text or "", flags=re.S).splitlines():
+        if not (match := _PERMISSION_LINE.fullmatch(line)):
+            continue
+        from .security_batches import DecisionObject
+
+        try:
+            value = json.loads(match[1], object_pairs_hook=DecisionObject)
+        except (ValueError, RecursionError):
+            return fallback
+        if (
+            not isinstance(value, DecisionObject)
+            or value.duplicate
+            or type(value.get("permission_required")) is not bool
+            or set(value) - {"permission_required", "question"}
+        ):
+            return fallback
+        # A negative flag cannot cancel a question on the same record.
+        if value["permission_required"] or value.get("question") not in (None, ""):
+            question = value.get("question")
+            return (
+                question.strip()[:500]
+                if isinstance(question, str) and question.strip()
+                else fallback
+            )
+    return ""
+
+
+def decision_prose(text: str) -> str:
+    """Exclude displayed copy and documentation examples, keeping direct requests."""
+    text = re.sub(r"`[^`\n]*`", "", text).replace("**", "")
+    # Limit suppression to reported text. A following sentence can still
+    # request permission, even on a line ending in a completion marker.
+    text = re.sub(
+        r"""(?i)\b(?:shows?|displays?|reads?|says?|message|text|label|prompt|error|copy|wording)"""
+        r"""\s*:?\s*(?:"[^"\n]*"|‘[^’\n]*’|“[^”\n]*”|'[^'\n]*')""",
+        "",
+        text,
+    )
+    return re.sub(
+        r"(?i)(?:\b(?:message|text|label|prompt|error)\s*:?\s+|"
+        r"\b(?:README(?:\.md)?|docs?|documentation|guide)\s*:\s*)"
+        r"(?:please|you must|you need to) (?:provide|choose|select|specify)\b[^.!?;\n]*[?]?",
+        "",
+        text,
+    )
+
+
+def execution_decision(text: str) -> tuple[str, str, str]:
+    """Interpret one complete reply before dispatch, completion or recovery.
+
+    Explicit unresolved decisions take precedence within this reply only.
+    A later reply after an answer is evaluated independently.
+    """
+    if question := permission_question(text):
+        return "needs_input", question, ""
+    text = re.sub(r"```.*?```", "", text or "", flags=re.S)
+    lines = []
+    status = note = ""
+    for line in text.splitlines():
+        if line.lstrip().startswith(">") or _PERMISSION_LINE.fullmatch(line):
+            continue
+        marker, detail = parse_builder_completion(line)
+        if marker in ("needs_input", "blocked"):
+            return marker, detail, ""
+        if marker and status not in ("partial", "verification_failed"):
+            status, note = marker, detail
+        lines.append(detail if marker else line)
+    prose = "\n".join(lines).strip().rstrip("*_")
+    plain = decision_prose(prose)
+    # Explicit requests directed at the user take precedence over a success
+    # marker. Technical terms like "input validation" are not decisions.
+    if blocker := re.search(
+        r"(?im)\b(?:I (?:cannot|can't|can’t|could not|couldn't|couldn’t|am unable to) "
+        r"(?:proceed|continue|complete|finish|do this)|"
+        r"(?:I|we) (?:need|require) (?:(?:your|a|an) )?(?:decision|confirmation|approval|permission|authorization)\b|"
+        r"(?:I|we) (?:need|require) (?:your input\b|input(?=\s*(?:[.!?,:]|$|from you\b|before\b|to proceed\b)))|"
+        r"(?:(?:I|we) (?:need|require) you to|please|you (?:must|need to)) "
+        r"(?:grant (?:(?:me|us) )?(?:permission|access|approval|authorization)|approve|authorize|allow|confirm|provide|choose|select|specify|clarify)\b|"
+        r"(?:I am|I'm|I’m) blocked\b)|^blocked\s*:"
+        r"|"
+        r"(?:(?<=^)|(?<=[.!?]))[ \t]*(?:your |explicit |user )?"
+        r"(?:approval|permission|confirmation|authorization|input|a decision)\s+"
+        r"(?:(?:is|will be)\s+)?(?:still\s+)?(?:required|needed|pending)\b"
+        r"|\b(?:awaiting|waiting for) (?:your )?(?:approval|permission|confirmation)\b",
+        plain,
+    ):
+        return "needs_input", plain[blocker.start() :].strip()[:500], prose
+    return status, note, prose
+
+
+def latest_execution_decision(replies):
+    """Keep a summary verdict through follow-ups that give no status."""
+    for reply in reversed(replies):
+        status, note, _ = execution_decision(reply)
+        if status:
+            return status, note
     return "", ""
 
 

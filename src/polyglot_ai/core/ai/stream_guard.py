@@ -233,11 +233,7 @@ def guarded(stream_chat=None, *, whole_calls: bool = False):
                 yield failure
                 return
             logger.warning("%s: the reply broke off, asking once more", self.display_name)
-            yield StreamChunk(progress="The reply broke off. Asking again...")
-            if seen.said:
-                yield self._emit_text_delta(
-                    "\n\n*The reply broke off here, so the model was asked again.*\n\n"
-                )
+            yield StreamChunk(progress="The reply broke off. Asking again...", restart_reply=True)
 
     stream.task_recovery = True
     return stream

@@ -6,7 +6,7 @@ import pytest
 @pytest.mark.asyncio
 async def test_schema_created(db):
     row = await db.fetchone("SELECT MAX(version) as v FROM schema_version")
-    assert row["v"] == 30
+    assert row["v"] == 37
 
 
 @pytest.mark.asyncio
@@ -300,6 +300,7 @@ async def test_pending_publication_matches_verified_source_and_recovers_replaced
         request_provider=provider,
         snapshot_sha=head,
         setup_check="checked",
+        setup_scan=published.SETUP_SCAN,
     )
     published.record_check(record, head, "setup", "failed")
     await db.set_review_loop(origin, json.dumps(dict(project_key="project", shipped=record)))
@@ -339,6 +340,13 @@ async def test_pending_publication_matches_verified_source_and_recovers_replaced
         (16, 26),
         (17, 27),
         (18, 28),
+        (19, 31),
+        (20, 32),
+        (21, 33),
+        (22, 34),
+        (23, 35),
+        (24, 36),
+        (25, 37),
     ],
 )
 async def test_setup_scan_upgrade_reindexes_old_success_before_chat_reopens(db, scan, upgrade):
@@ -348,7 +356,12 @@ async def test_setup_scan_upgrade_reindexes_old_success_before_chat_reopens(db, 
     url = "https://github.com/me/app/pull/24"
     conv = await db.create_conversation("review", "model")
     record = dict(
-        commit="aaa", snapshot_sha="aaa", excluded=1, setup_check="checked", setup_scan=scan, pr=url
+        commit="aaa",
+        snapshot_sha="aaa",
+        excluded=int(scan < 19),
+        setup_check="checked",
+        setup_scan=scan,
+        pr=url,
     )
     await db.execute(
         "INSERT INTO review_loops(conversation_id,state) VALUES (?,?)",

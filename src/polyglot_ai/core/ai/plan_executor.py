@@ -9,6 +9,8 @@ import logging
 import re
 from typing import Any, Callable
 
+from polyglot_ai.core.ai import plan_verification
+from polyglot_ai.core.ai.models import ToolCall
 from polyglot_ai.core.ai.plan_models import Plan, PlanStatus, PlanStep, PlanStepStatus
 from polyglot_ai.core.ai.task_run import TaskLimit, TaskRun
 from polyglot_ai.core.ai.tool_streaming import ToolCallAccumulator
@@ -23,54 +25,105 @@ EVT_PLAN_STEP_FAILED = "plan:step_failed"
 EVT_PLAN_DONE = "plan:done"
 
 
-def _step_outcome(text: str, *, has_calls: bool) -> PlanStepStatus:
-    """Honor the shared status protocol, with a fallback for plain replies."""
-    from polyglot_ai.core.review.loop import parse_builder_completion
+def _requested_choice(prose: str) -> bool:
+    """A choice can be followed by inline options or instructions."""
+    if not re.search(r"[?？]", prose):
+        return False
+    offer = re.search(
+        r"(?i)(?:[.!]\s+|\n)(?:want me to|would you like me to)\b[^?？]*[?？]$", prose
+    )
+    if not offer:
+        return True
+    before = prose[: offer.start()]
+    return bool(
+        re.search(r"(?i)[?？]|\b(?:missing|not|unavailable|failed|blocked)\b", before)
+        or not re.search(
+            r"(?i)\b(?:pass(?:ed)?|succeeded|successfully|completed?|done|finished|verified)\b"
+            r"[^.!?？]*$",
+            before,
+        )
+    )
 
-    # Ignore quoted examples and code. An optional offer after delivering
-    # the result isn't a prerequisite for the next step.
-    prose = re.sub(r"```.*?```", "", text, flags=re.S)
-    prose = "\n".join(line for line in prose.splitlines() if not line.lstrip().startswith(">"))
-    status, _ = parse_builder_completion(prose)
+
+def _check_fallback(operation: str, followup: str, retries) -> bool:
+    """A retry of a test can explain a local test failure, never a different task."""
+    original = operation.strip(" ,")
+    operation = original.casefold()
+    if operation == "validate locally":
+        return bool(
+            re.fullmatch(
+                r"(?i)[,\s]*all checks passed(?: in the container| in docker)?[.!]?", followup
+            )
+        )
+    if not re.search(
+        r"\b(?:pytest|phpunit|pest|tests?|testing|suite|specs?|jest|vitest)\b", operation
+    ):
+        return False
+    if re.search(r"\b(?:migrat\w*|deploy\w*|build|lint|install|schema)\b", operation):
+        return False
+
+    # Arbitrary project scopes (billing, search, etc.) must not
+    # disappear behind a generic "tests passed" statement.
+    def scopes(value):
+        words = re.findall(r"[a-z][\w.-]*", value.casefold().replace(".", " "))
+        return set(words) - set(
+            "run rerun validate the a all tests test checks testing specs spec for of in on locally "
+            "local host docker container passed pass succeeded ran successfully failed failures "
+            "errors pytest phpunit pest jest vitest playwright npm".split()
+        )
+
+    if retries is not None:
+        if not plan_verification.matches_retry(original, retries, scopes(operation)):
+            return False
+    elif scopes(operation) != scopes(followup):
+        return False
+    # An explicit change of runner or component isn't a retry of the
+    # same check. A location change (host to container) is normal.
+    for labels in (
+        r"pytest|phpunit|pest|jest|vitest|playwright|npm",
+        r"frontend|backend",
+        r"unit|integration|e2e",
+    ):
+        pattern = rf"\b(?:{labels})\b"
+        expected = set(re.findall(pattern, operation))
+        reported = set(re.findall(pattern, followup.casefold()))
+        if expected and reported and expected != reported:
+            return False
+    if retries and re.match(
+        r"(?i)[,\s]*I(?:'ll|’ll| will| am going to)\s+(?:use|retry|try|run|rerun|switch)\b",
+        followup,
+    ):
+        return True
+    return bool(
+        re.search(
+            r"(?i)\b(?:all (?:tests|checks) pass(?:ed)?|(?:tests|checks) passed|"
+            r"[1-9]\d* passed|(?:pytest|phpunit|jest|vitest) (?:passed|succeeded|ran successfully))\b",
+            followup,
+        )
+        and not re.search(
+            r"(?i)\b(?:no tests|no checks|failed|failures?|errors?|failing|never|not|0 passed)\b",
+            re.sub(r"(?i)\b0 (?:failed|failures?|errors?)\b", "", followup),
+        )
+    )
+
+
+def _step_outcome(text: str, *, has_calls: bool, test_retry=None) -> PlanStepStatus:
+    """Honor the shared status protocol, with a fallback for plain replies."""
+    from polyglot_ai.core.review.loop import decision_prose, execution_decision
+
+    status, _, prose = execution_decision(text)
     if status in ("needs_input", "blocked"):
         return PlanStepStatus.NEEDS_INPUT
     if status in ("partial", "verification_failed"):
         return PlanStepStatus.FAILED
-    if status == "completed":
-        return PlanStepStatus.COMPLETED
 
-    prose = prose.strip().rstrip("*_")
-    # Never let an optional offer or a successful check erase a separate
-    # request for permission or a prerequisite.
-    if re.search(
-        r"(?im)\b(?:I (?:cannot|can't|can’t|could not|couldn't|couldn’t|am unable to) "
-        r"(?:proceed|continue|complete|finish|do this)|"
-        r"I (?:need|require) (?:your|a) (?:input|decision|confirmation|approval|permission)|"
-        r"(?:please|you (?:must|need to)) (?:confirm|provide|choose|specify|clarify)\b|"
-        r"(?:I am|I'm|I’m) blocked\b)|^blocked\s*:",
-        prose,
-    ):
+    # Literal examples and URL query strings are not questions.
+    questions = re.sub(r"https?://\S+", "", decision_prose(prose))
+    optional = status == "completed" and re.fullmatch(
+        r"(?i)(?:would you like|do you want) (?:a summary|me to (?:explain|summarize))\?", questions
+    )
+    if not optional and _requested_choice(questions):
         return PlanStepStatus.NEEDS_INPUT
-
-    # A question can introduce a list of choices. Treat a final offer as
-    # optional only if the preceding sentence actually reports success.
-    if re.search(r"[?？][*_]*[ \t]*(?:\n|$)", prose):
-        offer = re.search(
-            r"(?i)(?:[.!]\s+|\n)(?:want me to|would you like me to)\b[^?？]*[?？]$",
-            prose,
-        )
-        if (
-            not offer
-            or not re.search(
-                r"(?i)\b(?:pass(?:ed)?|succeeded|successfully|completed?|done|finished|verified)\b"
-                r"[^.!?？]*$",
-                prose[: offer.start()],
-            )
-            or re.search(
-                r"(?i)[?？]|\b(?:missing|not|unavailable|failed|blocked)\b", prose[: offer.start()]
-            )
-        ):
-            return PlanStepStatus.NEEDS_INPUT
 
     # A failed local check may already have succeeded elsewhere, or the
     # model may be requesting a tool to try that fallback now.
@@ -84,16 +137,10 @@ def _step_outcome(text: str, *, has_calls: bool) -> PlanStepStatus:
         )
         if not recovery:
             return PlanStepStatus.NEEDS_INPUT
-        followup = prose[failure.end() + recovery.end() :]
-        if has_calls and re.match(r"(?i)[,\s]*I(?:'ll|’ll| will| am going to)\b", followup):
-            continue
-        if not re.search(
-            r"(?i)\b(?:all (?:tests|checks) pass(?:ed)?|(?:tests|checks) passed|"
-            r"succeeded|ran successfully|[1-9]\d* passed)\b",
-            followup,
-        ) or re.search(
-            r"(?i)\b(?:no tests|no checks|failed|failing|never|not|0 passed)\b", followup
-        ):
+        tail = prose[failure.end() :]
+        operation = failure.group().split()[-1] + tail[: recovery.start()]
+        followup = tail[recovery.end() :]
+        if not _check_fallback(operation, followup, test_retry):
             return PlanStepStatus.NEEDS_INPUT
     if not text.strip() and not has_calls:
         return PlanStepStatus.FAILED
@@ -116,7 +163,9 @@ class PlanExecutor:
         system_prompt: str = "",
         is_current: Callable[[], bool] | None = None,
         should_pause: Callable[[], bool] | None = None,
+        project_root=None,
     ) -> None:
+        self._project_root = project_root or getattr(tool_registry, "project_root", None)
         self._is_current = is_current
         self._should_pause = should_pause
         self._provider = provider
@@ -258,15 +307,22 @@ class PlanExecutor:
         task_run: TaskRun | None,
     ) -> PlanStepStatus:
         """Execute a single plan step with tool calling loop."""
+        from polyglot_ai.core.review.loop import PERMISSION_INSTRUCTION, permission_question
+
         # Keep the scope in the budgeted system prefix even after compaction.
         # Titles are model output, so supply them as data in the user turn.
         skipped = {
             str(s.index + 1): s.title for s in plan.steps if s.status == PlanStepStatus.SKIPPED
         }
-        system = (self._system_prompt or "") + (
-            "\nIf a decision or missing prerequisite prevents completing this step, "
-            "stop without calling tools and end with STATUS: needs_input followed by "
-            "the specific question. Only report STATUS: completed when the step is done."
+        system = (
+            (self._system_prompt or "")
+            + (
+                "\nIf a decision or missing prerequisite prevents completing this step, "
+                "stop without calling tools and end with STATUS: needs_input followed by "
+                "the specific question. If you need permission, use STATUS: needs_input and "
+                "wait for the answer. Only report STATUS: completed when the step is done."
+            )
+            + PERMISSION_INSTRUCTION
         )
         if skipped:
             system += (
@@ -286,6 +342,12 @@ class PlanExecutor:
             )
         if step.result and step.result.startswith("Interrupted."):
             step_prompt += "This step was interrupted. Inspect existing changes before repeating any operation.\n"
+        if step.verification:
+            step_prompt += f"Required project-root check: {step.verification}\n"
+            if step.verification_mode == "equivalent":
+                step_prompt += "Equivalent local pytest launchers and verbosity flags are allowed for the same targets.\n"
+        if problem := plan_verification.outstanding(step):
+            step_prompt += problem + " Use tools to verify before reporting completion.\n"
         if step.files_affected:
             step_prompt += f"Files: {', '.join(step.files_affected)}\n"
 
@@ -340,6 +402,11 @@ class PlanExecutor:
             async with aclosing(stream) if task_run else nullcontext():
                 async for chunk in stream:
                     self._check_execution(plan)
+                    if getattr(chunk, "restart_reply", False):
+                        full_content = failure = ""
+                        tool_acc = ToolCallAccumulator()
+                        finish_reason = None
+                        continue
                     if chunk.delta_content:
                         full_content += chunk.delta_content
                         if on_stream:
@@ -384,13 +451,16 @@ class PlanExecutor:
                     "Resume the original step or request a revised plan in chat."
                 )
 
-            outcome = _step_outcome(full_content, has_calls=bool(tool_calls))
+            retry = None
+            if full_content.strip() and tool_calls:
+                retry = plan_verification.retry_commands(tool_calls, self._project_root)
+            outcome = _step_outcome(full_content, has_calls=bool(tool_calls), test_retry=retry)
             if outcome == PlanStepStatus.FAILED:
                 raise RuntimeError(full_content.strip() or "The AI returned no step result.")
             if outcome == PlanStepStatus.NEEDS_INPUT:
                 # Drop any proposed calls in this turn. The answer supplies
                 # context only and cannot authorize a pending operation.
-                step.ask(full_content.strip())
+                step.ask(permission_question(full_content) or full_content.strip())
                 self._messages.append({"role": "assistant", "content": step.result})
                 return outcome
 
@@ -402,6 +472,10 @@ class PlanExecutor:
             if not tool_calls or finish_reason not in ("tool_calls", "tool_use"):
                 self._messages[prompt_index]["content"] = step_prompt
                 self._messages.append({"role": "assistant", "content": full_content})
+                await plan_verification.refresh(step, self._project_root)
+                self._check_execution(plan)
+                if problem := plan_verification.outstanding(step):
+                    raise RuntimeError(problem)
                 step.result = full_content
                 return PlanStepStatus.COMPLETED
 
@@ -446,6 +520,8 @@ class PlanExecutor:
 
                 # Execute tool — ToolRegistry.execute() expects a JSON string
                 args_str = json.dumps(args)
+                executed = ToolCall(tool_call_id, tool_name, args_str)
+                before = await plan_verification.before_check(executed, self._project_root)
                 if self._tools:
                     self._check_execution(plan)
                     if task_run:
@@ -471,6 +547,10 @@ class PlanExecutor:
                         "tool_call_id": tool_call_id,
                     }
                 )
+                record = plan_verification.observe(
+                    step, executed, result, self._project_root, before
+                )
+                await plan_verification.finish_check(step, self._project_root, before, record)
                 self._check_execution(plan)
         else:
             raise RuntimeError("Plan step reached the tool round limit before completing.")

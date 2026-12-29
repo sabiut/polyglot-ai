@@ -626,6 +626,15 @@ class ChatMessage(QWidget):
         self._update_bubble_max_width()
         self._resize_content()
 
+    def restart_reply(self) -> None:
+        """Clear an interrupted attempt before displaying its replacement."""
+        self.set_final_content("")
+        self._reasoning_buffer = ""
+        if self._reasoning_view:
+            self._reasoning_view.clear()
+            self._reasoning_toggle.setChecked(False)
+            self._reasoning_toggle.hide()
+
     def append_content(self, text: str) -> None:
         """Buffer streaming chunks and render at most every 80 ms.
 
@@ -656,6 +665,7 @@ class ChatMessage(QWidget):
             return
         if self._reasoning_view is None:
             self._build_reasoning_ui()
+        self._reasoning_toggle.show()
         self._reasoning_buffer += text
         self._reasoning_view.setPlainText(self._reasoning_buffer)
         # Grow the panel to fit, capped so a long chain-of-thought scrolls

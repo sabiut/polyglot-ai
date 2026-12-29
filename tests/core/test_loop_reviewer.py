@@ -887,3 +887,20 @@ async def test_ordinary_duplicate_retry_accepts_valid_final_object_after_prose()
     result = await _review(provider)
     assert len(provider.requests) == 2
     assert result.reply.findings[0]["title"] == "No limit"
+
+
+@pytest.mark.asyncio
+async def test_reviewer_uses_only_the_replacement_attempt():
+    from polyglot_ai.core.review.loop_reviewer import _one_reply
+
+    provider = _Reviewer(
+        [
+            [
+                StreamChunk(delta_content='{"verdict": "reject"}', usage={"prompt_tokens": 35}),
+                StreamChunk(restart_reply=True),
+                StreamChunk(delta_content=VERDICT, finish_reason="stop"),
+            ]
+        ]
+    )
+    text, calls, usage = await _one_reply(provider, "model", "", [], [], 256)
+    assert text == VERDICT and not calls and not usage

@@ -322,6 +322,8 @@ def failed_test_summary(output: str) -> bool:
 
 def ran_nothing(output: str) -> bool:
     """Explicit empty-suite summaries, without guessing from a quiet successful run."""
+    from polyglot_ai.core.ai.test_results import pytest_empty
+
     text = plain_output(output)
     # One empty package or module among others that ran tests is normal.
     if re.search(
@@ -332,7 +334,7 @@ def ran_nothing(output: str) -> bool:
         re.I | re.M,
     ):
         return False
-    return bool(
+    return pytest_empty(text) or bool(
         re.search(
             r"\b(?:no tests? (?:(?:were )?(?:ran|found|collected|executed)|to run)|no test files found|0 passed|"
             r"(?:ran|found|running|executed) 0 tests?|collected 0 items?|0 tests? (?:ran|found|executed)|"

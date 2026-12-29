@@ -473,7 +473,9 @@ with their conversation. Provider libraries may also handle transport retries.
 
 Automatic recovery covers temporary connection errors, timeouts and
 overloaded providers. The existing stream guard can discard an unfinished
-tool request and ask again without executing it. The interrupted attempt
+tool request and ask again without executing it. Only the replacement reply can supply the step result, tool calls or review verdict.
+The app discards text from the interrupted attempt, including any earlier
+completion marker. The interrupted attempt
 counts toward the input limit, even if the provider only started composing
 a tool call. If usage is missing, the app estimates the request size.
 The review report counts each attempt separately, even when a retry
@@ -1274,10 +1276,14 @@ Click **Loop** beside **Agent** to save defaults. Enable **Use the review loop f
 - **Require functional verification** is off by default. Turn it on to require all planned steps and passing checks on the final files, even when the ordinary check option is off. Missing steps trigger a verification pass before the first review. If steps remain outstanding after a retry, the loop pauses for your reply. **Approve anyway** is unavailable in this mode.
 - **Approve only when the project's checks pass** is on by default. At least one recognized check must pass on the reviewed files. If a test runs and fails, rerun that exact command in the same working directory.
   - A broader check can replace an earlier pass or a failed lint check when it covers every previous target. For example, `pytest` can replace an earlier successful `pytest tests/test_upload.py` after an edit. A passing `ruff check .` can clear a failed `ruff check backend/`, but checking only `frontend/` cannot.
-  - The loop compares command arguments, not actual test discovery. For filters and unfamiliar syntax, rerun the original command. Options that don't change the result, such as `-q`, `-p no:cacheprovider` and `docker compose exec -T`, are ignored, and `manage.py test` covers `manage.py test tasks`. If a tool isn't installed, so the check never ran, any later passing check of the same kind in the project replaces it, such as the tests in a container when pytest couldn't start. The same applies when the sandbox reports that it prevented the command from starting. Only the runner can confirm that a process never started. If Python starts and reports a missing module, rerun that check after fixing the environment. Older saved checks with only a printed startup diagnostic also require a retry. A command you decline yourself stays outstanding.
+  - When a test runner cannot start, an automatic container retry must cover every requested target. For example, `docker compose exec search pytest tests` cannot replace `pytest tests/billing`. The same rule applies when resuming a saved run.
+  - For a missing host runner in `backend/`, the loop accepts a matching Compose service launched from the project root or `backend/`. Running `docker compose exec frontend pytest` from `backend/` leaves the backend check outstanding. The same location rules apply after reopening the review.
+  - The loop compares command arguments, not actual test discovery. For filters and unfamiliar syntax, rerun the original command. Options that don't change the result, such as `-q`, `-p no:cacheprovider` and `docker compose exec -T`, are ignored, and `manage.py test` covers `manage.py test tasks`. If a test runner is missing or the sandbox prevents startup, a retry must cover the same tests. For example, if `pytest tests/billing` cannot start, `docker compose exec backend pytest tests/billing` can replace it. An unrelated frontend suite, a different runner or a generic `make test` cannot prove that coverage. Other kinds of checks retain their same-kind startup fallback. Only the runner can confirm that a process never started. If Python starts and reports a missing module, rerun that check after fixing the environment. Older saved checks with only a printed startup diagnostic also require a retry. A command you decline yourself stays outstanding.
   - Checks can use `env` or `/usr/bin/env`, including `-i` and `-u HOME`. The normal approval rules apply. Options that hide the command, override the working directory or steer test selection do not earn check credit. Report labels hide environment values apart from simple CI switches. Long prefixes appear as `env …`. The full command still determines which check was run.
   - When you reopen an older loop paused by the `env … docker compose exec` restriction, Polyglot AI checks the original command, its saved fingerprint and the historical refusal. If a later check already satisfied the requirement, click **Confirm reviewed files** to compare the current project with the reviewed snapshot. This requires no waiver. Changed files need another review. If the original evidence is unavailable, the check remains outstanding.
   - Container checks are tied to the Compose project, configuration files, service, working directory and build targets. A failed default `docker compose config` can be retried with `--env-file .env.example`, under any project name. Checks using different explicit environment files remain separate.
+  - A missing or blocked Compose test can be replaced by a passing test in the same project and service. Changing an explicit `COMPOSE_PROJECT_NAME` or `COMPOSE_FILE` in the command keeps those runs separate, even after reopening a review. Keep the same selectors when switching from `exec` to `run`.
+  - For example, if `env COMPOSE_FILE=ci.yml docker compose exec backend pytest tests/unit` cannot start, a passing `env COMPOSE_FILE=ci.yml docker compose run --rm backend pytest` covers it when the app can verify the runner in `ci.yml`. A test that actually ran and failed still needs an exact rerun.
   - Container checks count, including `docker compose exec -T backend pytest`, `docker compose run --rm backend python manage.py test`, `docker compose config --format json` and `docker compose build`. The loop also recognizes Django's `manage.py check` and known tools launched with `npx`.
   - Other linters count too, such as `shellcheck`, `yamllint`, `helm lint` and `terraform validate`, and so do your project's own scripts when the name says only that they check: `ci/lint.sh` or `scripts/run-tests.sh`, but not `ci/test-and-deploy.sh`. Agent mode still asks before running these.
   - A check that passes but changes project files has to run again until it changes nothing. Files your `.gitignore` lists don't matter, even in a folder without Git.
@@ -1767,6 +1773,47 @@ For example, **Patch coverage · 78/80 complete · 1 partial · 1 omitted** mean
 
 Three commands run seven times appear as three checks and seven recorded attempts. Repeated passes distinguish final files from earlier versions when snapshot information is available. A failure followed by a pass stays visible. Copying the report includes the latest saved delivery state and the time of the last recorded CI result when available.
 
+Commit inspection checks for missing environment templates even when
+**Excluded files** is empty. It checks the committed snapshot, so having
+a local `.env.example` does not resolve a missing file. A script that
+reads that template can block publication until a corrected commit
+includes it or removes the dependency. Check the file for secrets before
+including it. Opening the original review refreshes older inspections.
+
+For newly discovered dependencies the scanner looks for literal input
+paths in setup commands, configuration and common file reads. In Python
+it can follow a literal assigned in one statement and read later in the
+same file, such as `template = Path(".env.example")` followed by
+`template.read_text()`. For a script in `scripts/setup.py`,
+`Path(__file__).with_name(".env.example")` and
+`Path(__file__).parent / ".env.example"` both refer to
+`scripts/.env.example`. A file with the same name in the repository
+root cannot satisfy that read. In the same script,
+`Path(__file__).resolve().parents[1] / ".env.example"` refers to
+the repository root. The scanner follows constant nonnegative parent
+indices up to 63 and literal directory changes such as `os.chdir("config")`.
+Calling `os.chdir(Path(__file__).parent)` or
+`os.chdir(os.path.dirname(__file__))` resets the working directory
+to the script folder, even after a previous directory change. A later
+`open(".env.example")` then requires `scripts/.env.example`.
+A relative path converted with `Path.resolve()`, `Path.absolute()` or
+`os.path.abspath()` keeps the directory in effect at the time of conversion.
+For example, after changing to `scripts/`, a saved
+`Path(".env.example").resolve()` still points to `scripts/.env.example`
+after changing to `config/`. The scanner treats `Path.cwd()`, `Path(os.getcwd())`,
+`Path().resolve()`, `Path("").resolve()` and `Path(".").resolve()` as
+the same directory at the time of evaluation. It follows imported aliases
+such as `from os import getcwd as here`. Plain `Path()` and `Path("")`
+stay relative until used. This is a static check of project paths.
+It uses the resolved path for each expression and checks unresolved
+expressions separately, even when both appear on one line.
+It inspects the commit without running the script. Writing a template, mentioning it
+in a test fixture or storing its name in a constant does not by itself
+establish a dependency. The scanner still checks known exclusions conservatively.
+Computed paths, indirect reads and unknown working directories can
+require manual verification. Run the project's setup in a clean checkout
+before relying on it.
+
 After a commit, **Reviewed changes** lists the original review scope. The local commit line counts included paths. **Excluded files** names each omission and explains why it was withheld. An approved local review can still have a blocked merge. For example, `scripts/create_env.py` may read an untracked `.env.example` on your computer. A teammate cloning the branch will not get that file. The preview checks common scripts and configuration files for literal paths to excluded templates, including paths relative to the project or script folder. Examples include a `package.json` setup script, a quoted Compose path such as `"my app/.env.example"`, and `Path("backend") / ".env.example"`. The app checks again against the actual commit. A missing template referenced by code blocks merging, even if the reference is optional. A mention found only in documentation or a comment, including a trailing comment, gives an advisory. Quoted folder names keep their spaces. JSON, JSONC and YAML are parsed locally. The scanner distinguishes script commands, including Composer script arrays, from paths in ordinary settings. It reads Compose inline lists and mappings, Windows paths in PowerShell and batch scripts regardless of extension case, and code after a JavaScript block comment. It also reads a shell string such as `sh -c "cp api/.env.example .env"`, JSON keys ending in `Command` such as `postCreateCommand`, and calls such as `execSync` and `os.popen`. It checks local Dockerfile `COPY` and `ADD` sources, including JSON arrays, plus `RUN`, `CMD`, `ENTRYPOINT` and Makefile recipes. The scanner checks local Docker bind mount sources. It follows heredoc scripts piped to a shell or sent directly to one, including `bash -euo pipefail <<EOF` and `sudo -u app bash <<EOF`, and skips ordinary heredoc text. The scanner checks whether a launcher passes input to the command. For example, `docker exec -i web sh` reads a heredoc as a script. The scanner reads an inline Dockerfile passed to `docker build -f - .` and checks local sources such as `COPY api/.env.example /app/.env`. It also checks inline Compose files and Kubernetes manifests supplied with `-f -`. Ordinary data such as input to `docker login --password-stdin` is skipped. Removing `-i` stops Docker from forwarding it. Compose forwards input by default, even with `-T`, unless interactive input is disabled or the command is detached. Container names and ordinary arguments such as `echo bash` do not select the shell. The scanner also follows simple nested invocations such as `su app -c 'bash -s'`. An unquoted heredoc can still run command substitutions, so the scanner checks those too. It respects continued Makefile comments, inline shell recipes, and Dockerfile escape directives. After `cd api`, commands and heredocs that read `.env.example` use `api/.env.example`. Python subprocesses inherit `os.chdir` unless they set their own `cwd`. A relative symbolic-link target starts in the folder containing the link. A GitHub Actions step can override its job or workflow directory. GitLab setup commands carry into the job script. Docker stages inherit `WORKDIR` from a named parent. If the folder is unknown, the scanner checks the literal path after variable prefixes such as `${ROOT}/${SERVICE}/`. Files with the same trailing path can then require inspection. In a Dockerfile, the scanner follows continued instructions and reads multiple heredocs in order. A standalone `RUN <<EOF` normally runs a script. When a command receives the block, the scanner checks how it uses that input. For example, `RUN <<EOF cat > /notes` writes text. The scanner still checks local `COPY` and `ADD` sources alongside inline files. Quoted text such as `echo '<<EOF'` does not open a block. The scanner recognizes punctuation and partly quoted delimiters, checks literal Python and Node.js file references, and resolves local sources from the Docker build context. In Python heredocs, the scanner follows imports, callable aliases, assignment expressions and starred unpacking. It tracks changes to command lists, allows loops to run zero times and applies `finally` before passing an exception to an outer handler. It keeps each path with its access mode across branches and exception handlers, follows bound path methods, and recognizes files read through `fileinput`. For example, a branch that writes a template can coexist with a branch that reads a different file. In a simple `cp` or `mv` argument list, the scanner checks a known source even when the destination is dynamic. It also recognizes the destination when the source is dynamic. For example, `shutil.copy('api/.env.example', '.env')` requires the source template. Creating the template with `open('api/.env.example', 'w')` does not require it beforehand. Printing a path is harmless, while printing the contents of a file still reads it. The scanner keeps multiline calls together when it encounters shell variables or older Python syntax. If a template read depends on an unknown directory, the scanner cannot recover the block structure, or inspection exceeds 64 distinct states at a join or 65,536 work steps, the result is **Inspection incomplete**. An `ONBUILD` reference appears as a downstream advisory unless a later stage in the same Dockerfile inherits that stage. In that case a missing input blocks publication. If the scanner cannot tell whether a pipeline runs a heredoc as a script, it reports **Inspection incomplete**. Check the input redirects and filters locally. Make the shell invocation explicit or include the validated template, then retry verification. The report omits command contents. A multiline arithmetic expression can include a bit shift. A shift such as `$((1 << 20))` is not read as a heredoc. Makefile assignments are read with or without spaces, as in `ENV_FILE:=api/.env.example`. Comments after shell operators such as `;` give advisories in scripts. Nested PowerShell and batch commands support Windows paths such as `api\.env.example` in a command. In a shell, `#` starts a comment only at the start of a word, so a line containing `$#` still counts. If a stray quote prevents parsing a whole `run` block, the scanner checks its lines individually. For example, the scanner treats `["cp", "my app/.env.example", ".env"]` as three arguments in a Dev Container command. It reads each Composer script entry as a separate command. It accepts comments and trailing commas in `.json` and `.jsonc` files and keeps punctuation inside strings. If a matching configuration file cannot be parsed, exceeds 2 MiB or nests more than 12 shell commands, inspection stays incomplete. Reopen the original review to refresh an older inspection of excluded files. Dynamically computed paths can escape this check.
 
 An older report with exclusions stays blocked while its inspection is missing or outdated. Reopen the original loop with the original commit available locally. If inspection fails, restore the commit locally and reopen the report.
@@ -1792,7 +1839,7 @@ A clean-copy check is optional. Once you start one, an outstanding result blocks
 1. Choose **Verify local commit…** after committing or **Verify published commit…** after pushing. Check the commit ID in the dialog against the revision you want to test.
 2. Type one setup or test command you trust, such as `python3 scripts/create_env.py`, then select **Run command**. Project code runs with your account, environment and network access. It can modify external files and services. Use a disposable environment for unfamiliar code. Never enter credentials.
 3. Check **Clean-copy verification** and **Latest attempt** in the report. The app reads the saved commit from the local Git object database and creates a temporary copy of its tracked project files. Local edits, untracked files, Git metadata and dependencies installed only in the working directory are absent. The command has 120 seconds. The copy is deleted afterwards. Symlinks, submodules, projects over 20,000 files and projects larger than 128 MiB are unsupported.
-4. A successful exit verifies that command only. The report keeps local functional verification, clean-copy results and remote CI separate. The report counts distinct commands and shows the latest attempt separately. Failed and incomplete commands remain outstanding separately. A command that never starts leaves no record: one the command runner refuses (for example `&&`, `;`, `|`, `>` or `python -c`), a program that can't be found, or a project that can't be copied. An unsuccessful start leaves earlier results intact. If commit inspection fails, publication stays blocked until inspection succeeds. The check you entered does not become an outstanding command. The app explains why and you can enter another command. A program that starts and exits with an error has failed, even if it prints a startup error. An explicit zero-test summary leaves verification incomplete even when the program exits successfully. Quiet successful checks still count. If setup fails and lint passes, setup remains outstanding. Run the same setup command successfully in the original loop or fix the project and verify the new commit. The report stores outcomes and command fingerprints. Command output and the command text stay out of the saved report.
+4. A successful exit verifies that command only. The report keeps local functional verification, clean-copy results and remote CI separate. The report counts distinct commands and shows the latest attempt separately. Failed and incomplete commands remain outstanding separately. A command that never starts leaves no record: one the command runner refuses (for example `&&`, `;`, `|`, `>` or `python -c`), a program that can't be found, or a project that can't be copied. An unsuccessful start leaves earlier results intact. If commit inspection fails, publication stays blocked until inspection succeeds. The check you entered does not become an outstanding command. The app explains why and you can enter another command. A program that starts and exits with an error has failed, even if it prints a startup error. A pytest failure summary such as `1 failed in 0.08s` fails verification even if a wrapper exits successfully. An explicit zero-test summary leaves verification incomplete even when the program exits successfully. Quiet successful checks still count. If setup fails and lint passes, setup remains outstanding. Run the same setup command successfully in the original loop or fix the project and verify the new commit. The report stores outcomes and command fingerprints. Command output and the command text stay out of the saved report.
 5. For an older failure saved without a command fingerprint, choose **Revalidate earlier failure…** in the original conversation. Enter a trusted command that verifies the missing check. Only an explicit successful revalidation resolves that unknown failure. Known failures still need their own matching retries.
 
 While verification runs, the app prevents reloading or switching conversations. The result belongs to the original conversation and commit. The report, repository policy preview and available publication actions update when verification finishes. If verification changes while a confirmation is open, review the updated evidence and confirm again.
@@ -1800,6 +1847,8 @@ While verification runs, the app prevents reloading or switching conversations. 
 Missing setup inputs, incomplete commit inspections and failed clean-copy checks block merge and auto-merge for that request and commit across conversations and restarts. A full PR or MR review also checks for these blockers. A separate conversation cannot clear the original failure by saving a successful review.
 
 **If you opened the request on the host**, review it using its link. For a supported push recorded before the request existed, the app matches the provider, destination, source repository, branch and exact commit. Two forks can share a commit without sharing a blocker. If a matching source cannot be verified, refresh the status after restoring access.
+
+**Older commit inspections.** Reopening an approved loop with an outdated setup scan starts a fresh inspection of the saved commit, including commits without excluded files. Publication stays pending until the app verifies the revision and setup inputs. Reinspection does not run project commands or clear earlier test failures.
 
 **If you deleted the original conversation or replaced its loop**, open the same project and review the same request revision. Choose **Resolve verification blockers…** and enter the original trusted command. The app checks its fingerprint before running it on a clean copy. Repeat for each outstanding command. This requires the original project, local commit and saved check fingerprints. If the original command cannot run, publish a corrected revision and review it. Older records without recoverable fingerprints may also require a new revision.
 
@@ -1986,11 +2035,262 @@ only that question. The first choice still applies. Answers are not
 saved as part of a plan checkpoint for a later session.
 
 The app asks the model to mark required questions with
-`STATUS: needs_input`. For replies without a status, it also looks for
-questions followed by choices and requests for a missing prerequisite.
-An optional offer after a successful check can proceed without an
-answer. If local tests failed to start but the model reports that they
-passed in Docker, the earlier problem alone won't pause the plan.
+`STATUS: needs_input`. A request for permission or a required choice
+still pauses the step if the reply also says `STATUS: completed`.
+For permission beyond the usual approval card, the model can include a
+standalone line such as
+`DECISION: {"permission_required":true,"question":"May I use staging?"}`.
+The app pauses for that question even when the reply also claims success.
+The label can use mixed case or Markdown emphasis, such as `**Decision:**`.
+A standalone label can also follow a Markdown bullet, heading or ordered
+list marker such as `1. **Decision:**` or `2) Decision:`. The JSON object
+belongs on that same line. Block quotes and triple-backtick examples
+do not control execution. An unreadable
+decision, a duplicate JSON key or a question paired with a false permission
+flag also pauses execution.
+A false flag cannot grant permission or override another blocker.
+Ordinary tool approval cards still apply.
+
+Plan mode, Agent mode and the review loop check for outstanding decisions
+before dispatching tools. Both “Approval is required before I can proceed”
+and “I need you to approve this before I can continue” pause a plan.
+A technical statement such as “I need input validation here” can proceed.
+The app drops tool calls from that reply. After your answer it assesses
+the next reply separately. An optional offer to summarize
+finished work can proceed without an answer. A report about passing
+search tests cannot resolve a blocker about billing tests.
+
+The app tracks three decisions separately.
+
+- **Delivery** records whether a complete reply arrived for your answer. A broken stream can be retried without accepting its partial tool calls or status.
+- **Completion** determines whether the current step can advance or needs another decision.
+- **Verification** uses results from tools the app ran in this step. A model's claim or a pasted transcript cannot satisfy a required check.
+
+### Required checks in a plan
+
+A step can declare one project-root command in `verification`. The Plan
+card shows the command and matching rule before you approve it. The
+model must request the command through the normal tool approval process.
+A declared check adds to the step's requirements. A step titled “Run
+pytest” with a required check of `ruff check .` needs both checks to pass.
+
+- **Required check** uses `verification_mode: exact`. The command must match
+  exactly. This is the default for older plans, checks other than simple
+  pytest invocations, and requests that explicitly mention pytest.
+- **Equivalent pytest check** uses `verification_mode: equivalent` for simple
+  pytest commands in new AI drafts. For example, `pytest -q` can be
+  satisfied by `pytest`, `pytest -q -x` or `python -m pytest -q`. The
+  project-root working directory and target list must match. Different
+  filters, environment overrides, subfolders and container launches
+  cannot substitute for the declared local command. A failed test still
+  needs a successful rerun of its original command.
+- The app recognizes the active Python interpreter by absolute path.
+  With a project open, the local `.venv/bin/pytest` and
+  `.venv/bin/python -m pytest` launchers can also provide equivalent
+  evidence when the environment and executable are present. Recognition
+  does not give a program permission to run.
+
+For an unsupported command or prose in the verification field, the app
+can ask the model once for a corrected draft within the remaining tool
+budget. That reply can propose a plan only. It cannot execute work or
+apply code. If correction fails, request another draft. Put manual checks
+such as visual inspection in the description. A description alone does
+not provide evidence of a successful command.
+
+Supported session commands include `tox`, `tox -e py312`, `nox` and
+`nox -s tests`. A single named session must use a Python version label
+such as `py312` or a recognized test label such as `tests`, `unit`,
+`integration` or `pytest`. The app won't infer full-suite coverage from
+a session command.
+For a local HTTP health check use a command such as
+`curl -fsS http://127.0.0.1:8000/health`. The app recognizes simple
+requests to localhost or 127.0.0.1 with an HTTP failure flag and a
+health, healthz, ready or readyz endpoint, optionally under `/api`.
+A successful command confirms that probe only. It provides no regression
+test coverage.
+
+Before a step can advance, the app checks three things.
+
+- **Execution** requires a successful tool result. Neither a completion marker nor an answer to a question counts as a test run.
+- **Coverage** compares the requested runner, working directory, component, targets and meaningful arguments with the proposed retry or actual run. The examples below show how to specify scope.
+- **Freshness** compares project files when a check starts and when the step finishes. A source edit by a script or during a pause requires a rerun. In Git projects the app ignores untracked Python bytecode under `__pycache__` so a first test run can count. Tracked bytecode and source edits still count as changes. Ignored files, external services and databases can require separate checks.
+
+**Generated test reports**
+
+Plan mode compares files immediately before and after each successful
+test. In a Git project, untracked root-level `report.txt`, `junit.xml`,
+`coverage.xml`, `.coverage` and `lcov.info` can change during that run
+without requiring a retry. For other reports, review the **Generated
+reports** list on the step. The optional `verification_outputs` field
+accepts up to ten literal .txt, .xml or .lcov paths at the project root
+or directly in `reports/` or `test-results/`. Declare only generated outputs.
+Outside Git, an existing report needs an explicit declaration.
+
+Tracked reports, files listed as planned edits, source changes and
+deleted files still invalidate verification. The step lists up to five
+changed paths when a check changes its inputs. A later edit, including a
+report changed by a separate command, requires fresh evidence. These
+exceptions apply to Plan tests only. The review loop still checks the
+whole reviewed snapshot.
+
+**When a response pauses work**
+
+Agent, Plan and review calls distinguish displayed messages and README
+examples from requests for a decision. A message such as “It now shows
+‘Please provide your email’ when empty” can accompany a completed step.
+An outstanding permission decision, a blocked status or a direct request
+for confirmation still pauses tool dispatch, even alongside a completion
+marker. Answering a question does not approve a tool.
+
+| Step instruction | What counts |
+|---|---|
+| Run tests | A recognized successful test run, including one in a project subfolder. |
+| Run the full test suite | A recognized unfiltered invocation such as `pytest -q --tb=short`, `pytest --disable-warnings`, `python manage.py test` or `npm test`. A single test file, a Django label or a pytest selector cannot count as the full suite. |
+| Run the full suite | The same unfiltered execution requirement applies even when the instruction omits the word “test”. |
+| Run the full test suite with pytest | An unfiltered pytest run. Passing `npm test` cannot satisfy a request for pytest. |
+| Run the full suite with python manage.py test and npm test | Both Django and npm must pass on the current files. Repeating one runner cannot satisfy the other. |
+| Run the full suite with pytest in backend and npm test in frontend. | Pytest must pass in `backend` and npm must pass in `frontend`. Running both in the same folder or service leaves one requirement open. |
+| Run pytest in backend/ | A pytest run in the `backend/` directory or a matching Compose service. A project-root run alone does not demonstrate this directory-specific request. |
+| Run backend tests | A test run identified with the backend, such as a run in `backend/` or the Compose service `backend`. Frontend tests alone do not count. |
+| Run pytest tests/billing | The requested target, a parent directory or a full pytest run from the project root. Running pytest from `search/` does not cover it. A matching container retry can count. |
+| Run pytest -k billing | The same selector and value. A display option such as `-q` can change. |
+
+**Supported test instructions**
+
+Start a title or description with `Run`, `Rerun` or `Execute`. Use `tests`
+for a general check or `the full suite` for an unfiltered run. Specify
+the runner directly or after `with`, `using` or `via`. Supported names
+include `pytest`, `python -m unittest`, `python manage.py test`,
+`phpunit`, `php artisan test`, `jest`, `vitest`, `npm test`, `cargo test`,
+`dotnet test`, `go test ./...`, `make test` and `rspec`.
+
+Join required runners with `and` or commas. Each needs a passing result.
+An intervening action such as “fix failures” or “report results” leaves
+later requirements in place. For example, “Run tests with pytest, fix
+failures, and run npm test” requires both suites to pass on the final
+files. If a fix changes the project, rerun any checks from before that fix.
+
+Put a shared directory before `with`, as in “Run tests in api/ with pytest
+and npm test”. A directory after an individual runner applies to that
+runner alone. The same rule applies to a component named with `for`.
+A period attached to the last runner ends the sentence. A separate
+`.` argument still means the current directory.
+
+A live retry can supply the missing result while the files remain unchanged.
+Reopening a saved plan requires fresh passes for the unfinished step.
+An unknown runner anywhere in a named list such as “Run tests with pytest
+and mysteryrunner” pauses the step, even without the word “full”.
+Use separate steps for conditional choices or complex arguments. Free-form
+prose outside these patterns may not create a test requirement.
+
+**Equivalent full-suite commands**
+
+For an inferred test requirement, the app accepts recognized unfiltered
+forms of the same runner in the same scope. Examples include `npm test`
+and `npm run test`, `jest` and `jest --runInBand`, `python -m unittest`
+and `python -m unittest discover`, and `php artisan test` with or without
+`--parallel`. A filtered run cannot establish full coverage. An exact
+**Required check** still requires the original command in the project root. If a test
+actually failed, the original command must pass again in its original
+directory.
+
+**Container locations**
+
+Plan completion, automatic retries and review checks for missing runners
+use the same location rules. The host folder tells the app where Compose
+was launched. The service and any explicit working directory tell it
+where the tests ran.
+
+| Request | Execution | Result |
+|---|---|---|
+| Run pytest tests/billing in backend | `docker compose exec backend pytest` or `docker compose exec backend pytest tests` | A passing broader run in the matching service covers the requested path. |
+| Run pytest tests/billing in backend | `docker compose exec backend pytest tests/search` | The sibling path leaves billing unverified. |
+| Run pytest in backend | `docker compose exec frontend pytest` launched from `backend/` | The frontend service cannot satisfy the backend request. |
+| Run the full backend test suite with pytest | `docker compose exec -w /app/backend backend pytest` | Counts when it passes. The service and working directory both match. |
+| Run the full backend test suite with pytest | `docker compose exec -w /app/search backend pytest` | The conflicting working directory leaves the backend check outstanding. |
+
+The broader retry rule applies when the requested directory identifies
+the service. If pytest cannot start in `backend/`, a successful run in
+the `backend` service can cover several paths beneath that directory.
+This also works when resuming a saved plan. A conflicting `-w`, a narrower
+selection, an exact **Required check**, or a real test failure still
+requires a matching rerun.
+
+**Compose project identity**
+
+The app fingerprints Compose selectors explicitly supplied in the command,
+including project name, configuration files, path separator, profiles,
+environment file settings, Docker host and context. Assignment order does
+not matter when the final values agree. A later assignment replaces an
+earlier one. The parser also tracks explicit unsets and environment resets.
+Unrelated variables such as `CI` do not change this project fingerprint.
+Coverage records store the fingerprint without the raw selector values.
+
+For automatic recovery and verification, `compose run` supports a single
+explicit `COMPOSE_FILE` path relative to the command's working directory.
+The YAML file must be readable inside the project. The app checks the
+selected service's entrypoint and resolves an explicit test command or
+the service default using the same rules as `-f`. A missing file, a list
+of files or a combination of `COMPOSE_FILE` and `-f` leaves the runner
+unverified. The app won't substitute the project's default manifest.
+
+The comparison is static. It cannot verify values inherited from the host
+or infer that different command forms point to the same running stack.
+Alternate container retries require current fingerprints on both checks.
+Older reviews still open, but two matching legacy fingerprints cannot
+establish that the projects were the same. Rerun the original command
+in the same directory to refresh its evidence.
+
+**Wrapped commands and volume overrides**
+
+The same service checks apply through `uv run`, `poetry run`, `pipenv run`,
+`bundle exec`, `pnpm exec` and supported `npx` forms. For example,
+`uv run env COMPOSE_FILE=ci.yml docker compose run --rm backend pytest`
+uses the backend definition in `ci.yml`. A custom entrypoint that might
+replace the test command prevents automatic recovery and verification
+credit, even if the process exits successfully.
+
+A command-line `-v` or `--volume` on `compose run` can replace the files
+inside the service. The app cannot establish which checkout was tested,
+so it won't use that run to clear a blocked check or verify a Plan step.
+Retry without the override using the project's configured service. The
+normal approval rules still apply. Runner options after the service such
+as `docker compose run --rm backend pytest -v` still work.
+
+The app uses the command and its recorded execution context. It cannot
+inspect the behavior of every custom test script or prove that every test
+was discovered. For example, running unfiltered pytest in the `search` service
+under `/app/search` does not verify `tests/billing`. If the step requests
+`pytest tests/billing tests/search`, running `pytest` in the `search`
+service alone cannot verify both paths. A service named `tests` also
+cannot establish coverage just because the paths start with `tests/`.
+The same applies to a generic working directory name. For example,
+`docker compose exec -w /app/search/tests search pytest tests/billing`
+does not verify a request for `pytest tests/billing`. The final directory
+name `tests` cannot establish a match with the billing component.
+For “Run pytest for billing”, a command selecting only `tests/search`
+cannot qualify even if the service is called `billing`. Adding `-k login`
+or `-m slow` does not hide that path. The app reads the positional paths
+separately from selector values. A selector alone or an unfamiliar option
+cannot establish component coverage from the service name. If the step
+explicitly requests a selector, rerun it with the same arguments.
+These rules apply both to automatic retries and to results after resuming.
+Use explicit targets or a project-root host run covering the requested paths. When a saved check
+lacks scope details, rerun the original check to establish fresh evidence.
+
+A failed check keeps the step open. The model can fix the problem and
+rerun the check in the same step. If it reports completion too soon,
+the plan pauses before the next step. **Retry** keeps outstanding checks.
+A real test failure needs a passing rerun of the same command in the
+same working directory. A different suite or a different directory cannot
+clear that failure. A missing runner can use the review loop's fallback rules,
+subject to any explicitly required command. After a file edit, rerun the
+checks on the edited files. Saved checkpoints retain outstanding checks
+without their output and don't restore passing evidence for unfinished steps.
+
+A pytest summary with failures or errors counts as a failure even if
+a wrapper exits successfully. A run that only skipped or deselected tests
+is incomplete. These rules also apply to review and clean-copy checks.
 
 Use **Pause** in the Plan panel or the Agent bar, or **Stop** in chat,
 to interrupt a plan. Resume an interrupted step from the Plan panel.

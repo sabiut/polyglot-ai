@@ -11,7 +11,24 @@ from polyglot_ai.core.ai.plan_models import Plan, PlanStep
 logger = logging.getLogger(__name__)
 
 
-def parse_plan_from_tool_call(arguments: str, original_request: str = "") -> Plan:
+class InvalidVerification(ValueError):
+    """A draft the model may correct before the user reviews it."""
+
+
+def valid_output(name):
+    return (
+        isinstance(name, str)
+        and bool(
+            re.fullmatch(
+                r"(?:(?:reports|test-results)/)?[\w-]+(?:[.-][\w-]+)*\.(?:txt|xml|lcov)", name
+            )
+        )
+        and name.split("/")[-1].lower()
+        not in {"requirements.txt", "constraints.txt", "cmakelists.txt", "pom.xml"}
+    )
+
+
+def parse_plan_from_tool_call(arguments: str, original_request: str = "", *, root=None) -> Plan:
     """Parse a create_plan tool call JSON into a Plan object."""
     data = json.loads(arguments)
     if not isinstance(data, dict) or not isinstance(data.get("steps"), list) or not data["steps"]:
@@ -32,12 +49,40 @@ def parse_plan_from_tool_call(arguments: str, original_request: str = "") -> Pla
             or not all(isinstance(f, str) for f in files)
         ):
             raise ValueError(f"Invalid description or file list in step {i + 1}.")
+        verification = step_data.get("verification") or None
+        mode = step_data.get("verification_mode", "equivalent")
+        outputs = step_data.get("verification_outputs", [])
+        if (
+            mode not in ("exact", "equivalent")
+            or not isinstance(outputs, list)
+            or len(outputs) > 10
+            or not all(valid_output(name) for name in outputs)
+        ):
+            raise InvalidVerification(
+                f"Step {i + 1} needs a valid verification mode and literal report paths."
+            )
+        if not verification:
+            mode = "exact"
+        if verification is not None:
+            from polyglot_ai.core.review.execution_checks import is_check, pytest_requirement
+
+            if not isinstance(verification, str) or not is_check(verification, root=root):
+                raise InvalidVerification(
+                    f"Step {i + 1} needs a recognized verification command. Use a supported command such as pytest -q. Keep manual instructions in the description."
+                )
+            if not pytest_requirement(verification) or re.search(
+                r"(?i)\bpytest\b", original_request
+            ):
+                mode = "exact"
         steps.append(
             PlanStep(
                 index=i,
                 title=title,
                 description=step_data.get("description", ""),
                 files_affected=files,
+                verification=verification,
+                verification_mode=mode,
+                verification_outputs=outputs,
             )
         )
     return Plan(

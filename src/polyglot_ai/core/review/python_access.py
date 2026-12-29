@@ -15,6 +15,9 @@ from .setup_paths import Directory
 # Keep the current directory in the same branch snapshots as variables.
 # This key cannot be a Python identifier.
 _CWD = "<working-directory>"
+# A virtual absolute path cannot be redirected by a setup script changing cwd.
+# Never resolve __file__ against the machine running the inspection.
+_SOURCE_ROOT = "/\0project/"
 
 
 class FileAccess(Enum):
@@ -146,8 +149,12 @@ def _union(left, right):
 class PythonAccess(ast.NodeVisitor):
     """Track possible literal inputs without executing setup code."""
 
-    def __init__(self):
+    def __init__(self, source=None):
         self.bindings = {}
+        self.source = source
+        self.resolved_literals = set()
+        if source:
+            self.bindings["__file__"] = _Binding(values=(_SOURCE_ROOT + source,))
         self.accesses = []
         self.commands = []
         self.unparsed = []
@@ -162,7 +169,16 @@ class PythonAccess(ast.NodeVisitor):
 
     def _directory(self, node):
         values = self._values(node)
-        return self.cwd.enter(values[0] if len(values) == 1 else None)
+        target = values[0] if len(values) == 1 else None
+        # __file__ uses a virtual absolute root. Changing to a directory
+        # derived from it resets cwd, even after a previous relative chdir.
+        if self.source and target:
+            absolute = posixpath.normpath(target)
+            if absolute == _SOURCE_ROOT.rstrip("/"):
+                return Directory()
+            if absolute.startswith(_SOURCE_ROOT):
+                return Directory(absolute[len(_SOURCE_ROOT) :])
+        return self.cwd.enter(target)
 
     def _binding(self, name):
         return self.bindings.get(name, _Binding((name,)))
@@ -176,6 +192,15 @@ class PythonAccess(ast.NodeVisitor):
             return tuple(f"{name}.{node.attr}" for name in self._names(node.value))
         return ("",)
 
+    def _absolute(self, path):
+        """Freeze a path at evaluation time without inspecting the host."""
+        if not path or posixpath.isabs(path):
+            return path
+        resolved = self.cwd.enter(path).path
+        if resolved is None or resolved == ".." or resolved.startswith("../"):
+            return None
+        return posixpath.normpath(_SOURCE_ROOT + resolved)
+
     def _values(self, node):
         if isinstance(node, ast.NamedExpr):
             return self._values(node.value)
@@ -187,10 +212,71 @@ class PythonAccess(ast.NodeVisitor):
             return (node.value,)
         if isinstance(node, ast.IfExp):
             return _union(self._values(node.body), self._values(node.orelse))
+        if (
+            self.source
+            and isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "parents"
+            and isinstance(node.slice, ast.Constant)
+            and type(node.slice.value) is int
+            and 0 <= node.slice.value < 64
+        ):
+
+            def ancestor(path):
+                if not path or not path.startswith(_SOURCE_ROOT):
+                    return None
+                for _ in range(node.slice.value + 1):
+                    path = posixpath.dirname(path)
+                return (
+                    path
+                    if path.startswith(_SOURCE_ROOT.rstrip("/") + "/")
+                    or path == _SOURCE_ROOT.rstrip("/")
+                    else None
+                )
+
+            return tuple(ancestor(v) for v in self._values(node.value.value))
+        if self.source and isinstance(node, ast.Attribute) and node.attr == "parent":
+            return tuple(
+                posixpath.dirname(v) or "." if v else None for v in self._values(node.value)
+            )
+        if self.source and isinstance(node, ast.Call) and not node.args and not node.keywords:
+            # Path() stays relative until use. Path.cwd() captures the current
+            # directory immediately, just like Path(".").resolve().
+            names = self._names(node.func)
+            if any(name in _PATHS for name in names):
+                return (".",)
+            if any(name in {"pathlib.Path.cwd", "Path.cwd", "os.getcwd"} for name in names):
+                return (self._absolute("."),)
+        if self.source and isinstance(node, ast.Call) and len(node.args) == 1:
+            names = self._names(node.func)
+            if "os.path.dirname" in names:
+                return tuple(
+                    posixpath.dirname(v) if v else None for v in self._values(node.args[0])
+                )
+            if "os.path.abspath" in names:
+                return tuple(self._absolute(v) for v in self._values(node.args[0]))
+        if self.source and isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"resolve", "absolute"} and not node.args:
+                return tuple(self._absolute(v) for v in self._values(node.func.value))
+            if node.func.attr == "with_name" and len(node.args) == 1:
+                return tuple(
+                    posixpath.join(posixpath.dirname(path), name)
+                    if path and name and "/" not in name
+                    else None
+                    for path, name in self._combinations([node.func.value, node.args[0]])
+                )
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             parts = [node.left, node.right]
         elif isinstance(node, ast.Call) and node.args:
-            if any(name in _PATHS or name == "os.path.join" for name in self._names(node.func)):
+            names = self._names(node.func)
+            if any(name in _PATHS for name in names):
+                # pathlib normalizes an empty constructor argument to ".".
+                # Keep literal empty strings unchanged outside Path constructors.
+                return tuple(
+                    None if None in group else posixpath.join(*group) or "."
+                    for group in self._combinations(node.args)
+                )
+            if "os.path.join" in names:
                 parts = node.args
             elif isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath":
                 parts = [node.func.value, *node.args]
@@ -251,11 +337,32 @@ class PythonAccess(ast.NodeVisitor):
 
     def _record(self, node, access, directory=None):
         values = self._values(node)
-        if access.requires_input and self._unresolved(node, values):
+        # Only suppress lexical fallback for this fully resolved operand.
+        # AST columns are UTF-8 byte offsets, not Python character indices.
+        if (
+            self.source
+            and isinstance(node, ast.AST)
+            and values
+            and all(values)
+            and any(".env." in v for v in values)
+        ):
+            for part in ast.walk(node):
+                if (
+                    isinstance(part, ast.Constant)
+                    and isinstance(part.value, str)
+                    and ".env." in part.value
+                ):
+                    self.resolved_literals.add((part.lineno, part.col_offset, part.end_col_offset))
+        if not self.source and access.requires_input and self._unresolved(node, values):
             raise ValueError("Unresolved Python template path.")
         for path in values:
             if path and ".env." in path:
-                self.accesses.append(((directory or self.cwd).resolve(path), access))
+                if path.startswith(_SOURCE_ROOT):
+                    path = posixpath.normpath(path)
+                    if path.startswith(_SOURCE_ROOT):
+                        self.accesses.append((path[len(_SOURCE_ROOT) :], access))
+                else:
+                    self.accesses.append(((directory or self.cwd).resolve(path), access))
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -838,8 +945,8 @@ def _statements(script):
         yield "".join(lines[start:]).strip()
 
 
-def inspect_python(script):
-    result = PythonAccess()
+def inspect_python(script, *, source=None):
+    result = PythonAccess(source)
     tree = _parse(script)
     if tree is None and "$" in script:
         # Keep multiline calls intact when the shell supplies a Python expression.

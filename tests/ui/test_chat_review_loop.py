@@ -1184,7 +1184,7 @@ def test_a_test_run_found_by_trial_counts_as_passed():
     calls = [
         _shell(1, "python -m pytest -q -x"),
         _shell(2, "python3 -m pytest -q -x"),
-        _shell(3, "make test"),
+        _shell(3, "docker compose exec backend pytest"),
     ]
     messages = [Message(role="assistant", content=None, tool_calls=calls)]
     messages += [
@@ -1197,7 +1197,7 @@ def test_a_test_run_found_by_trial_counts_as_passed():
         Message(role="tool", content="668 passed, 5 skipped", tool_call_id="t3"),
     ]
     checks = checks_run(messages)
-    assert [c["command"] for c in checks] == ["make test"]
+    assert [c["command"] for c in checks] == ["docker compose exec backend pytest"]
     assert checks[0]["passed"]
 
 
@@ -5391,18 +5391,52 @@ def test_coverage_survives_restart_for_old_passes(first, final, covered):
     ("missing", "directory", "final", "replaced"),
     [
         ("pytest", ".", "docker compose exec -T backend pytest", True),
-        ("python manage.py test", "backend", "docker compose run --rm backend pytest", True),
-        ("pytest tests/a.py", "api", "make test", True),
+        (
+            "python manage.py test",
+            "backend",
+            "docker compose run --rm backend python manage.py test",
+            True,
+        ),
+        ("python manage.py test", "backend", "docker compose run --rm backend pytest", False),
+        ("pytest tests/a.py", "api", "make test", False),
+        ("pytest tests/billing", ".", "docker compose exec search pytest tests", False),
+        ("pytest tests/billing tests/search", ".", "docker compose exec search pytest", False),
+        ("pytest tests/billing/a tests/billing/b", ".", "docker compose exec billing pytest", True),
+        ("pytest tests/billing tests/search", ".", "docker compose exec tests pytest", False),
+        ("pytest tests/billing", ".", "docker compose exec tests pytest tests/billing", True),
+        (
+            "pytest tests/billing",
+            ".",
+            "docker compose exec -w /app/search/tests search pytest tests/billing",
+            False,
+        ),
+        (
+            "pytest tests/billing",
+            ".",
+            "docker compose exec -w /app/billing billing pytest tests/billing",
+            True,
+        ),
+        ("npm test", ".", "docker compose exec frontend npm run test", True),
+        ("jest", ".", "jest --runInBand", True),
+        ("jest", ".", "jest --runInBand src/app.test.js", False),
+        ("pytest tests/billing", ".", "npm test", False),
+        ("pytest tests/billing", ".", "pytest tests/search", False),
+        ("pytest tests/billing", ".", "docker compose exec search pytest", False),
+        ("pytest tests/billing", ".", "docker compose exec backend pytest tests/billing", True),
+        ("pytest", ".", "pytest tests/billing", False),
+        ("pytest -k billing", ".", "pytest -k search", False),
         ("yamllint .", ".", "docker run --rm ci ci/lint.sh", True),
         # Lint says nothing about the tests that never ran, nor the reverse.
         ("pytest", ".", "ruff check .", False),
         ("yamllint .", ".", "pytest", False),
     ],
 )
-def test_a_missing_runner_is_replaced_by_a_check_of_its_kind(missing, directory, final, replaced):
+def test_missing_test_runner_requires_matching_coverage(missing, directory, final, replaced):
     output = CommandStartError("Error executing command: No such file\n[exit code: 1]", 1)
     old = _coverage_check(missing, output, directory=directory)
     assert old["runner_missing"]
+    state = LoopState(task="retry", config=chat_review_loop.LoopConfig(), checks=[old])
+    old = LoopState.from_json(state.to_json()).checks[0]
     new = _coverage_check(final)
     assert chat_review_loop.combine_checks([old, new]) == ([new] if replaced else [old, new])
     # A test that ran and failed is another matter.
@@ -5978,7 +6012,13 @@ _BLOCKED = SandboxBlocked("Command blocked: Dangerous flag 'exec' is not allowed
 @pytest.mark.parametrize(
     ("first", "output", "then", "settled"),
     [
-        ("exec -T backend python manage.py test", _BLOCKED, "run --rm backend pytest", True),
+        ("exec -T backend python manage.py test", _BLOCKED, "run --rm backend pytest", False),
+        (
+            "exec -T backend python manage.py test",
+            _BLOCKED,
+            "run --rm backend python manage.py test",
+            True,
+        ),
         # Lint can't stand in for tests that never ran.
         ("exec -T backend python manage.py test", _BLOCKED, "run --rm backend ruff check .", False),
         ("exec -T backend pytest", "1 failed\n[exit code: 1]", "run --rm backend pytest", False),
@@ -6046,7 +6086,8 @@ async def test_only_real_sandbox_refusals_can_be_replaced(project):
 
     output = await shell_exec(Sandbox(project), {"command": "pytest -k exec"})
     assert isinstance(output, SandboxBlocked)
-    later = checks_run(_command_result("pytest tests/ui", "4 passed"), {"check": "final"})
+    later = checks_run(_command_result("python -m pytest -k exec", "4 passed"), {"check": "final"})
+    unrelated = checks_run(_command_result("pytest tests/ui", "4 passed"), {"check": "final"})
     for result, blocked in [
         (output, True),
         (str(output), False),
@@ -6058,6 +6099,7 @@ async def test_only_real_sandbox_refusals_can_be_replaced(project):
         (check,) = state.checks
         assert check["sandbox_blocked"] is blocked and not check["runner_missing"]
         assert bool(not_started(check)) is blocked
+        assert len(chat_review_loop.combine_checks([check, *unrelated])) == 2
         state.checks = chat_review_loop.combine_checks([check, *later])
         assert state.checks_ok() is blocked
 
@@ -8094,7 +8136,7 @@ async def test_remote_merge_cancel_confirm_and_reopen(qtbot, project, monkeypatc
         commit="a" * 40,
         snapshot_sha="a" * 40,
         setup_check="checked",
-        setup_scan=2,
+        setup_scan=chat_loop_ship.published.SETUP_SCAN,
         branch="topic",
         pushed=True,
         pr=url,
@@ -10628,7 +10670,13 @@ async def test_orphan_retry_matches_project_revision_and_command(db, monkeypatch
     url = "https://github.com/acme/app/pull/42"
     head = "a" * 40
     state = LoopState(LoopConfig(), "task", project_key="project")
-    state.shipped = dict(pr=url, commit=head, snapshot_sha=head, setup_check="checked")
+    state.shipped = dict(
+        pr=url,
+        commit=head,
+        snapshot_sha=head,
+        setup_check="checked",
+        setup_scan=published.SETUP_SCAN,
+    )
     for command in ("setup", "lint"):
         published.record_check(state.shipped, head, command, "failed")
     origin = await db.create_conversation("original", "m")
@@ -10918,8 +10966,9 @@ async def test_real_start_error_survives_shell_and_saved_review(project, monkeyp
     assert tool_results.command_outcome(output) == "start_error"
     old = _coverage_check("pytest tests/backend", output)
     state = LoopState(LoopConfig(), "task", checks=[old])
-    other = _coverage_check("make test")
+    other = _coverage_check("python -m pytest tests/backend")
     restored = LoopState.from_json(state.to_json()).checks
+    assert len(chat_review_loop.combine_checks([*restored, _coverage_check("make test")])) == 2
     assert chat_review_loop.combine_checks([*restored, other]) == [other]
     old.pop("start_error")
     restored = LoopState.from_json(state.to_json()).checks
@@ -12814,3 +12863,269 @@ async def test_screenshot_fallback_after_loading_chat_and_fork(
     assert not panel._verify_saved_images([message]) and not message.attachments
     with pytest.raises(chat_review_loop.ImageUnavailable):
         chat_review_loop.loop_images(restored)
+
+
+@pytest.mark.asyncio
+async def test_reopened_pre_discovery_scan_without_exclusions(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    setup = project / "setup.py"
+    setup.write_text('open(".env.example")')
+    state.approved["setup.py"] = ui.ship.fingerprint(project, "setup.py")
+    await ui.show_card(panel, state)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping)
+    assert not state.shipped.get("excluded")
+    assert "setup.py" in state.shipped["missing_inputs"]
+    state.shipped.update(setup_scan=19, missing_inputs="")
+    assert "pending" in ui.published.blocker(state.shipped)
+    loaded = panel._saved_loop = LoopState.from_json(state.to_json())
+    ui.offer(panel, loaded)
+    await _until(lambda: bool(loaded.shipped.get("missing_inputs")))
+    assert ".env.example" in ui.published.blocker(loaded.shipped)
+
+
+@pytest.mark.parametrize(
+    "service,workdir,replaced",
+    [
+        ("frontend", "", False),
+        ("frontend", "-w /app/backend", False),
+        ("backend", "-w /app/frontend", False),
+        ("backend", "-w /app/backend", True),
+        ("backend", "", True),
+    ],
+)
+def test_missing_runner_cannot_use_host_folder_to_mask_container_service(
+    service, workdir, replaced
+):
+    missing = CommandStartError("Error executing command: No such file\n[exit code: 1]", 1)
+    old = _coverage_check("pytest", missing, directory="backend")
+    new = _coverage_check(f"docker compose exec {workdir} {service} pytest", directory="backend")
+    state = LoopState(task="retry", config=chat_review_loop.LoopConfig(), checks=[old, new])
+    saved = LoopState.from_json(state.to_json()).checks
+    assert chat_review_loop.combine_checks(saved) == (saved[1:] if replaced else saved)
+
+
+@pytest.mark.parametrize("failure", [_BLOCKED, CommandStartError("missing", 1)])
+@pytest.mark.parametrize(
+    "before,after,replaced",
+    [
+        ("env COMPOSE_PROJECT_NAME=private-alpha", "env COMPOSE_PROJECT_NAME=private-beta", False),
+        ("env COMPOSE_PROJECT_NAME=private-alpha", "", False),
+        ("", "COMPOSE_PROJECT_NAME=private-alpha", False),
+        ("COMPOSE_FILE=private-alpha.yml", "COMPOSE_FILE=private-beta.yml", False),
+        (
+            "env COMPOSE_FILE='private-alpha one.yml'",
+            "env COMPOSE_FILE='private-alpha two.yml'",
+            False,
+        ),
+        ("env COMPOSE_FILE=private-alpha.yml", "/usr/bin/env COMPOSE_FILE=private-alpha.yml", True),
+        (
+            "env COMPOSE_PROJECT_NAME=private-alpha COMPOSE_FILE=a.yml",
+            "env COMPOSE_FILE=a.yml COMPOSE_PROJECT_NAME=private-alpha",
+            True,
+        ),
+        (
+            "env COMPOSE_PROJECT_NAME=private-alpha",
+            "env CI=1 COMPOSE_PROJECT_NAME=private-alpha",
+            True,
+        ),
+        (
+            "env COMPOSE_PROJECT_NAME=private-alpha",
+            "env COMPOSE_PROJECT_NAME=private-alpha env -u COMPOSE_PROJECT_NAME",
+            False,
+        ),
+        ("env COMPOSE_PROJECT_NAME=private-alpha env -i", "env -i", True),
+        (
+            "env COMPOSE_PROJECT_NAME=private-alpha env COMPOSE_PROJECT_NAME=private-beta",
+            "env COMPOSE_PROJECT_NAME=private-beta",
+            True,
+        ),
+    ],
+)
+def test_compose_env_identity_survives_review_reload(failure, before, after, replaced):
+    old = _coverage_check(f"{before} docker compose exec -T backend pytest".strip(), failure)
+    new = _coverage_check(f"{after} docker compose run --rm backend pytest".strip(), "3 passed")
+    state = LoopState(task="retry", config=chat_review_loop.LoopConfig(), checks=[old, new])
+    saved = state.to_json()
+    assert "private-alpha" not in saved and "private-beta" not in saved
+    checks = LoopState.from_json(saved).checks
+    assert len(checks) == 2
+    assert chat_review_loop.combine_checks(checks) == (checks[1:] if replaced else checks)
+
+
+def test_old_compose_fingerprint_cannot_claim_default_project():
+    from polyglot_ai.core.review.execution_checks import _scope_hash
+
+    old = _coverage_check(
+        "env COMPOSE_PROJECT_NAME=private-alpha docker compose exec backend pytest", _BLOCKED
+    )
+    # Previous releases omitted the environment when hashing the launch.
+    old["test_scope"].pop("container_version")
+    old["test_scope"]["container"] = _scope_hash(
+        [{"project": _scope_hash(["docker", "compose"]), "service": "backend"}]
+    )
+    new = _coverage_check("docker compose run --rm backend pytest", "3 passed")
+    assert chat_review_loop.combine_checks([old, new]) == [old, new]
+
+
+@pytest.mark.parametrize("failure", [_BLOCKED, CommandStartError("missing", 1)])
+@pytest.mark.parametrize("legacy", [(0,), (1,), (0, 1)])
+def test_legacy_compose_retry_requires_current_identity_on_both_sides(failure, legacy):
+    command = "env COMPOSE_PROJECT_NAME=alpha docker compose exec backend pytest"
+    old = _coverage_check(command, failure)
+    new = _coverage_check(
+        "env COMPOSE_PROJECT_NAME=beta docker compose run --rm backend pytest", "3 passed"
+    )
+    # Simulate the collision from versions that hashed only CLI options.
+    old["test_scope"]["container"] = new["test_scope"]["container"]
+    state = LoopState(task="retry", config=chat_review_loop.LoopConfig(), checks=[old, new])
+    for index in legacy:
+        state.checks[index]["test_scope"].pop("container_version")
+    saved = LoopState.from_json(state.to_json()).checks
+    assert len(saved) == 2
+    assert chat_review_loop.combine_checks(saved) == saved
+    retry = _coverage_check(command, "3 passed")
+    combined = chat_review_loop.combine_checks([saved[0], retry])
+    assert len(combined) == 1 and combined[0]["passed"]
+
+
+@pytest.mark.parametrize("suffix", [" pytest", ""])
+@pytest.mark.parametrize("same", [True, False])
+def test_compose_file_retry_uses_selected_service_and_saved_identity(tmp_path, suffix, same):
+    folder = tmp_path / "ci"
+    folder.mkdir()
+    for name in ("private one.yml", "private two.yml"):
+        (folder / name).write_text(
+            "services:\n  backend:\n    image: python\n    command: [pytest]\n"
+        )
+    (folder / "compose.yml").write_text("services:\n  backend:\n    entrypoint: echo\n")
+
+    def check(command, result):
+        messages = _command_result(command, result)
+        messages[0].tool_calls[0].arguments = json.dumps(dict(command=command, workdir="ci"))
+        return checks_run(messages, {"check": "snapshot"}, root=tmp_path)[0]
+
+    old = check(
+        "env COMPOSE_FILE='private one.yml' docker compose exec backend pytest tests/unit", _BLOCKED
+    )
+    which = "one" if same else "two"
+    new = check(
+        f"env COMPOSE_FILE=missing.yml env COMPOSE_FILE='private {which}.yml' docker compose run --rm backend{suffix}",
+        "3 passed",
+    )
+    assert new["passed"]
+    data = LoopState(
+        task="retry", config=chat_review_loop.LoopConfig(), checks=[old, new]
+    ).to_json()
+    assert "private one" not in data and "private two" not in data
+    saved = LoopState.from_json(data).checks
+    assert len(saved) == 2
+    assert chat_review_loop.combine_checks(saved) == (saved[1:] if same else saved)
+
+
+@pytest.mark.parametrize(
+    "selector,options",
+    [
+        ("missing.yml", ""),
+        ("../outside.yml", ""),
+        ("unsafe.yml", ""),
+        ("ci.yml:other.yml", ""),
+        ("ci.yml,other.yml COMPOSE_PATH_SEPARATOR=,", ""),
+        ("ci.yml", "-f ci.yml"),
+        ("", ""),
+        ("-", ""),
+    ],
+)
+def test_compose_file_retry_rejects_unresolved_selection(tmp_path, selector, options):
+    root = tmp_path / "project"
+    root.mkdir()
+    manifest = "services:\n  backend:\n    image: python\n    command: [pytest]\n"
+    for path in (root / "compose.yml", root / "ci.yml", tmp_path / "outside.yml"):
+        path.write_text(manifest)
+    (root / "unsafe.yml").write_text("services:\n  backend:\n    entrypoint: echo\n")
+    command = f"env COMPOSE_FILE={selector} docker compose {options} run backend"
+    for suffix in ("", " pytest"):
+        assert not checks_run(
+            _command_result(command + suffix, "3 passed"), {"check": "snapshot"}, root=root
+        )
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "uv run",
+        "poetry run",
+        "pipenv run",
+        "bundle exec",
+        "pnpm exec",
+        "npx --yes",
+        "/usr/bin/uv run poetry run",
+    ],
+)
+@pytest.mark.parametrize("suffix", [" pytest", ""])
+def test_wrapped_compose_retry_validates_selected_service(tmp_path, wrapper, suffix):
+    (tmp_path / "compose.yml").write_text(
+        "services:\n  backend:\n    image: python\n    command: [pytest]\n"
+    )
+    selected = tmp_path / "private-ci.yml"
+    selected.write_text(
+        "services:\n  backend:\n    image: python\n    entrypoint: echo\n    command: [pytest]\n"
+    )
+    prefix = "env COMPOSE_FILE=private-ci.yml docker compose"
+    old = _service_result(tmp_path, f"{prefix} exec backend pytest tests/unit", _BLOCKED)
+    cmd = f"env COMPOSE_FILE=ignored.yml {wrapper} {prefix} run --rm backend{suffix}"
+    assert not _service_result(tmp_path, cmd, "pytest\n[exit code: 0]")
+    assert not chat_review_loop.check_command(_shell(1, cmd), tmp_path)
+    if suffix:
+        (failed,) = _service_result(tmp_path, cmd, "1 failed\n[exit code: 1]")
+        assert not failed["passed"] and failed["unresolved_runner"]
+    selected.write_text("services:\n  backend:\n    image: python\n    command: [pytest]\n")
+    (new,) = _service_result(tmp_path, cmd, "3 passed")
+    assert new["passed"] and "private-ci" not in new["command"]
+    assert len(old) == 1 and chat_review_loop.combine_checks([*old, new]) == [new]
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["-v ./frontend:/app", "--volume ./frontend:/app:ro", "--volume=cache:/app", "-v=/app"],
+)
+@pytest.mark.parametrize(
+    "launcher", ["docker compose", "uv run docker-compose", "poetry run podman compose"]
+)
+def test_compose_volume_retry_cannot_replace_project_evidence(tmp_path, option, launcher):
+    from polyglot_ai.core.review import execution_checks
+
+    (tmp_path / "compose.yml").write_text(
+        "services:\n  backend:\n    image: python\n    working_dir: /app\n    command: [pytest]\n"
+    )
+    old = _service_result(tmp_path, f"{launcher} exec backend pytest tests/unit", _BLOCKED)
+    assert len(old) == 1
+    run = f"{launcher} run --rm {option} backend"
+    for command in (run, run + " pytest"):
+        assert not _service_result(tmp_path, command, "3 passed")
+        assert not chat_review_loop.check_command(_shell(1, command), tmp_path)
+    assert not execution_checks.test_scope(run + " pytest")
+    assert not _service_result(None, run + " pytest", "3 passed")
+    (failed,) = _service_result(tmp_path, run + " pytest", "1 failed\n[exit code: 1]")
+    assert not failed["passed"] and failed["unresolved_runner"]
+    # The same token in runner arguments is verbosity, not a bind mount.
+    (passed,) = _service_result(tmp_path, f"{launcher} run --rm backend pytest -v", "3 passed")
+    assert passed["passed"] and chat_review_loop.combine_checks([*old, passed]) == [passed]
+
+
+@pytest.mark.asyncio
+async def test_reopen_reinspects_old_commit_even_without_exclusions(qtbot, project, monkeypatch):
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    assert not state.shipped.get("excluded")
+    state.shipped["setup_scan"] = 19
+    loaded = panel._saved_loop = LoopState.from_json(state.to_json())
+    assert "pending" in ui.published.blocker(loaded.shipped)
+    ui.offer(panel, loaded)
+    await _until(lambda: loaded.shipped.get("setup_scan") == ui.published.SETUP_SCAN)
+    assert not ui.published.blocker(loaded.shipped)

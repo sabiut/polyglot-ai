@@ -332,6 +332,20 @@ TOOL_DEFINITIONS = [
                                     "type": "string",
                                     "description": "What this step does and how",
                                 },
+                                "verification": {
+                                    "type": "string",
+                                    "description": "Optional project-root check command, e.g. pytest -q. Run via shell_exec. Put prose in description. Use exact mode for a user-specified command.",
+                                },
+                                "verification_mode": {
+                                    "type": "string",
+                                    "enum": ["exact", "equivalent"],
+                                    "description": "Equivalent permits matching local pytest targets with different verbosity or launcher. Other checks are exact.",
+                                },
+                                "verification_outputs": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Only generated, untracked .txt, .xml or .lcov test reports at root or in reports/ or test-results/. Never list inputs or snapshots.",
+                                },
                                 "files_affected": {
                                     "type": "array",
                                     "items": {"type": "string"},

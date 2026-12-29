@@ -248,14 +248,21 @@ def _service_command(root, manifest, spec, explicit):
     return words
 
 
-def default_command(root, workdir, argv):
+def default_command(root, workdir, argv, *, environment=None):
     """Resolve a service default without running Compose."""
-    return resolve_run(root, workdir, argv)
+    return resolve_run(root, workdir, argv, environment=environment)
 
 
-def resolve_run(root, workdir, argv, explicit=None):
+def resolve_run(root, workdir, argv, explicit=None, *, environment=None):
     """Validate both default and explicit commands against the same service."""
-    if not root or not argv or os.environ.get("COMPOSE_FILE"):
+    environment = environment or {}
+    if not root or not argv:
+        return []
+    if (
+        "COMPOSE_FILE" not in environment
+        and "-i" not in environment
+        and os.environ.get("COMPOSE_FILE")
+    ):
         return []
     argv = [posixpath.basename(argv[0]), *argv[1:]]
     if argv[:2] in (["docker", "compose"], ["podman", "compose"]):
@@ -264,7 +271,21 @@ def resolve_run(root, workdir, argv, explicit=None):
         args = argv[1:]
     else:
         return []
-    file = None
+    # Resolve a single literal selector relative to the invocation directory.
+    # Keep the original argv for fingerprinting. Multiple sources need Compose.
+    file = environment.get("COMPOSE_FILE")
+    if file is not None:
+        separator = environment.get("COMPOSE_PATH_SEPARATOR")
+        if "COMPOSE_PATH_SEPARATOR" not in environment and "-i" not in environment:
+            separator = os.environ.get("COMPOSE_PATH_SEPARATOR")
+        if (
+            not file
+            or file == "-"
+            or Path(file).is_absolute()
+            or any(c in file for c in ":;$")
+            or (separator and separator in file)
+        ):
+            return []
     while args and args[0] != "run":
         key, eq, value = args[0].partition("=")
         if key not in ("-f", "--file", "--profile", "-p", "--project-name", "--env-file"):

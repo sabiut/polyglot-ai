@@ -244,6 +244,10 @@ class ToolRegistry:
         # the Changes tab so they can be reviewed and rolled back.
         self._agent_edit_listener = None
 
+    @property
+    def project_root(self):
+        return self._sandbox.project_root if self._sandbox is not None else None
+
     def get_tool_definitions(self) -> list[dict]:
         if self._sandbox is not None or self._file_ops is not None:
             return TOOL_DEFINITIONS

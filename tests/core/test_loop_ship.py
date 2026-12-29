@@ -1943,7 +1943,9 @@ def test_nested_setup_inputs_and_documentation_advisories(repo):
         == "backend/.env.example (referenced by backend/create.py), backend/.env.sample (referenced by backend/scripts/setup.sh)"
     )
     doc = dict(published.inspect_commit(repo, sha, [".env.example"]), commit=sha)
-    assert "Documentation only" in published.summary(doc) and not published.blocker(doc)
+    assert "Documentation only" in published.summary(doc)
+    assert "backend/.env.example" in published.blocker(doc)
+    assert "backend/.env.sample" in published.blocker(doc)
     _write(repo / "backend/.env.example", "API_KEY=change-me")
     _git(repo, "add", "backend/.env.example")
     _git(repo, "commit", "-qm", "include")
@@ -2896,6 +2898,12 @@ def test_setup_scan_ambiguous_input_is_private_and_recoverable(repo, header):
     assert "Review its input" in published.summary(record)
     assert "private-marker" not in str(exc.value) + str(record) + published.summary(record)
     record.update(published.inspect_commit(repo, sha, []))
+    assert "heredoc" in published.blocker(record)
+    _write(repo / "setup.sh", "echo ready")
+    _git(repo, "add", "setup.sh")
+    _git(repo, "commit", "-qm", "remove ambiguous input")
+    record["commit"] = _git(repo, "rev-parse", "HEAD")
+    record.update(published.inspect_commit(repo, record["commit"], []))
     assert not published.blocker(record) and not record["setup_reason"]
 
 
@@ -3570,7 +3578,9 @@ def test_setup_scan_python_access_roles(repo, source, script, required):
 
     header = "FROM alpine\nRUN " if source == "Dockerfile" else "COUNT=1\n"
     _write(repo / source, header + "python3 <<EOF\n" + script + "\nEOF\n")
-    _git(repo, "add", source)
+    # The alternate branch is satisfied. Only api/ is missing.
+    _write(repo / "other/.env.example", "TOKEN=change-me")
+    _git(repo, "add", source, "other/.env.example")
     _git(repo, "commit", "-qm", "Python access")
     sha = _git(repo, "rev-parse", "HEAD")
     targets = ["api/.env.example"]
@@ -3905,6 +3915,9 @@ def test_setup_scan_moved_directory_and_variable_prefix(repo, files, active):
 
     for name, text in files.items():
         _write(repo / name, text + "\n")
+    # Keep alternative paths tracked so only api/ can block the commit.
+    for name in (".env.example", "web/.env.example", "notapi/.env.example"):
+        _write(repo / name, "TOKEN=change-me")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "moved")
     sha = _git(repo, "rev-parse", "HEAD")
@@ -4123,7 +4136,16 @@ def test_setup_scan_inherited_or_dynamic_directory(repo, source, body):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "message,expected", [("No tests executed!", "incomplete"), ("FAILURES!", "failed")]
+    "message,expected",
+    [
+        ("No tests executed!", "incomplete"),
+        ("FAILURES!", "failed"),
+        ("1 failed in 0.08s", "failed"),
+        ("1 deselected, 1 error in 0.04s", "failed"),
+        ("1 xfailed, 1 error in 0.05s", "failed"),
+        ("=== 1 failed, 2 passed in 0.08s ===", "failed"),
+        ("test title contains 1 failed in 0.08s", "passed"),
+    ],
 )
 async def test_clean_copy_checks_complete_output_before_clipping(repo, message, expected):
     from polyglot_ai.core.review import published
@@ -4139,3 +4161,266 @@ async def test_clean_copy_checks_complete_output_before_clipping(repo, message, 
     sha = _git(repo, "rev-parse", "HEAD")
     cmd = f'"{ship.Path(sys.executable).as_posix()}" check.py'
     assert await published.clean_check(repo, sha, cmd, lambda: True) == expected
+
+
+@pytest.mark.parametrize(
+    "source,body,expected",
+    [
+        ("scripts/create_env.py", 'lines = (ROOT / ".env.example").read_text()', ".env.example"),
+        (
+            "scripts/setup.py",
+            'from pathlib import Path\ntemplate = Path(".env.example")\nprint(template.read_text())',
+            ".env.example",
+        ),
+        (
+            "scripts/setup.py",
+            'template = ".env.example"\nwith open(template) as f:\n    print(f.read())',
+            ".env.example",
+        ),
+        (
+            "services/setup.py",
+            'Path(__file__).with_name(".env.sample").read_text()',
+            "services/.env.sample",
+        ),
+        (
+            "compose.yaml",
+            "services:\n  api:\n    env_file: config/.env.template",
+            "config/.env.template",
+        ),
+        ("package.json", '{"scripts":{"setup":"cp api/.env.example .env"}}', "api/.env.example"),
+    ],
+)
+def test_commit_discovers_missing_templates_without_exclusions(repo, source, body, expected):
+    from polyglot_ai.core.review import published
+
+    _write(repo / source, body)
+    _write(repo / expected, "TOKEN=private-local-only")
+    _git(repo, "add", source)
+    _git(repo, "commit", "-qm", "setup only")
+    sha = _git(repo, "rev-parse", "HEAD")
+    record = dict(published.inspect_commit(repo, sha, []), commit=sha)
+    assert record["missing_inputs"] == f"{expected} (referenced by {source})"
+    assert expected in published.blocker(record)
+    assert "private-local-only" not in str(record)
+    _write(repo / expected, "TOKEN=change-me")
+    _git(repo, "add", expected)
+    _git(repo, "commit", "-qm", "include template")
+    head = _git(repo, "rev-parse", "HEAD")
+    check = published.inspect_commit(repo, head, [])
+    assert not published.blocker(dict(check, commit=head))
+    assert published.inspect_commit(repo, sha, [])["missing_inputs"] == record["missing_inputs"]
+
+
+def test_commit_discovery_preserves_doc_advisories_and_private_paths(repo):
+    from polyglot_ai.core.review import published
+
+    _write(repo / "README.md", "Copy .env.sample before setup.")
+    _write(repo / "install.sh", "cat /private/account/.env.example\n# mention .env.template")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "documentation")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), [])
+    assert not result["missing_inputs"] and "private" not in str(result)
+    assert ".env.sample" in result["setup_advisory"]
+    assert ".env.template" in result["setup_advisory"]
+
+
+def test_discovery_ignores_examples_and_outputs_but_checks_other_folders(repo):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "generate.py",
+        'from pathlib import Path\ntarget = Path("new/.env.example")\ntarget.write_text("sample")',
+    )
+    _write(repo / "constants.py", 'TEMPLATES = {".env.sample", ".env.template"}')
+    _write(repo / "index.js", '/*\nreadFile("notes/.env.example")\n*/')
+    _write(repo / "tests/test_setup.py", 'open("fixture/.env.example")')
+    _write(repo / "setup.py", 'open("generated/.env.example", "w")')
+    _write(repo / "setup.sh", "cd web && cp .env.example .env")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "missing web input")
+    check = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), ["api/.env.example"])
+    assert check["missing_inputs"] == "web/.env.example (referenced by setup.sh)"
+
+
+@pytest.mark.parametrize(
+    "expression,expected,other",
+    [
+        ('Path(__file__).with_name(".env.example")', "scripts/.env.example", ".env.example"),
+        ('Path(__file__).parent / ".env.example"', "scripts/.env.example", ".env.example"),
+        (
+            'Path(__file__).resolve().parent.parent / ".env.example"',
+            ".env.example",
+            "scripts/.env.example",
+        ),
+        ('Path(".env.example")', ".env.example", "scripts/.env.example"),
+    ],
+)
+def test_template_assignment_uses_its_actual_directory(repo, expression, expected, other):
+    from polyglot_ai.core.review import published
+
+    script = "scripts/setup.py"
+    _write(
+        repo / script,
+        f"from pathlib import Path\ntemplate = {expression}\nprint(template.read_text())\n",
+    )
+    _write(repo / other, "KEY=placeholder")
+    _git(repo, "add", script, other)
+    _git(repo, "commit", "-qm", "unrelated template")
+    sha = _git(repo, "rev-parse", "HEAD")
+    assert (
+        published.inspect_commit(repo, sha, [])["missing_inputs"]
+        == f"{expected} (referenced by {script})"
+    )
+    _write(repo / expected, "KEY=placeholder")
+    _git(repo, "add", expected)
+    _git(repo, "commit", "-qm", "correct template")
+    assert not published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), [])["missing_inputs"]
+
+
+def test_template_discovery_retains_known_read_beside_dynamic_and_output_paths(repo):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "scripts/setup.py",
+        """from pathlib import Path
+required = Path(__file__).with_name(".env.sample")
+required.read_text()
+(ROOT / ".env.example").read_text()
+output = Path(__file__).with_name(".env.template")
+output.write_text("example")
+""",
+    )
+    _git(repo, "add", "scripts/setup.py")
+    _git(repo, "commit", "-qm", "multiple paths")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), [])
+    assert "scripts/.env.sample" in result["missing_inputs"]
+    assert ".env.example" in result["missing_inputs"]
+    assert ".env.template" not in result["missing_inputs"]
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            'import os\nos.chdir(Path(__file__).parent)\nprint(Path(".env.example").read_text())',
+            "scripts/.env.example",
+        ),
+        (
+            'import os\nbase = Path(__file__).parent\nos.chdir(base)\nopen(".env.example")',
+            "scripts/.env.example",
+        ),
+        (
+            'import os\nos.chdir("config")\nos.chdir(Path(__file__).resolve().parents[1])\nopen(".env.example")',
+            ".env.example",
+        ),
+        (
+            'import os\nos.chdir("config")\nprint(Path(".env.example").read_text())',
+            "config/.env.example",
+        ),
+        (
+            'base=Path(__file__).parent / "config"\nprint((base / ".env.example").read_text())',
+            "scripts/config/.env.example",
+        ),
+        (
+            'template = Path(__file__).resolve().parents[1] / ".env.example"\nprint(template.read_text())',
+            ".env.example",
+        ),
+        ('print((Path(__file__).parents[0] / ".env.example").read_text())', "scripts/.env.example"),
+    ],
+)
+def test_resolved_template_expression_takes_precedence(repo, body, expected):
+    from polyglot_ai.core.review import published
+
+    script = "scripts/setup.py"
+    _write(repo / script, "from pathlib import Path\n" + body + "\n")
+    _git(repo, "add", script)
+    _git(repo, "commit", "-qm", "missing template")
+
+    def missing():
+        return published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), [])["missing_inputs"]
+
+    assert missing() == f"{expected} (referenced by {script})"
+    _write(repo / expected, "KEY=placeholder")
+    _git(repo, "add", expected)
+    _git(repo, "commit", "-qm", "correct template")
+    assert missing() == ""
+
+
+def test_resolving_one_expression_preserves_unresolved_read_on_same_line(repo):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "scripts/setup.py",
+        """from pathlib import Path
+base = Path(__file__).parent / "config"
+print("✓", (base / ".env.example").read_text(), (ROOT / ".env.sample").read_text())
+""",
+    )
+    _write(repo / "scripts/config/.env.example", "KEY=placeholder")
+    _git(repo, "add", "scripts")
+    _git(repo, "commit", "-qm", "mixed template references")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), [])
+    assert result["missing_inputs"] == ".env.sample (referenced by scripts/setup.py)"
+
+
+@pytest.mark.parametrize(
+    "directory", ["os.path.dirname(__file__)", "parent(__file__)", "Path(__file__).parent"]
+)
+@pytest.mark.parametrize(
+    "source",
+    [
+        'Path(".env.example").resolve()',
+        'Path(".env.example").absolute()',
+        'Path(os.path.abspath(".env.example"))',
+        'Path().resolve() / ".env.example"',
+        'Path("").resolve() / ".env.example"',
+        'Path(os.getcwd()) / ".env.example"',
+        'P(here()) / ".env.example"',
+        'Path.cwd() / ".env.example"',
+        'P.cwd() / ".env.example"',
+        'Path(".").resolve() / ".env.example"',
+    ],
+)
+def test_template_absolute_path_survives_later_chdir(repo, directory, source):
+    from polyglot_ai.core.review import published
+
+    _write(
+        repo / "scripts/setup.py",
+        f"""import os
+from os.path import dirname as parent
+from pathlib import Path, Path as P
+from os import getcwd as here
+os.chdir({directory})
+template = {source}
+os.chdir("config")
+print(template.read_text())
+Path(".env.template").resolve().write_text("output")
+""",
+    )
+    _write(repo / "scripts/config/.env.example", "KEY=placeholder")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "wrong template")
+    result = published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), [])
+    assert result["missing_inputs"] == "scripts/.env.example (referenced by scripts/setup.py)"
+    _write(repo / "scripts/.env.example", "KEY=placeholder")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "right template")
+    assert not published.inspect_commit(repo, _git(repo, "rev-parse", "HEAD"), [])["missing_inputs"]
+
+
+def test_template_empty_path_is_relative_until_evaluated():
+    from polyglot_ai.core.review.template_references import python_inputs
+
+    paths, _ = python_inputs(
+        """import pathlib, os
+os.chdir("scripts")
+relative = pathlib.Path()
+absolute = pathlib.Path.cwd()
+os.chdir("config")
+(relative / ".env.example").read_text()
+(absolute / ".env.sample").read_text()
+(absolute / ".env.template").write_text("output")
+""",
+        "setup.py",
+    )
+    assert set(paths) == {"scripts/config/.env.example", "scripts/.env.sample"}

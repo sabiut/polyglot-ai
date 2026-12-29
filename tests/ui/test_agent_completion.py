@@ -2183,3 +2183,153 @@ async def test_plan_answer_interrupted_before_reply_restores_answer_button(qtbot
     assert plan.status == PlanStatus.COMPLETED
     assert "config-new" in provider.requests[-1][-1]["content"]
     assert "config-old" not in str(provider.requests[-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("followup", [True, False])
+async def test_restarted_reply_replaces_incomplete_chat_content(qtbot, followup):
+    class Provider(_Scripted):
+        async def stream_chat(self, **kwargs):
+            if followup and not self.requests:
+                self.requests.append(kwargs["messages"])
+                yield _tool_call(1, "a.py")
+                return
+            if not self.script:
+                yield StreamChunk(delta_content="Completed.", finish_reason="stop")
+                return
+            self.script.clear()
+            yield StreamChunk(delta_content="obsolete attempt", delta_reasoning="obsolete")
+            yield StreamChunk(restart_reply=True)
+            yield StreamChunk(delta_content="Final response.", finish_reason="stop")
+
+    panel, conversation = _panel(qtbot, Provider(["retry"]), _Registry())
+    await panel._stream_response()
+    assert "obsolete" not in str(conversation.messages)
+    assert "obsolete" not in str(_shown(panel))
+    assert "Final response." in _shown(panel)
+
+
+def test_required_check_is_visible_before_approval_as_plain_text(qtbot):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QLabel
+    from polyglot_ai.core.ai.plan_models import PlanStep
+    from polyglot_ai.ui.widgets.plan_step_card import PlanStepCard
+
+    command = 'pytest -k "a<b"'
+    card = PlanStepCard(PlanStep(0, "Verify", "", verification=command))
+    qtbot.addWidget(card)
+    card.show()
+    label = next(label for label in card.findChildren(QLabel) if command in label.text())
+    assert label.isVisible() and label.textFormat() == Qt.TextFormat.PlainText
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("followup", [False, True])
+@pytest.mark.parametrize(
+    "decision",
+    [
+        "Approval is required before I can proceed.",
+        "I need you to grant permission before I can continue.",
+        'DECISION: {"permission_required":true,"question":"Use staging?"}',
+        'Decision: {"permission_required":true}',
+        '**DECISION:** {"permission_required":true}',
+        '1. **Decision:** {"permission_required":true,"question":"Confirm staging access."}',
+        '2) Decision: {"permission_required":true,"question":"May I use staging?"}',
+        'DECISION: {"permission_required":false,"question":"May I deploy?"}',
+        "I need you to grant me permission before I can continue.",
+    ],
+)
+async def test_pending_approval_drops_tool_batch_and_completion_retry(qtbot, followup, decision):
+    from polyglot_ai.ui.panels.chat_review_loop import ReviewLoop
+
+    class Provider(_Scripted):
+        async def stream_chat(self, **kwargs):
+            self.requests.append(kwargs["messages"])
+            if followup and len(self.requests) == 1:
+                yield _tool_call(1, "initial.py")
+                return
+            if len(self.requests) > 1 + int(followup):
+                yield StreamChunk(delta_content="unexpected", finish_reason="stop")
+                return
+            yield StreamChunk(delta_content=decision + "\nSTATUS: completed")
+            yield _tool_call(2, "blocked.py")
+
+    provider = Provider([])
+    registry = _Registry()
+    panel, conversation = _panel(qtbot, provider, registry)
+    await panel._stream_response()
+    assert registry.ran == (["initial.py"] if followup else [])
+    assert not conversation.messages[-1].tool_calls
+    assert len(provider.requests) == 1 + int(followup)
+    assert ReviewLoop._completion(conversation.messages)[0] == "needs_input"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["valid", "invalid", "tools", "text"])
+async def test_invalid_verification_gets_one_draft_only_repair(qtbot, reply):
+    class Provider(_Scripted):
+        async def stream_chat(self, **kwargs):
+            self.requests.append(kwargs)
+            chunk = _tool_call(len(self.requests), "never.py")
+            if len(self.requests) == 2 and reply == "text":
+                yield StreamChunk(delta_content="No draft.", finish_reason="stop")
+                return
+            if len(self.requests) == 1 or reply != "tools":
+                verification = (
+                    "pytest -q"
+                    if len(self.requests) == 2 and reply == "valid"
+                    else "look at the page"
+                )
+                chunk.tool_calls.append(
+                    {
+                        "index": 1,
+                        "id": f"draft{len(self.requests)}",
+                        "function": {
+                            "name": "create_plan",
+                            "arguments": json.dumps(
+                                {"steps": [{"title": "Verify", "verification": verification}]}
+                            ),
+                        },
+                    }
+                )
+            yield chunk
+
+    provider, registry = Provider([]), _Registry()
+    panel, conv = _panel(qtbot, provider, registry, agent=False)
+    panel._plan_mode = True
+    applied = []
+
+    async def apply(text):
+        applied.append(text)
+
+    panel._auto_apply = apply
+    await panel._stream_response()
+    assert len(provider.requests) == 2
+    assert not registry.ran and not applied
+    assert any(
+        m.tool_call_id == "draft1" and "recognized verification" in m.content for m in conv.messages
+    )
+    assert bool(panel._current_plan) == (reply == "valid")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn", [1, 2])
+async def test_reported_ui_copy_does_not_drop_agent_calls(qtbot, turn):
+    class Provider(_Scripted):
+        async def stream_chat(self, **kwargs):
+            self.requests.append(kwargs)
+            n = len(self.requests)
+            if n > turn:
+                yield StreamChunk(delta_content="STATUS: completed", finish_reason="stop")
+                return
+            chunk = _tool_call(n, f"file{n}.py")
+            if n == turn:
+                chunk.delta_content = (
+                    'It shows "Please provide your email" when empty.\nSTATUS: completed'
+                )
+            yield chunk
+
+    provider, registry = Provider([]), _Registry()
+    panel, _ = _panel(qtbot, provider, registry)
+    await panel._stream_response()
+    assert registry.ran == [f"file{n}.py" for n in range(1, turn + 1)]
