@@ -29,6 +29,24 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.64" date="2026-12-30">
+      <description>
+        <p>A plan step that asks for tests, or names a required check,
+        now completes only after that check has actually passed on the
+        files as they are. An edit after a passing run means the check
+        must be run again. Equivalent ways of starting pytest are
+        accepted, and named test reports written by the run do not
+        count as changes.</p>
+        <p>When the agent needs your permission or a decision, it stops
+        and asks before running any tools, in plans and in agent chat.
+        Quoted interface text and documentation examples are not
+        mistaken for a request.</p>
+        <p>A reply that breaks off part way is replaced by the retry
+        rather than added to. Commit inspection now looks for missing
+        environment templates in every published commit, so earlier
+        commits show as pending until they are inspected again.</p>
+      </description>
+    </release>
     <release version="0.18.63" date="2026-12-28">
       <description>
         <p>A task strip above the chat shows what an agent or build loop
