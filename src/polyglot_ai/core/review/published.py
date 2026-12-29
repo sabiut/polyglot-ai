@@ -601,6 +601,7 @@ async def clean_check(root, sha, command, current):
     cannot be copied or a missing program. Only a real run has an outcome.
     """
     from polyglot_ai.core.ai.tool_results import command_outcome
+    from . import execution_checks
     from .loop_verification import runner_results
     from polyglot_ai.core.sandbox import Sandbox
 
@@ -631,8 +632,13 @@ async def clean_check(root, sha, command, current):
             raise NotRun(str(output))
         if outcome == "passed":
             facts = runner_results(output, folder)
-            if facts.failed or facts.php[0] == "failed":
+            summary = facts
+            if facts.summaries and execution_checks.is_check(command):
+                tool, kind, _, _ = execution_checks._describe_check(command)
+                if kind == "test":
+                    summary = facts.for_test(tool)
+            if summary.failed or facts.php[0] == "failed":
                 return "failed"
-            if facts.empty or facts.php[0] == "empty":
+            if summary.empty or facts.php[0] == "empty":
                 return "incomplete"
         return outcome

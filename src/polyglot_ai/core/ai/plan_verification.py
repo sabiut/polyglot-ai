@@ -14,15 +14,12 @@ from polyglot_ai.core.ai.models import Message, ToolCall
 from polyglot_ai.core.ai.plan_models import PlanStep
 from polyglot_ai.core.ai.tool_results import exit_code
 from polyglot_ai.core.review import execution_checks as checks
+from polyglot_ai.core.review import verification_adapters as adapters
 
 _KEY = os.urandom(32)
 # Only these command forms are inferred from prose. Execution identity,
 # target breadth and container scope come from the shared check parser.
-_RUNNER = (
-    r"(?:python3? -m )?(pytest|unittest|phpunit|jest|vitest|npm (?:run )?test|"
-    r"(?:python3? )?manage\.py test|php artisan test|cargo test|dotnet test|"
-    r"go test|make test|rspec)\b"
-)
+_RUNNER = adapters.RUNNER_PATTERN
 _TEST_REQUEST = re.compile(
     r"(?i)^\s*(?:run|execute|rerun)\s+(?:the\s+)?(?:full |entire |all |unit |integration |regression |frontend |backend )*`?"
     rf"(?:tests?\b|suite\b|{_RUNNER})"
@@ -284,7 +281,7 @@ def observe(step: PlanStep, call: ToolCall, result: str, root, before=None) -> d
         if step.verification_mode == "equivalent" and record["passed"]:
             args = json.loads(call.arguments)
             if (args.get("workdir") or ".") == ".":
-                record["pytest_requirement"] = checks.pytest_requirement(args["command"], root)
+                record["equivalent_requirement"] = adapters.requirement(args["command"], root)
         record.pop("output", None)
         if exit_code(result) != 0:
             record["passed"] = False
@@ -302,13 +299,13 @@ def outstanding(step: PlanStep) -> str:
     if step.verification:
         required = checks._check_identity(".", step.verification)
         equivalent = (
-            checks.pytest_requirement(step.verification)
+            adapters.requirement(step.verification)
             if step.verification_mode == "equivalent"
             else None
         )
         if not any(
             required in (c["identity"], c.get("original_identity"))
-            or (equivalent and c.get("pytest_requirement") == equivalent)
+            or (equivalent and c.get("equivalent_requirement") == equivalent)
             for c in step.checks
         ):
             return "Required verification has not passed in the project root: " + step.verification

@@ -116,7 +116,7 @@ class PlanStepCard(QWidget):
             required.setTextFormat(Qt.TextFormat.PlainText)
             required.setWordWrap(True)
             label = (
-                "Equivalent pytest check"
+                "Equivalent test check"
                 if step.verification_mode == "equivalent"
                 else "Required check"
             )

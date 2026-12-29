@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
-import sys
 
 from polyglot_ai.core.ai import tool_results
 from polyglot_ai.core.sandbox import env_command
 from . import loop_verification as verification
+from . import verification_adapters as adapters
 
 
 def _scope_hash(parts: list) -> str:
@@ -446,56 +445,6 @@ def _wrapper_inner(argv):
     return None
 
 
-def _known_python(executable):
-    """Recognize the active interpreter by its installed path, never by basename alone."""
-    path = Path(executable)
-    return path.is_absolute() and path == Path(sys.executable) and path.is_file()
-
-
-def pytest_requirement(command, root=None):
-    """Fingerprint simple local pytest runs. Never unwrap env, containers or selectors."""
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return None
-    if not words:
-        return None
-    exe = words[0]
-    if exe == "pytest":
-        args = words[1:]
-    elif (
-        exe in ("python", "python3")
-        or (root and _known_python(exe) and not (Path(root) / ".venv").exists())
-    ) and words[1:3] == ["-m", "pytest"]:
-        args = words[3:]
-    else:
-        path = Path(exe)
-        if not root:
-            return None
-        folder = Path(root).resolve()
-        executable = folder / path
-        if (
-            executable.parent != folder / ".venv" / "bin"
-            or not executable.is_file()
-            or not os.access(executable, os.X_OK)
-            or executable.parent.is_symlink()
-            or (path.name == "pytest" and executable.is_symlink())
-        ):
-            return None
-        if not (folder / ".venv" / "pyvenv.cfg").is_file() or (folder / ".venv").is_symlink():
-            return None
-        if path.name == "pytest":
-            args = words[1:]
-        elif path.name in ("python", "python3") and words[1:3] == ["-m", "pytest"]:
-            args = words[3:]
-        else:
-            return None
-    args = [arg for arg in args if arg not in {"-q", "--quiet", "-v", "-vv", "-x", "--verbose"}]
-    if any(not re.fullmatch(r"[\w.][\w./-]*", a) or ".." in PurePosixPath(a).parts for a in args):
-        return None
-    return _scope_hash(["pytest", *args])
-
-
 def _local_health(argv):
     # No arbitrary URLs, credentials, uploads, redirects or non-failing HTTP errors.
     return (
@@ -569,7 +518,11 @@ def is_check(command: str, *, root=None) -> bool:
         )
     if inner:
         return is_check(shlex.join(inner))
-    if root and Path(argv[0]).is_absolute() and pytest_requirement(command, root):
+    if adapters.non_execution(argv):
+        return False
+    if adapters.java_test(argv):
+        return True
+    if root and Path(argv[0]).is_absolute() and adapters.requirement(command, root):
         return True
     if argv[0] in {"tox", "nox"}:
         return len(argv) == 1 or (
@@ -583,7 +536,7 @@ def is_check(command: str, *, root=None) -> bool:
         )
     if argv[0] == "curl":
         return _local_health(argv)
-    if _known_python(argv[0]) and argv[1:3] == ["-m", "pytest"]:
+    if adapters.known_python(argv[0]) and argv[1:3] == ["-m", "pytest"]:
         return is_verification_command(shlex.join(["python", *argv[1:]]))
     if verification.php_check(argv) or verification.runner(argv):
         return True
@@ -607,58 +560,14 @@ def is_check(command: str, *, root=None) -> bool:
 
 
 _TEST_TOOLS = frozenset({"tox", "nox", "pytest", "unittest", "jest", "vitest", "rspec", "bats"})
-_TARGET_TOOLS = frozenset({"make", "rake", "mvn", "gradle", "gradlew"})
+_TARGET_TOOLS = frozenset({"make", "rake", "mvn", "mvnw", "gradle", "gradlew"})
 _SUBCOMMAND_TOOLS = frozenset({"cargo", "go", "dotnet", "composer", "next", "manage.py"})
-_SCRIPT_TOOLS = frozenset({"npm", "pnpm", "yarn", "bun"})
+_SCRIPT_TOOLS = adapters.PACKAGE_MANAGERS
 
 
 #: Options that change how a container or a tool runs or reports, not what a
 #: passing check has shown.
 _NEUTRAL_CONTAINER_FLAGS = _CONTAINER_FLAGS - {"--no-deps"}
-_NEUTRAL_TEST_FLAGS = {
-    "pytest": frozenset(
-        {
-            "-q",
-            "-v",
-            "-vv",
-            "--quiet",
-            "--verbose",
-            "-x",
-            "-pno:cacheprovider",
-            "--disable-warnings",
-            "--disable-pytest-warnings",
-        }
-    ),
-    "manage.py": frozenset({"--noinput", "--no-input", "--keepdb", "--failfast"}),
-}
-_NEUTRAL_TEST_OPTIONS = {
-    "pytest": {"-p": r"no:cacheprovider", "--tb": r"auto|long|short|line|native|no"},
-    "manage.py": {"-v": r"[0-3]", "--verbosity": r"[0-3]"},
-}
-
-
-def _without_neutral_options(base: str, args: list[str]) -> list[str]:
-    kept, at = [], 0
-    options = _NEUTRAL_TEST_OPTIONS[base]
-    while at < len(args):
-        if args[at] == "--":
-            return kept + args[at:]
-        option, sep, value = args[at].partition("=")
-        if args[at] in _NEUTRAL_TEST_FLAGS[base]:
-            at += 1
-        elif option in options and sep and re.fullmatch(options[option], value):
-            at += 1
-        elif (
-            option in options
-            and not sep
-            and at + 1 < len(args)
-            and re.fullmatch(options[option], args[at + 1])
-        ):
-            at += 2
-        else:
-            kept.append(args[at])
-            at += 1
-    return kept
 
 
 def _pytest_paths(args):
@@ -690,14 +599,14 @@ def _check_targets(argv: list[str]) -> list[list[str]]:
     if base == "ruff" and args[:1] == ["check"]:
         args = [a for a in args[1:] if a not in {"--no-cache", "-q", "--quiet"}]
     elif base == "pytest":
-        args = _without_neutral_options(base, args)
+        args = adapters.without_neutral_options(base, args)
     elif base == "manage.py" and args[:1] == ["test"]:
         # Labels are dotted names below the project: ``tasks.tests.ApiTests``.
         # Another manage.py is another project.
         root = ["django", argv[0]]
         args = [
             a if a.startswith("-") or "/" in a else a.replace(".", "/") or a
-            for a in _without_neutral_options(base, args[1:])
+            for a in adapters.without_neutral_options(base, args[1:])
         ]
     elif base == "make" and args in (["test"], ["tests"]):
         args = []
@@ -828,16 +737,12 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
         return "HTTP health", "runtime", service, _check_targets(argv)
     php = verification.php_check(argv)
     if evidence is not None:
-        evidence["full"] = _full_suite(base, rest, php)
-        if evidence["full"]:
-            # Canonicalize only coverage fingerprints for known unfiltered
-            # forms. Keep executable paths, exact checks and failure IDs intact.
-            if php:
-                argv = argv[: 1 + int(base == "php") + int(php == "artisan")]
-            elif base in _SCRIPT_TOOLS:
-                argv = [argv[0], "test"]
-            elif base in {"jest", "vitest", "unittest"}:
-                argv = argv[:1]
+        suite = adapters.full_suite(argv, php)
+        evidence["full"] = suite is not None
+        if suite is not None:
+            # Only coverage uses canonical forms. Exact command and failure
+            # identities still refer to the original execution.
+            argv = list(suite)
     if php:
         return php, "lint/type" if php == "pint" else "test", service, _check_targets(argv)
     words = [word for word in rest if not word.startswith("-")]
@@ -855,7 +760,7 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
     else:
         what = ""
     runs_tests = re.search(r"test|spec", what) or (
-        base in ("mvn", "gradle", "gradlew") and re.search(r"check|verify", what)
+        base in adapters.JAVA_TOOLS and re.search(r"check|verify", what)
     )
     if runs_tests:
         kind = "test"
@@ -873,7 +778,7 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
                 base,
                 *[
                     arg
-                    for arg in _without_neutral_options(base, rest)
+                    for arg in adapters.without_neutral_options(base, rest)
                     if not re.fullmatch(r"-r[fEsxXwpaAP]+", arg)
                 ],
             ]
@@ -883,37 +788,6 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
         elif base in _SCRIPT_TOOLS:
             components.update(what.split(":")[1:])
     return f"{base} {what}".strip(), kind, service, _check_targets(argv)
-
-
-def _full_suite(base, args, php):
-    """Only recognize unfiltered invocations. Unknown selectors cannot prove breadth."""
-    if base == "pytest":
-        return all(
-            x == "." or re.fullmatch(r"-r[fEsxXwpaAP]+", x)
-            for x in _without_neutral_options(base, args)
-        )
-    if base == "manage.py" and args[:1] == ["test"]:
-        return not _without_neutral_options(base, args[1:])
-    if php:
-        tail = args[1:] if base == "php" else args
-        if php == "artisan":
-            tail = tail[1:]
-        return all(x in {"--no-coverage", "--no-progress", "--parallel", "--compact"} for x in tail)
-    if base in _SCRIPT_TOOLS:
-        return args in (["test"], ["t"], ["run", "test"], ["run-script", "test"])
-    if base in ("make", "rake", "cargo", "mvn", "gradle", "gradlew", "dotnet"):
-        return args == ["test"]
-    if base == "go":
-        return args == ["test", "./..."]
-    if base == "node":
-        return args == ["--test"]
-    if base == "unittest":
-        return [x for x in args if x not in ("-q", "-v")] in ([], ["discover"])
-    if base == "jest":
-        return all(x in {"--runInBand", "--ci"} for x in args)
-    if base == "vitest":
-        return args in ([], ["run"], ["--run"])
-    return base == "rspec" and not args
 
 
 def _label(value):
@@ -1262,6 +1136,7 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
         tool, kind, service, targets = _describe_check(effective)
         mode = _verification_mode(effective)
         facts = verification.runner_results(output, root)
+        summary_facts = facts.for_test(tool)
         output = verification.plain_output(output)
         observations = facts.observations(mode) if not failed and not unresolved else []
         # The exit code decides whether a check passed. Output the app can't read
@@ -1283,14 +1158,16 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
         if kind == "test":
             details["suite_id"] = _suite_id(effective)
             if not failed and not summary:
-                details.update(reported_tests=facts.count, tests_run=facts.ran)
+                details.update(reported_tests=summary_facts.count, tests_run=summary_facts.ran)
         empty_suite = (
-            summary == "empty" if summary else (not failed and kind == "test" and facts.empty)
+            summary == "empty"
+            if summary
+            else (not failed and kind == "test" and summary_facts.empty)
         )
         if empty_suite:
             passed = False
         expanded = command != effective and is_check(command)
-        if kind == "test" and facts.failed:
+        if kind == "test" and summary_facts.failed:
             passed = False
             observations = []
             details.clear()

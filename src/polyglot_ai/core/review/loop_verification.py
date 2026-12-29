@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 from pathlib import Path, PurePosixPath
+
+from . import verification_adapters as adapters
 
 LABELS = {
     "compose": "Validate the Compose configuration",
@@ -430,6 +432,20 @@ class RunnerResults:
     workflow: tuple[str, ...]
     browser: tuple[str, ...]
     healthy: bool
+    summaries: tuple[tuple[str, adapters.Summary], ...] = ()
+
+    def for_test(self, tool):
+        """Combine the matching native summary with existing cross-runner evidence."""
+        native = adapters.summary_for(tool, self.summaries)
+        if not native:
+            return self
+        return replace(
+            self,
+            failed=self.failed or native.failed,
+            empty=native.empty or (self.empty and not native.ran),
+            count=native.passed or self.count,
+            ran=self.ran and not native.passed,
+        )
 
     def observations(self, mode):
         if mode in ("compose", "migrations"):
@@ -460,6 +476,7 @@ def runner_results(output, root=None):
         tuple(observations("functional", text)),
         tuple(observations("browser", text)),
         bool(text.lstrip().startswith(("{", "[")) and observations("services", text, root)),
+        adapters.summaries(text),
     )
 
 

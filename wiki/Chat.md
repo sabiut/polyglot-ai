@@ -2075,15 +2075,17 @@ A declared check adds to the step's requirements. A step titled “Run
 pytest” with a required check of `ruff check .` needs both checks to pass.
 
 - **Required check** uses `verification_mode: exact`. The command must match
-  exactly. This is the default for older plans, checks other than simple
-  pytest invocations, and requests that explicitly mention pytest.
-- **Equivalent pytest check** uses `verification_mode: equivalent` for simple
-  pytest commands in new AI drafts. For example, `pytest -q` can be
-  satisfied by `pytest`, `pytest -q -x` or `python -m pytest -q`. The
-  project-root working directory and target list must match. Different
-  filters, environment overrides, subfolders and container launches
-  cannot substitute for the declared local command. A failed test still
-  needs a successful rerun of its original command.
+  exactly. Older plans keep this rule. A new draft uses it when you
+  name a recognized runner in the request, when the model specifies an
+  exact check, or when the app cannot establish an equivalent command.
+- **Equivalent test check** uses `verification_mode: equivalent`. A new
+  AI draft can accept a [supported alternative](#framework-verification)
+  for a local project-root test. For example, `pytest -q` can be satisfied
+  by `pytest`, `pytest -q -x` or `python -m pytest -q`. The working
+  directory and targets must match. Changing package managers, adding
+  environment overrides, running in a subfolder or switching to a
+  container does not satisfy the declared local check. A test that ran
+  and failed still needs a successful rerun of its original command.
 - The app recognizes the active Python interpreter by absolute path.
   With a project open, the local `.venv/bin/pytest` and
   `.venv/bin/python -m pytest` launchers can also provide equivalent
@@ -2161,8 +2163,9 @@ Start a title or description with `Run`, `Rerun` or `Execute`. Use `tests`
 for a general check or `the full suite` for an unfiltered run. Specify
 the runner directly or after `with`, `using` or `via`. Supported names
 include `pytest`, `python -m unittest`, `python manage.py test`,
-`phpunit`, `php artisan test`, `jest`, `vitest`, `npm test`, `cargo test`,
-`dotnet test`, `go test ./...`, `make test` and `rspec`.
+`phpunit`, `php artisan test`, `vendor/bin/pest`, `jest`, `vitest`, `node --test`,
+`npm test`, `pnpm test`, `mvn test`, `./gradlew test`, `dotnet test`,
+`go test ./...`, `cargo test`, `make test` and `rspec`.
 
 Join required runners with `and` or commas. Each needs a passing result.
 An intervening action such as “fix failures” or “report results” leaves
@@ -2183,16 +2186,50 @@ and mysteryrunner” pauses the step, even without the word “full”.
 Use separate steps for conditional choices or complex arguments. Free-form
 prose outside these patterns may not create a test requirement.
 
-**Equivalent full-suite commands**
+### Framework verification
 
-For an inferred test requirement, the app accepts recognized unfiltered
-forms of the same runner in the same scope. Examples include `npm test`
-and `npm run test`, `jest` and `jest --runInBand`, `python -m unittest`
-and `python -m unittest discover`, and `php artisan test` with or without
-`--parallel`. A filtered run cannot establish full coverage. An exact
-**Required check** still requires the original command in the project root. If a test
-actually failed, the original command must pass again in its original
-directory.
+Plan steps and review loops recognize tests from the executed command.
+A repository can use several frameworks in one step. For example, “Run
+the full suite with go test ./... in api and npm test in frontend”
+requires both checks in their respective directories. No framework
+setting or repository-wide language choice is needed.
+
+| Framework | Example check | Equivalent full run | What leaves the original check outstanding |
+|---|---|---|---|
+| Python | `python -m unittest` | `python -m unittest discover` | A single test module |
+| Python | `python manage.py test` | `python manage.py test --noinput` | A single Django app |
+| Node.js | `npm test` | `npm run test` | Switching to pnpm or selecting one file |
+| Node.js | `jest` or `vitest` | `jest --ci` or `vitest run`, respectively | Filtering by test name |
+| PHP | `php artisan test` | `php artisan test --parallel` | `--filter` or an unreadable Artisan summary |
+| PHP | `vendor/bin/phpunit` | `vendor/bin/phpunit --no-coverage` | Switching to Pest or listing tests |
+| Java | `mvn test` | `mvn -q test` | `-Dtest=Users` or `-DskipTests` |
+| Java | `./gradlew test` | `./gradlew --no-daemon test` | A different launcher or a dry run |
+| Go | `go test ./...` | `go test -v ./...` | One package, `-run`, compilation only or listing tests |
+| .NET | `dotnet test` | `dotnet test --verbosity minimal` | `--filter`, a specific project or listing tests |
+
+These examples apply to equivalent checks and inferred full-suite
+requests. An exact check keeps the specified command. A blocked or
+missing runner can be retried only with evidence covering the requested
+tests and location. A nonzero exit or recognized failure summary stays
+outstanding until that command passes. Output that explicitly reports
+no executed tests cannot verify the suite.
+
+The report reads runner summaries before long logs are shortened.
+It uses reported test counts where available. A Go package marked
+`ok` does not establish a count of individual tests. A multi-module
+build may repeat totals, so the report avoids adding those figures
+together. A quiet zero exit can count as a command success without
+proving a particular test count or an end-to-end workflow.
+
+The app relies on the runner's output. For example, a Node.js test
+launcher may report one passing test file even when the file contains
+only skipped cases. For a skip-sensitive check, use a test script that
+prints individual TAP results and the final pass and skip counts. The
+adapter treats an explicit zero-pass TAP summary as incomplete.
+
+These rules classify evidence. Tool approval settings still determine
+whether a command can run. The app does not install runtimes or infer
+what a custom package script actually executes.
 
 **Container locations**
 

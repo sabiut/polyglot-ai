@@ -64,16 +64,15 @@ def parse_plan_from_tool_call(arguments: str, original_request: str = "", *, roo
         if not verification:
             mode = "exact"
         if verification is not None:
-            from polyglot_ai.core.review.execution_checks import is_check, pytest_requirement
+            from polyglot_ai.core.review.execution_checks import is_check
+            from polyglot_ai.core.review.verification_adapters import default_mode
 
             if not isinstance(verification, str) or not is_check(verification, root=root):
                 raise InvalidVerification(
                     f"Step {i + 1} needs a recognized verification command. Use a supported command such as pytest -q. Keep manual instructions in the description."
                 )
-            if not pytest_requirement(verification) or re.search(
-                r"(?i)\bpytest\b", original_request
-            ):
-                mode = "exact"
+            if mode == "equivalent":
+                mode = default_mode(verification, original_request)
         steps.append(
             PlanStep(
                 index=i,
