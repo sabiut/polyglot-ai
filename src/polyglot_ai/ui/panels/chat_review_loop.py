@@ -56,6 +56,7 @@ from polyglot_ai.core.review.execution_checks import (
     _container_command,
     _describe_check as _describe_check,
     _resolve_check,
+    prepare_check,
     _scope_hash,
     _without_variables,
     check_command,
@@ -1585,6 +1586,10 @@ class ReviewLoop:
         # Both snapshotting and checking Git can take long enough for new instructions.
         if call.function_name not in _REVIEW_TOOLS and chat_queue.pending(self.panel):
             return tool_results.DeferredTool()
+        if command:
+            self.check_commands[call.id] = prepare_check(
+                call, self.panel._get_project_root(), resolved=(command, effective)
+            )
         output = await self._registry.execute(call.function_name, arguments)
         self._count_read("builder", call.function_name, arguments, output)
         self.ensure_active()
@@ -2237,7 +2242,9 @@ class ReviewLoop:
         ]
         if state.round and found:
             for check in state.checks:
-                if any(item["identity"] == check.get("identity") for item in found):
+                if any(
+                    verification.check_key(item) == verification.check_key(check) for item in found
+                ):
                     check["after_review"] = True
             state.evidence_verified = False
             for row in state.requirements:

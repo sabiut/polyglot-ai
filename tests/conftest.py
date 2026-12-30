@@ -114,6 +114,20 @@ class MemoryKeyring(keyring.backend.KeyringBackend):
 
 
 @pytest.fixture(autouse=True)
+def _no_machine_npm_settings(monkeypatch, tmp_path):
+    """Keep this machine's npm settings from deciding whether a check counts.
+
+    ``if-present`` in the developer's own ``~/.npmrc`` or environment makes
+    npm scripts optional, which changes what a quiet exit proves.
+    """
+    for name in list(os.environ):
+        if name.lower().startswith("npm_config_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("NPM_CONFIG_USERCONFIG", str(tmp_path / "no-user-npmrc"))
+    monkeypatch.setenv("NPM_CONFIG_GLOBALCONFIG", str(tmp_path / "no-global-npmrc"))
+
+
+@pytest.fixture(autouse=True)
 def memory_keyring(monkeypatch):
     """No test reaches the developer's own keyring by accident.
 

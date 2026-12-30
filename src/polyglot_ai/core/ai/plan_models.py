@@ -93,6 +93,9 @@ class PlanStep:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PlanStep:
+        from polyglot_ai.core.review.execution_checks import restore_pending_exact_scope
+        from polyglot_ai.core.review.loop import _valid_check
+
         step = cls(
             index=data["index"],
             title=data["title"],
@@ -111,6 +114,13 @@ class PlanStep:
             and isinstance(c.get("identity"), str)
             and isinstance(c.get("command"), str)
         ]
+        for check in step.checks:
+            if "pending_exact_scope" in check and not _valid_check(check):
+                # A damaged fingerprint cannot authorize an alternate
+                # launch. The original command still needs a rerun.
+                check.pop("pending_exact_scope")
+            else:
+                restore_pending_exact_scope(check)
         if step.status == PlanStepStatus.NEEDS_INPUT:
             step.ask(step.result or "")
         return step

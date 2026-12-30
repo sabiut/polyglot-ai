@@ -13033,7 +13033,7 @@ def test_compose_file_retry_uses_selected_service_and_saved_identity(tmp_path, s
         ("unsafe.yml", ""),
         ("ci.yml:other.yml", ""),
         ("ci.yml,other.yml COMPOSE_PATH_SEPARATOR=,", ""),
-        ("ci.yml", "-f ci.yml"),
+        ("ci.yml", "-f missing.yml"),
         ("", ""),
         ("-", ""),
     ],
@@ -13050,6 +13050,25 @@ def test_compose_file_retry_rejects_unresolved_selection(tmp_path, selector, opt
         assert not checks_run(
             _command_result(command + suffix, "3 passed"), {"check": "snapshot"}, root=root
         )
+
+
+@pytest.mark.parametrize("suffix", ["", " pytest"])
+def test_compose_run_cli_file_controls_service_even_with_env_selector(tmp_path, suffix):
+    safe = "services:\n  backend:\n    image: python\n    command: [pytest]\n"
+    (tmp_path / "ci.yml").write_text(safe)
+    (tmp_path / "blocked.yml").write_text(safe + "    entrypoint: echo\n")
+    for env_file, cli_file, allowed in (
+        ("ci.yml", "ci.yml", True),
+        ("blocked.yml", "ci.yml", True),
+        ("ci.yml", "blocked.yml", False),
+    ):
+        command = (
+            f"env COMPOSE_FILE={env_file} docker compose -f {cli_file} run --rm backend{suffix}"
+        )
+        results = _service_result(tmp_path, command, "3 passed")
+        assert bool(results) is allowed
+        if allowed:
+            assert results[0]["passed"]
 
 
 @pytest.mark.parametrize(

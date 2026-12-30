@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
 import re
 from pathlib import Path, PurePosixPath
@@ -298,11 +298,13 @@ def runner(argv: list[str]) -> str:
         base = PurePosixPath(rest[0]).name
     if base == "playwright" and rest[:1] == ["test"]:
         return "browser"
-    if base in ("npm", "pnpm", "yarn", "bun"):
-        if rest[:1] == ["run"]:
-            rest = rest[1:]
-        if rest[:1] in (["test:e2e"], ["e2e"], ["smoke"], ["test:smoke"]):
-            return "functional"
+    if (script := adapters.package_script(argv)) and script.name in {
+        "test:e2e",
+        "e2e",
+        "smoke",
+        "test:smoke",
+    }:
+        return "functional"
     if re.fullmatch(
         # A version may follow: a repaired script is often saved as smoke_v2.py.
         r"(?:smoke[_-]?test|test[_-]?smoke|e2e|test[_-]?e2e|smoke)(?:[_-]?v?\d+)?"
@@ -315,11 +317,20 @@ def runner(argv: list[str]) -> str:
     return ""
 
 
+# The smoke protocol uses whole lines. A test name or a log message
+# mentioning a failure is not a harness verdict.
+_WORKFLOW_MARKER = re.compile(
+    r"^(PASS|FAIL|FAILED)[ \t]+(runtime|functional|browser|persistence)[ \t]*\r?$", re.M
+)
+
+
 def failed_test_summary(output: str) -> bool:
     """Only a runner summary, never a test title containing the word failed."""
     from polyglot_ai.core.ai.test_results import failure_count
 
-    return failure_count(output) > 0
+    return failure_count(output) > 0 or any(
+        verdict != "PASS" for verdict, _ in _WORKFLOW_MARKER.findall(output)
+    )
 
 
 def ran_nothing(output: str) -> bool:
@@ -410,7 +421,7 @@ def observations(mode: str, output: str, root=None) -> list[str]:
         return []
     passed = bool(re.search(r"\b[1-9]\d* passed\b", output))
     # A project's smoke harness may report individual completed assertions.
-    tags = set(re.findall(r"(?m)^PASS (runtime|functional|browser|persistence)\s*$", output))
+    tags = {tag for verdict, tag in _WORKFLOW_MARKER.findall(output) if verdict == "PASS"}
     if passed:
         tags.add(mode)
     if "browser" in tags:
@@ -433,19 +444,57 @@ class RunnerResults:
     browser: tuple[str, ...]
     healthy: bool
     summaries: tuple[tuple[str, adapters.Summary], ...] = ()
+    skipped: bool = False
+    npm_launches: frozenset[str] = frozenset()
+    unmatched_filter: bool = False
+    failed_goals: tuple[str, ...] = ()
+    passed_goals: tuple[str, ...] = ()
 
-    def for_test(self, tool):
-        """Combine the matching native summary with existing cross-runner evidence."""
-        native = adapters.summary_for(tool, self.summaries)
-        if not native:
-            return self
-        return replace(
-            self,
-            failed=self.failed or native.failed,
-            empty=native.empty or (self.empty and not native.ran),
-            count=native.passed or self.count,
-            ran=self.ran and not native.passed,
-        )
+    def for_command(self, argv, tool, *, failed=False, optional=None, config=None):
+        """Use the same execution proof in plans, reviews and clean copies."""
+        config = config or adapters.npm_config(argv)
+        if self.unmatched_filter and argv and PurePosixPath(argv[0]).name == "pnpm":
+            return adapters.Summary(
+                adapters.Result.FAILED if failed or self.failed else adapters.Result.INCOMPLETE
+            )
+        if config.usage and not failed and not self.failed:
+            return adapters.Summary(adapters.Result.INCOMPLETE)
+        optional = optional or config.needs_proof
+        script = adapters.package_script(argv) if optional else None
+        if script and not script.test:
+            if failed or self.failed:
+                return adapters.Summary(adapters.Result.FAILED)
+            # A launch message only proves a real shell was handed the script.
+            if config.unproven_shell or not script.was_launched(self.npm_launches, config):
+                return adapters.Summary(adapters.Result.INCOMPLETE)
+            return adapters.Summary(adapters.Result.PASSED)
+        result = self.for_test(tool, failed=failed, require_summary=optional)
+        if config.multiple_packages and config.unproven_shell and result.command_passed:
+            # An aggregate count from a sibling cannot vouch for a package
+            # whose script may never have started.
+            return adapters.Summary(adapters.Result.INCOMPLETE)
+        return result
+
+    def for_test(self, tool, *, failed=False, require_summary=False):
+        """Classify once for plan steps, review checks and clean copies."""
+        # An unnamed clean-copy setup script may itself invoke PHP tests.
+        if failed or self.failed or (not tool and self.php[0] == "failed"):
+            return adapters.Summary(adapters.Result.FAILED)
+        if tool in ("artisan", "phpunit", "pest", "pint"):
+            status, count = self.pint if tool == "pint" else self.php
+            return adapters.Summary(adapters.Result(status), count)
+        if native := adapters.summary_for(tool, self.summaries):
+            return native
+        if self.empty or (not tool and self.php[0] == "empty"):
+            return adapters.Summary(
+                adapters.Result.SKIPPED if self.skipped else adapters.Result.EMPTY
+            )
+        if self.count:
+            return adapters.Summary(adapters.Result.PASSED, self.count, self.ran)
+        if require_summary:
+            # npm --if-present returns zero even when there is no script.
+            return adapters.Summary(adapters.Result.INCOMPLETE)
+        return adapters.Summary()
 
     def observations(self, mode):
         if mode in ("compose", "migrations"):
@@ -466,6 +515,7 @@ def runner_results(output, root=None):
         return saved
     text = plain_output(output)
     count, ran = _reported_tests(text)
+    markers = set(_WORKFLOW_MARKER.findall(text))
     return RunnerResults(
         php_summary("phpunit", text),
         php_summary("pint", text),
@@ -477,6 +527,11 @@ def runner_results(output, root=None):
         tuple(observations("browser", text)),
         bool(text.lstrip().startswith(("{", "[")) and observations("services", text, root)),
         adapters.summaries(text),
+        bool(re.search(r"\b[1-9]\d* skipped\b", text)),
+        adapters.npm_launches(text),
+        bool(re.search(r"(?im)^\s*No projects matched the filters?\b", text)),
+        tuple(sorted({goal for verdict, goal in markers if verdict != "PASS"})),
+        tuple(sorted(goal for verdict, goal in markers if verdict == "PASS")),
     )
 
 
@@ -565,12 +620,17 @@ def instructions(state) -> str:
     )
 
 
+def check_key(check):
+    """A command's citations and retries belong to the stack it actually targeted."""
+    return check.get("identity") or check["command"], check.get("compose_project", "")
+
+
 def assign_ids(previous, found):
     """Keep citations attached to a command across reruns and reordered checks."""
     next_id = max((c.get("check_id", 0) for c in previous), default=0)
     known = {}
     for check in [*previous, *found]:
-        key = check.get("identity") or check["command"]
+        key = check_key(check)
         if "check_id" not in check:
             if key not in known:
                 next_id += 1
