@@ -111,6 +111,11 @@ def plan(task: str, paths=(), *, required=False) -> list[str]:
     return [key for key, needed in goals.items() if needed]
 
 
+def without_attachments(text: str) -> str:
+    """Recover the instruction from older transcripts and follow-up answers."""
+    return re.split(r"\n\n(?:--- |\[?Attached: )", text, maxsplit=1)[0].strip()
+
+
 def request_text(state) -> str:
     """Use the original instructions and clarifications, excluding attached file bodies."""
     dropped = [row for row in state.requirements if row.get("user_withdrawn")]
@@ -118,8 +123,12 @@ def request_text(state) -> str:
     # The message that dropped it names it too.
     notes = [row.get("note", "") for row in dropped]
     kept = []
-    for text in (state.task, *(row["text"] for row in state.requirements), *state.answers):
-        text = text.split("\n\n--- ", 1)[0].strip()
+    for text in (
+        state.test_instruction or state.task,
+        *(row["text"] for row in state.requirements),
+        *state.answers,
+    ):
+        text = without_attachments(text)
         if text and text not in gone and not any(note.endswith(": " + text) for note in notes):
             kept.append("\n".join(line for line in text.splitlines() if line.strip() not in gone))
     return "\n".join(kept)
@@ -569,6 +578,60 @@ def verified(state):
 def missing(state):
     done = verified(state)
     return [g for g in state.verification_plan if g not in done]
+
+
+OUTSIDE_TEST_REQUEST = "Blocked: run only the requested tests in the requested location."
+
+
+def requested_tests(state):
+    """Only a standalone test request has a command obligation here.
+
+    Explicit workflow verification (the report action) keeps its functional
+    goals. For a test-only turn reuse Plan's runner and location matching.
+    """
+    if not state.verification_only:
+        return ""
+    from .task_routing import Route, instruction, route
+
+    if state.test_instruction:
+        return instruction(state.test_instruction)
+    text = without_attachments(state.task)
+    return instruction(text) if route(text) == Route.VERIFY else ""
+
+
+def test_launch(state, call, root):
+    """Use the same preflight as Plan, including the resolved Compose runner."""
+    from polyglot_ai.core.ai.plan_models import PlanStep
+    from polyglot_ai.core.ai.plan_verification import retry_commands
+
+    step = PlanStep(index=0, title=requested_tests(state), description="")
+    step.checks = list(state.checks)
+    prepared = {}
+    if not retry_commands([call], root, step=step, snapshots=prepared):
+        return "", ""
+    return prepared[0].command, prepared[0].effective
+
+
+def test_request_gap(state):
+    if not (request := requested_tests(state)):
+        return ""
+    from polyglot_ai.core.ai.plan_models import PlanStep
+    from polyglot_ai.core.ai.plan_verification import outstanding
+
+    step = PlanStep(index=0, title=request, description="")
+    step.checks = current(state)
+    return outstanding(step)
+
+
+def unverified_request(state):
+    active = [
+        row
+        for row in state.requirements
+        if row.get("status") != "withdrawn" and not row.get("user_withdrawn")
+    ]
+    return bool(not state.audit and state.rounds and active) and all(
+        row.get("status") == "unverified" and not row.get("user_accepted") for row in active
+    )
 
 
 def local_passed(state):
@@ -1028,7 +1091,7 @@ def level(state) -> int:
     if invalidated(state) or not state.checks_ok() or not current(state):
         return 1
     done = verified(state)
-    if runtime_unconfirmed(state):
+    if runtime_unconfirmed(state) or unverified_request(state):
         return 2
     # A library or command-line tool has nothing to start.
     if "runtime" not in done and ("runtime" in state.verification_plan or "functional" not in done):
@@ -1088,6 +1151,14 @@ def summary(state, *, show_count=True) -> str:
     checks = cited_checks(state)
     if state.checks and show_count:
         lines.append(f"Checks passed on these files · {len(checks)}/{len(state.checks)}")
+    if unverified_request(state) and checks:
+        lines.append(
+            "The checks passed locally. The reviewer could not verify the requested outcome."
+            if state.checks_ok()
+            else "The requested outcome remains unverified."
+        )
+    if gap := test_request_gap(state):
+        lines.append(gap)
     if gaps := missing(state):
         lines.append("Verification incomplete · " + ", ".join(LABELS[g] for g in gaps))
     rows = list(evidence_rows(state))
@@ -1117,6 +1188,8 @@ def summary(state, *, show_count=True) -> str:
                     details.append(f"{ref} ({count} {unit})")
             else:
                 details.append(ref)
+        if unverified_request(state) and label == LABELS["functional"]:
+            label = "Application smoke or browser workflow (separate from the request)"
         result = "passed" if refs else "not verified"
         lines.append(f"| {label} — {result} | {', '.join(details) or '—'} |")
     if rows:

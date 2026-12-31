@@ -493,6 +493,7 @@ class ChatPanel(QWidget):
         self._workflow_running = False
         self._workflow_task: asyncio.Task | None = None
         self._workflow_read_only = False
+        self._inspection_request = None
         # Set while a workflow whose steps name their own models runs
         # (see ``chat_workflows``): the model to return to afterwards.
         self._workflow_models: dict | None = None
@@ -1769,7 +1770,7 @@ class ChatPanel(QWidget):
         self._search_mode = not self._search_mode
 
     def _plan_call(self, calls):
-        if self._workflow_read_only:
+        if self._read_only_turn:
             return None
         return next((call for call in calls if call.function_name == "create_plan"), None)
 
@@ -2154,9 +2155,28 @@ class ChatPanel(QWidget):
             if hasattr(window, "_plan_panel"):
                 window._plan_panel.update_plan()
 
+    @property
+    def _read_only_turn(self):
+        return self._workflow_read_only or (
+            self._inspection_request is not None
+            and not self._workflow_running
+            and self._current_conversation is not None
+            and any(m is self._inspection_request for m in self._current_conversation.messages)
+        )
+
     def _start_stream_task(self) -> None:
         from polyglot_ai.core.async_utils import safe_task
 
+        # Retries may end in a tool result, an app nudge or a restored
+        # transcript. Permissions belong to the initiating user message.
+        messages = self._current_conversation.messages if self._current_conversation else []
+        request = next(
+            (m for m in reversed(messages) if m.role == "user" and m.origin != "app"), None
+        )
+        self._inspection_request = request if request and request.origin == "user:inspect" else None
+        if request and request.origin == "user:directory" and request is messages[-1]:
+            self._answer_directory(request.content, replay=True)
+            return
         self._drop_paused_run()
         self._invalidate_revised_plan()
         self._conversation_owner()
@@ -2541,7 +2561,7 @@ class ChatPanel(QWidget):
 
     # ─── Send / Stream ──────────────────────────────────────────────
 
-    def _start_loop_from_input(self, task, original, overrides=None):
+    def _start_loop_from_input(self, task, original, overrides=None, *, verify=False):
         """Consume the same attachments for Loop, /loop and /audit only after acceptance."""
         from polyglot_ai.ui.panels.chat_review_loop import start_loop
 
@@ -2552,9 +2572,11 @@ class ChatPanel(QWidget):
             self,
             task,
             overrides=overrides,
+            verification_only=verify,
             attachments=(extra, images),
             again=lambda: self._send_unchanged(
-                original, lambda: self._start_loop_from_input(task, original, overrides)
+                original,
+                lambda: self._start_loop_from_input(task, original, overrides, verify=verify),
             ),
         ):
             self._attachments.clear()
@@ -2582,6 +2604,42 @@ class ChatPanel(QWidget):
     def _owns_conversation(self):
         owner = self._conversation_owner()
         return owner is None or owner.matches(self)
+
+    def _answer_directory(self, text, *, replay=False):
+        """The selected project is the default working directory for shell tools."""
+        from polyglot_ai.core.async_utils import safe_task
+
+        root = self._get_project_root()
+        answer = (
+            f"The current project working directory is `{root}`."
+            if root
+            else "No project folder is open."
+        )
+        if not replay:
+            self._input.clear()
+        self._welcome.hide()
+        self._drop_paused_run()
+        self._pending_turn = None
+        if self._current_conversation is None:
+            model, display = self._get_selected_model()
+            self._current_conversation = Conversation(model=model or display or "")
+            self._persisted_message_count = 0
+        self._conversation_owner()
+        self._history_generation += 1
+        if not replay:
+            self._current_conversation.messages.append(
+                Message(role="user", content=text, origin="user:directory")
+            )
+            self._add_message_widget("user", text)
+        self._current_conversation.messages.append(
+            Message(role="assistant", content=answer, origin="app")
+        )
+        self._add_message_widget("assistant", answer)
+        self._invalidate_revised_plan()
+        if self._db:
+            self._stream_task = safe_task(
+                self._persist_conversation(), name="save_directory_answer"
+            )
 
     def _on_send(self) -> None:
         text = self._input.toPlainText().strip()
@@ -2647,12 +2705,20 @@ class ChatPanel(QWidget):
             if handle_slash_command(self, text):
                 return
 
+        from polyglot_ai.core.review.task_routing import Route, route
+
+        intent = route(text, attached=self._attachments.has_pending())
+        loop = self._loop_enabled()
+        if intent == Route.DIRECTORY and (loop or not self._plan_mode):
+            self._answer_directory(text)
+            return
+
         if not self._provider_manager or not self._provider_manager.has_providers:
             self._add_system_message("Please sign in with ChatGPT or add an API key in Settings.")
             return
 
-        if self._loop_enabled():
-            self._start_loop_from_input(text, text)
+        if loop and intent != Route.INSPECT:
+            self._start_loop_from_input(text, text, verify=intent == Route.VERIFY)
             return
 
         full_id, display_model = self._get_selected_model()
@@ -2693,6 +2759,7 @@ class ChatPanel(QWidget):
         user_msg = Message(
             role="user",
             content=content,
+            origin="user:inspect" if loop and intent == Route.INSPECT else "user",
             attachments=message_attachments if message_attachments else None,
         )
         self._current_conversation.messages.append(user_msg)
@@ -2783,7 +2850,7 @@ class ChatPanel(QWidget):
     def _expect_turn(self, pending: PendingTurn):
         """Bind Continue to this precise transcript, including any delivered correction."""
         messages = self._current_conversation.messages if self._current_conversation else []
-        builder = self._review_loop and not self._workflow_read_only
+        builder = self._review_loop and not self._read_only_turn
         self._pending_turn = ResumePoint.capture(
             pending,
             messages,
@@ -2930,7 +2997,7 @@ class ChatPanel(QWidget):
         # Plan mode: instruct AI to use create_plan tool
         if not can_use_tools:
             system_prompt = (system_prompt or "") + _NO_TOOLS_INSTRUCTION
-        elif self._workflow_read_only:
+        elif self._read_only_turn:
             system_prompt += "\nRead-only review. Inspect project files and Git history only. Do not make changes."
         elif self._plan_mode:
             plan_instruction = (
@@ -2957,7 +3024,7 @@ class ChatPanel(QWidget):
             system_prompt = (system_prompt or "") + builder_instruction(self)
 
         # Web search mode: instruct AI to use web_search tool
-        if can_use_tools and not self._workflow_read_only and getattr(self, "_search_mode", False):
+        if can_use_tools and not self._read_only_turn and getattr(self, "_search_mode", False):
             search_instruction = (
                 "\n\n[WEB SEARCH ENABLED] You have access to the web_search tool. "
                 "When the user asks about recent events, current information, documentation, "
@@ -3126,7 +3193,7 @@ class ChatPanel(QWidget):
             if (
                 full_content
                 and not waiting
-                and not self._workflow_read_only
+                and not self._read_only_turn
                 and outcome == StreamOutcome.COMPLETED
                 and not tool_acc.incomplete
                 and not (
@@ -3285,12 +3352,24 @@ class ChatPanel(QWidget):
             or self._busy_with_run("edit a message")
         ):
             return
+        from polyglot_ai.core.review.task_routing import Route, route
+
+        intent = route(new_text, attached=bool(msg.attachments or msg.saved_images))
+        origin = "user"
+        if intent == Route.DIRECTORY and not self._plan_mode:
+            origin = "user:directory"
+        elif msg.origin in ("user:inspect", "user:directory") or (
+            self._loop_enabled() and intent == Route.INSPECT
+        ):
+            # Editing an inspection cannot silently upgrade it to a writable Agent turn.
+            origin = "user:inspect"
         self._revise_transcript(
             messages[:index]
             + [
                 Message(
                     role="user",
                     content=new_text.strip(),
+                    origin=origin,
                     attachments=msg.attachments,
                     saved_images=msg.saved_images,
                 )
@@ -3523,7 +3602,7 @@ class ChatPanel(QWidget):
         Not when the model has said how the work ended either: a builder
         that needs a decision must not go on to call the work completed.
         """
-        if not (self._agent_mode and (progress.rounds or progress.resumed)):
+        if self._read_only_turn or not (self._agent_mode and (progress.rounds or progress.resumed)):
             return False
         # A workflow's steps say what comes next; a review loop's builder
         # still checks its own work before the reviewer sees it.
@@ -3885,8 +3964,7 @@ class ChatPanel(QWidget):
             is_mcp = self._mcp_client and self._mcp_client.is_mcp_tool(tool_call.function_name)
 
             if (
-                self._workflow_read_only
-                and (is_mcp or tool_call.function_name not in _REVIEW_TOOLS)
+                self._read_only_turn and (is_mcp or tool_call.function_name not in _REVIEW_TOOLS)
             ) or (
                 self._review_loop
                 and self._review_loop.state.checks_only
@@ -3951,6 +4029,26 @@ class ChatPanel(QWidget):
                 self._defer_tool(conversation, tool_call)
                 continue
             if needs_approval:
+                if self._review_loop and tool_call.function_name == "shell_exec":
+                    from polyglot_ai.core.review import loop_verification as verification
+
+                    loop = self._review_loop
+                    if verification.requested_tests(loop.state):
+                        _, eligible = await asyncio.to_thread(
+                            verification.test_launch,
+                            loop.state,
+                            tool_call,
+                            self._get_project_root(),
+                        )
+                        await validate_binding()
+                        if not eligible:
+                            loop.check_commands[tool_call.id] = ("", "")
+                            result = verification.OUTSIDE_TEST_REQUEST
+                            self._add_tool_activity(tool_call.function_name, "", result)
+                            conversation.messages.append(
+                                Message(role="tool", content=result, tool_call_id=tool_call.id)
+                            )
+                            continue
                 approved = await self._request_tool_approval(tool_call.function_name, arguments)
                 await validate_binding()
                 if not approved:
@@ -4267,7 +4365,7 @@ class ChatPanel(QWidget):
                 return tool_calls_list
             if tool_acc.incomplete or not full_content.strip():
                 return None
-            if not draft_only and not waiting and not self._workflow_read_only:
+            if not draft_only and not waiting and not self._read_only_turn:
                 await self._auto_apply(full_content)
             return []
         except asyncio.CancelledError:
@@ -4511,7 +4609,7 @@ class ChatPanel(QWidget):
         # the AI call doesn't block the next user message.
         if just_created:
             has_user = any(m.role == "user" for m in conv.messages)
-            has_assistant = any(m.role == "assistant" for m in conv.messages)
+            has_assistant = any(m.role == "assistant" and m.origin != "app" for m in conv.messages)
             if has_user and has_assistant:
                 from polyglot_ai.core.async_utils import safe_task
 
@@ -5095,8 +5193,8 @@ class ChatPanel(QWidget):
         if not model_catalog.supports_tools(model_id, provider_name):
             return None
         verification_only = self._review_loop and self._review_loop.state.checks_only
-        if self._workflow_read_only or verification_only:
-            allowed = _REVIEW_TOOLS if self._workflow_read_only else _REVIEW_TOOLS | {"shell_exec"}
+        if self._read_only_turn or verification_only:
+            allowed = _REVIEW_TOOLS if self._read_only_turn else _REVIEW_TOOLS | {"shell_exec"}
             return [
                 tool
                 for tool in self._tools or []

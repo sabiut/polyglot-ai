@@ -1089,6 +1089,25 @@ def _literal_command(text):
     return None
 
 
+def is_test_request(text: str) -> bool:
+    """Recognize Plan's test instructions even when coverage needs clarification."""
+    return bool(_TEST_REQUEST.match(text) or _literal_command(text))
+
+
+def request_prose(text: str) -> str:
+    """Hide quoted arguments and inline commands when looking for another instruction."""
+    return re.sub(r"\x60[^\x60\n]*\x60", "_", _outside_quotes(text))
+
+
+def normalize_request(text: str) -> str:
+    """Collapse prose whitespace without rewriting a quoted selector."""
+    return re.sub(
+        rf"(?:{_PROTECTED.pattern})|\s+",
+        lambda m: " " if m[0].isspace() else m[0],
+        text.strip(),
+    )
+
+
 def _step_requirements(step):
     """One collection of prose obligations for preflight and completion.
 

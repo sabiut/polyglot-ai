@@ -1262,6 +1262,52 @@ reviews the changes, and the first fixes what the reviewer found. The two
 take turns until the reviewer approves, or the loop stops and says why.
 Either model can take either role.
 
+### What happens when Loop is on
+
+You can keep Loop enabled while asking questions. The app uses the words
+in your new message to decide how to handle it. It checks for pending
+answers and slash commands first.
+
+| Example | What happens |
+|---|---|
+| “What is our working directory?” or `pwd` | The app shows the selected project folder immediately and saves the exchange in chat. No model, shell command or review round is needed. |
+| “How do I build and run the project?” or “What was the last commit and what did it change?” | The selected chat model can inspect files and Git history. It cannot run commands, edit files or create a plan during this turn. |
+| “Review my changes” | Choose **Audit first** for an independent inspection before selecting any fixes. |
+| “Run pytest in the backend container” | A verification-only loop checks the named runner and location, with the usual approvals. It cannot edit source through the file tools or prepare a commit. |
+| “Run pytest -q” or “Run the tests, please” | The same verification rules apply to command flags, quoted selectors and requests to summarize the results. |
+| “Fix the login and run the tests” | The normal builder and reviewer work through the request together. |
+
+The directory answer describes the project's default working folder. A terminal
+may have changed folders independently. A directory question with an attachment goes
+to read-only chat so the model can inspect it. A screenshot reporting an
+unresolved fix can still start a build loop. Use `/loop` for an explicit build loop or
+`/audit` to request an audit. A reply to a paused loop still answers that loop.
+
+**Regenerate** repeats a local directory lookup locally. An inspection stays
+read-only after tool replies, after reopening the saved conversation and
+even if you turn Loop off. Editing an inspection keeps that restriction.
+Send a new message to request file changes.
+
+Automatic routing recognizes common English requests. Ambiguous tasks can
+still enter the normal loop. A standalone test request uses the same test
+coverage and location rules as Plan. Attaching a PDF, screenshot or text
+file does not change which tests you asked for. The original request stays
+with the saved loop. Your saved build settings stay unchanged.
+Test programs can have side effects, so run them against disposable data.
+
+If a reviewer cannot verify any requirement, a passing application check
+can still appear in the report with its actual result. The report separates
+that success from proof of the request. If the reviewer says “approve”
+but marks every active requirement unverified, the loop asks for clarification
+and leaves the changes unapproved. A checklist with both met and unverified
+items still follows your existing evidence settings. When two reviews have the same
+unverified requirement, blockers, files and evidence, the loop can pause
+for clarification before using all its rounds. Reply with the missing
+information to continue. The builder gets your answer with the next attempt,
+and the reviewer sees it when reassessing the work. If you have used the
+configured rounds, the app asks before adding another. Declining keeps
+your draft. At the hard limit, start a new loop with the extra information.
+
 ### Setting it up
 
 Click **Loop** beside **Agent** to save defaults. Enable **Use the review loop for my next messages** for repeated use, or run one task with `/loop add a retry limit to the upload`. To override defaults once, try `/loop "fix the login" --reviewer gpt-5.5 --rounds 2 --floor high`.
@@ -1292,7 +1338,7 @@ Click **Loop** beside **Agent** to save defaults. Enable **Use the review loop f
   - Help, previews, test collection, file listings, tool initialization, starting containers, formatting alone and `curl` requests don't satisfy the requirement. The loop also excludes commands that explicitly override test options such as `PYTEST_ADDOPTS`, including through container environment flags. A passing check doesn't guarantee full coverage.
 - **The loop works on the project.** The builder changes files only in the project, the first folder in the Explorer. Other folders you added to the Explorer can be read but not changed. When your task names one of them ("in the django project, add a compose file"), the app asks before anything is sent: **Set *folder* as Project and start** switches to that folder and starts the loop there (the old project stays open as an extra folder), **Start in *project*** keeps the current project, and **Cancel** gives your task back in the message box. The report names the project the loop worked on.
 - **The project folder must be writable.** If the loop can't write to the folder, it stops before sending the task. Check permissions and read-only mounts, ask the owner for write access or open a writable copy.
-- **Review from the last commit** is off by default. Off, the reviewer sees only what the loop itself changes, and the report says how many files already had uncommitted changes when it started. On, the loop counts from the project's last commit, so round 1 also reviews work you hadn't committed yet. Turn it on to review work done before the loop, as in "have my changes reviewed". It needs a Git repository; elsewhere the loop says so and reviews only its own changes. For one loop, add `--from-commit` to `/loop`.
+- **Review from the last commit** is off by default. With it enabled, the report identifies paths that already had changes at the start. A file listed there might also have been edited during the loop. Off, the reviewer sees only what the loop itself changes, and the report says how many files already had uncommitted changes when it started. On, the loop counts from the project's last commit, so round 1 also reviews work you hadn't committed yet. Turn it on to review work done before the loop, as in "have my changes reviewed". It needs a Git repository; elsewhere the loop says so and reviews only its own changes. For one loop, add `--from-commit` to `/loop`.
 
 ### What "Latest" means
 

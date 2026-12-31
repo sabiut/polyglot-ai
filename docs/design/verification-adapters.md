@@ -21,6 +21,57 @@ the runner of each check, with no global project type.
   and clean-copy verification select facts by runner. Exit failures take
   precedence, and native summaries cannot create a passing process result.
 
+## Routing and evidence in Loop
+
+The [chat guide](../../wiki/Chat.md#what-happens-when-loop-is-on) describes
+how a fresh message selects a workflow. The shared classifier in
+`core/review/task_routing.py` runs on the instruction before attachments.
+Pending answers, slash commands and queued corrections keep their existing
+owners. The classifier grants no permissions.
+
+- A standalone directory lookup returns the project root locally. During a
+  build, successful `pwd` and `git rev-parse --show-toplevel` results can
+  corroborate the builder's answer. The reviewer gets a statement of
+  agreement with the local root. These observations supply no test credit.
+- An inspection permits project and Git reads. Both the offered tools and
+  dispatch enforce this limit. The local user-message origin records
+  `user:inspect` or `user:directory` through SQLite and transcript revisions.
+  Regeneration uses the initiating user turn even if a tool replied last.
+  A review request retains the audit-first
+  choice. Ordinary changes retain the build and review workflow.
+- A standalone test request runs against the working snapshot. The builder
+  has verification-only permissions. Plan's request parser recognizes
+  runner flags, quoted selectors and literal test commands. A separate
+  instruction to modify files still selects the build route. Persist
+  `test_instruction` before adding attachments. Older loops recover the
+  instruction up to the first text, image or binary attachment marker.
+  `test_launch` calls Plan's preflight
+  before approval and again at dispatch. `test_request_gap` applies Plan's
+  completion rules to current passing checks. A narrower run cannot finish a
+  full-suite request. Saved build settings and the report's separate **Run
+  verification** action keep their original scope.
+- When all active requirements are assessed as unverified, display passing
+  checks separately and cap the report at level 2. An approval verdict alone
+  cannot settle this case or unlock a waiver of outstanding checks. Pause for
+  clarification. Preserve the existing rules for confirmed rows, explicit
+  user decisions, audits and partially verified checklists. The review baseline
+  controls patch scope. The initial working snapshot and pre-existing paths
+  identify earlier work even for commit-relative reviews.
+- Persist a digest of the snapshot, outstanding evidence, blockers, check
+  outcomes, local observations and answer count. Consecutive identical
+  gaps can pause the fix cycle for clarification. A new answer or changed
+  evidence resets the stale round count for that gap. Include the pending
+  clarification and its images in the next builder turn, even when the
+  preceding review finished. Ask before extending the configured round
+  limit and respect the hard cap. Security decisions, audit selection and
+  disagreements retain their own rules.
+
+`tests/routing_cases.py` supplies the same requests to the core and desktop
+tests. Each test request has an allowed command and a competing command.
+Exercise both at approval, dispatch, completion and saved-state recovery.
+The desktop integration tests also run real passing and failing pytest
+projects through the shell tool in temporary Git checkouts.
+
 ## Result and coverage
 
 For example, a filtered Gradle run can have a result of `passed` and

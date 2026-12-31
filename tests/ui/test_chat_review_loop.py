@@ -36,6 +36,7 @@ from polyglot_ai.ui.panels.chat_message import ChatMessage
 from polyglot_ai.ui.panels.chat_panel import ChatPanel
 from polyglot_ai.ui.panels.chat_review_loop import checks_run, parse_loop_command, start_loop
 from polyglot_ai.ui.widgets.model_picker import ModelOption
+from tests.routing_cases import INSPECTIONS, TEST_REQUESTS
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
@@ -13148,3 +13149,460 @@ async def test_reopen_reinspects_old_commit_even_without_exclusions(qtbot, proje
     ui.offer(panel, loaded)
     await _until(lambda: loaded.shipped.get("setup_scan") == ui.published.SETUP_SCAN)
     assert not ui.published.blocker(loaded.shipped)
+
+
+def test_directory_question_answered_locally_even_with_strict_loop_settings(qtbot, project):
+    builder, reviewer = _Model("claude_oauth", []), _Model("openai_oauth", [])
+    panel = _panel(qtbot, project, builder, reviewer, require_functional=True, from_commit=True)
+    panel._settings_for_test["review_loop.enabled"] = True
+    (project / ".env.example").write_text("PORT=8000\n")
+    panel._input.setPlainText("what is our work direatory")
+    panel._on_send()
+    assert not panel._review_loop and not panel._saved_loop
+    assert not builder.requests and not reviewer.requests
+    assert str(project) in panel._current_conversation.messages[-1].content
+    assert panel._current_conversation.messages[-1].origin == "app"
+    assert not panel._input.toPlainText() and panel._loop_enabled()
+    assert (project / ".env.example").read_text() == "PORT=8000\n"
+
+
+@pytest.mark.asyncio
+async def test_inspection_cannot_write_or_execute_and_next_build_is_normal(qtbot, project):
+    builder = _Model("claude_oauth", [_write(3, "src/upload.py", "new\n"), _say("Done.")])
+    selected = _Model(
+        "openai_oauth",
+        [
+            _write(1, "src/upload.py", "unsafe\n"),
+            _run_command(2, "pytest"),
+            _say("Explained."),
+            _verdict("approve"),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, selected)
+    panel._settings_for_test["review_loop.enabled"] = True
+    panel.set_agent_mode(True, save=False)
+    panel._input.setPlainText("Explain how authentication works.")
+    panel._on_send()
+    await asyncio.wait_for(panel._stream_task, timeout=10)
+    assert not builder.requests
+    assert "Read-only review" in selected.requests[0]["system"]
+    assert (project / "src/upload.py").read_text() == "retries = 0\n"
+    blocked = [
+        m
+        for m in panel._current_conversation.messages
+        if m.role == "tool" and "Blocked by read-only" in m.content
+    ]
+    assert len(blocked) == 2
+    panel._input.setPlainText("Fix the upload")
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert panel._saved_loop.converged
+    assert (project / "src/upload.py").read_text() == "new\n"
+
+
+@pytest.mark.asyncio
+async def test_test_request_runs_only_named_suite_no_unrelated_smoke(qtbot, project, monkeypatch):
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "unsafe"),
+            _run_command(2, "python scripts/smoke_test.py"),
+            _run_command(3, "pytest"),
+            _say("Tests passed."),
+        ],
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer, from_commit=True, require_functional=True)
+    panel._settings_for_test["review_loop.enabled"] = True
+    (project / ".env.example").write_text("PORT=8000\n")
+    calls = []
+
+    async def execute(name, args):
+        calls.append((name, json.loads(args)["command"]))
+        return "2 passed"
+
+    approvals = []
+
+    async def approve(name, args):
+        approvals.append(json.loads(args)["command"])
+        return True
+
+    monkeypatch.setattr(panel, "_request_tool_approval", approve)
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: True)
+    monkeypatch.setattr(panel._tool_registry, "execute", execute)
+    panel._input.setPlainText("Can you run pytest?")
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    state = panel._saved_loop
+    assert state.verification_only and state.converged, state.stop_detail
+    assert not state.verification_plan and not state.approved
+    assert approvals == ["pytest"]
+    assert calls == [("shell_exec", "pytest")]
+    assert (project / "src/upload.py").read_text() == "retries = 0\n"
+    assert panel._settings_for_test["review_loop.config"]["from_commit"]
+
+
+@pytest.mark.asyncio
+async def test_initial_work_and_directory_facts_reach_reviewer_without_private_text(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.core.ai.tool_results import ToolContent
+    from polyglot_ai.core.review.loop import report
+
+    builder = _Model(
+        "claude_oauth", [_run_command(1, "pwd"), _say(f"Working in `{project}`. private reply")]
+    )
+    reviewer = _Model("openai_oauth", [_verdict("approve")])
+    panel = _panel(qtbot, project, builder, reviewer, from_commit=True)
+    (project / "README.md").write_text("earlier work\n")
+
+    async def execute(name, args):
+        return ToolContent(str(project) + "\n")
+
+    monkeypatch.setattr(panel._tool_registry, "execute", execute)
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel, "Check the directory and the current change")
+    prompt = reviewer.requests[0]["messages"][0]["content"]
+    assert "already had uncommitted changes" in prompt and "unchanged since this loop" in prompt
+    assert "pwd returned" in prompt and "Builder reply contains" in prompt
+    assert "private reply" not in prompt and str(project) not in prompt
+    restored = LoopState.from_json(state.to_json())
+    assert restored.preexisting_paths == ["README.md"]
+    assert "Already changed when the loop started" in report(restored, {})
+    assert not state.checks
+
+
+@pytest.mark.asyncio
+async def test_local_directory_answer_saved_without_classification_or_loop(
+    qtbot, project, tmp_path
+):
+    from polyglot_ai.core.database import Database
+
+    db = Database(tmp_path / "local.db")
+    await db.init()
+    try:
+        builder, reviewer = _Model("claude_oauth", []), _Model("openai_oauth", [])
+        panel = _panel(qtbot, project, builder, reviewer)
+        panel._settings_for_test["review_loop.enabled"] = True
+        panel._db = db
+        panel._input.setPlainText("pwd")
+        panel._on_send()
+        await panel._stream_task
+        conv = panel._current_conversation
+        saved = await db.get_messages(conv.id)
+        assert [m["role"] for m in saved] == ["user", "assistant"]
+        assert str(project) in saved[1]["content"]
+        panel._input.setPlainText("Keep my draft")
+        panel._regenerate_last()
+        await panel._stream_task
+        assert panel._input.toPlainText() == "Keep my draft"
+        assert [m.role for m in panel._current_conversation.messages] == ["user", "assistant"]
+        assert str(project) in panel._current_conversation.messages[-1].content
+        assert not await db.get_review_loop(conv.id)
+        assert not builder.requests and not reviewer.requests
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_identical_unverified_requirement_pauses_and_accepts_clarification(qtbot, project):
+    row = dict(text="Confirm the retry limit", status="unverified", note="Missing evidence")
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = forever\n"),
+            _say("Done."),
+            _say("Still checking."),
+            _write(2, "src/upload.py", "retries = 3\n"),
+            _say("F1: fixed — set to three."),
+        ],
+    )
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(findings=[FINDING], requirements=[row]),
+            _verdict(
+                previous=[{"id": "F1", "status": "open"}],
+                requirements=[dict(row, note="Still missing evidence")],
+            ),
+            _verdict(
+                "approve",
+                previous=[{"id": "F1", "status": "fixed"}],
+                requirements=[
+                    dict(row, id="R1", status="met", note="src/upload.py:1"),
+                    dict(
+                        id="R2",
+                        text="The limit should be three.",
+                        status="met",
+                        note="src/upload.py:1",
+                    ),
+                ],
+            ),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=4)
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user, state.stop_detail
+    assert "same unverified requirement" in state.stop_detail and len(reviewer.requests) == 2
+    assert state.stopped_in == Phase.FIX.value
+    panel._input.setPlainText("The limit should be three.")
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.converged and state.round == 3, state.stop_detail
+    assert (project / "src/upload.py").read_text() == "retries = 3\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question", INSPECTIONS)
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_routing_inspection_regenerate_after_tool_result(
+    qtbot, project, tmp_path, question, reopen, monkeypatch
+):
+    from polyglot_ai.core.database import Database
+
+    # Keep background history classification from consuming a scripted tool call.
+    async def ignore_category(*args):
+        pass
+
+    monkeypatch.setattr(ChatPanel, "_auto_classify_new_conversation", ignore_category)
+    db = Database(tmp_path / "inspection.db")
+    await db.init()
+    try:
+        selected = _Model(
+            "openai_oauth",
+            [
+                _run_command(1, "pytest"),
+                _say("Here is how."),
+                _write(2, "src/upload.py", "unsafe"),
+                _say("Explained."),
+            ],
+        )
+        builder = _Model("claude_oauth", [])
+        panel = _panel(qtbot, project, builder, selected)
+        panel._settings_for_test["review_loop.enabled"] = True
+        panel.set_agent_mode(True, save=False)
+        panel._db = db if reopen else None
+        panel._input.setPlainText(question)
+        panel._on_send()
+        await asyncio.wait_for(panel._stream_task, timeout=10)
+        if reopen:
+            conv_id = panel._current_conversation.id
+            assert conv_id
+            panel = _panel(qtbot, project, builder, selected)
+            panel._db = db
+            panel.set_agent_mode(True, save=False)
+            await panel._load_conversation(conv_id)
+        panel._settings_for_test["review_loop.enabled"] = False
+        panel._regenerate_last()
+        await asyncio.wait_for(panel._stream_task, timeout=10)
+        assert not builder.requests
+        assert len(selected.requests) == 4
+        assert all("Read-only review" in req["system"] for req in selected.requests)
+        assert (project / "src/upload.py").read_text() == "retries = 0\n"
+        assert "Blocked by read-only" in panel._current_conversation.messages[-2].content
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,allowed,blocked", TEST_REQUESTS)
+async def test_routing_verification_matrix(
+    qtbot, project, monkeypatch, tmp_path, text, allowed, blocked
+):
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "unsafe"),
+            _run_command(2, blocked),
+            _run_command(3, allowed),
+            _say("Done."),
+        ],
+    )
+    panel = _panel(
+        qtbot, project, builder, _Model("openai_oauth", [_verdict("approve")]), from_commit=True
+    )
+    panel._settings_for_test["review_loop.enabled"] = True
+    pdf = tmp_path / "output.pdf"
+    pdf.write_bytes(b"fixture")
+    panel._attachments._pending.append(
+        dict(path=pdf, filename=pdf.name, size=7, mime_type="application/pdf")
+    )
+    seen = []
+
+    async def approve(name, args):
+        seen.append(("approve", json.loads(args)["command"]))
+        return True
+
+    async def execute(name, args):
+        seen.append(("execute", json.loads(args)["command"]))
+        return "PASS runtime\nPASS functional\n2 passed"
+
+    monkeypatch.setattr(panel, "_request_tool_approval", approve)
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: True)
+    monkeypatch.setattr(panel._tool_registry, "execute", execute)
+    panel._input.setPlainText(text)
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    state = panel._saved_loop
+    assert seen == [("approve", allowed), ("execute", allowed)]
+    assert state.verification_only and state.converged, state.stop_detail
+    assert state.test_instruction == text and "[Attached: output.pdf" in state.task
+    assert LoopState.from_json(state.to_json()).checks_ok()
+    assert (project / "src/upload.py").read_text() == "retries = 0\n"
+
+
+@pytest.mark.asyncio
+async def test_routing_unverified_approval_pauses_despite_passing_smoke(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.core.review.loop import report
+
+    row = dict(text="Add a retry limit", status="unverified", note="No proof")
+    panel, _, _ = _checks_panel(
+        qtbot,
+        project,
+        monkeypatch,
+        [_run_command(2, "python scripts/smoke_test.py"), _say("Done.")],
+        [_verdict("approve", requirements=[row])],
+        lambda command: "PASS runtime\nPASS functional",
+        require_functional=True,
+    )
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: False)
+    state = await _run(panel)
+    assert state.checks_ok()
+    assert state.stop == Stop.NEEDS_YOU and state.waiting_for_user, state.stop_detail
+    assert not state.approved and not state.draft and not state.reviewer_approved
+    assert "could not verify any" in state.stop_detail
+    text = report(state, {})
+    assert "request unverified" in text and "Level 4" not in text
+    assert "Independent review · Approved" not in text
+
+
+@pytest.mark.asyncio
+async def test_routing_unverified_answer_at_cap_needs_consent_and_reaches_builder(
+    qtbot, project, monkeypatch
+):
+    row = dict(text="Add a retry limit", status="unverified", note="No proof")
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = 3\n"),
+            _say("Done."),
+            _say("Confirmed the limit on line 1."),
+        ],
+    )
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict("approve", requirements=[row]),
+            _verdict(
+                "approve", requirements=[dict(row, id="R1", status="met", note="src/upload.py:1")]
+            ),
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=1)
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and not state.approved
+    answer = "Three."
+    panel._input.setPlainText(answer)
+    monkeypatch.setattr(chat_review_loop, "_confirm_extra_round", lambda *_: False)
+    panel._on_send()
+    assert panel._input.toPlainText() == answer and not state.answers
+    assert state.config.max_rounds == 1 and len(builder.requests) == 2
+    monkeypatch.setattr(chat_review_loop, "_confirm_extra_round", lambda *_: True)
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.config.max_rounds == state.round == 2 and state.converged, state.stop_detail
+    assert [m["content"] for m in builder.requests[2]["messages"] if m["role"] == "user"].count(
+        answer
+    ) == 1
+    assert answer in reviewer.requests[-1]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_routing_clarification_gets_another_round_even_with_same_finding(qtbot, project):
+    row = dict(text="Confirm the retry limit", status="unverified", note="Missing evidence")
+    builder = _Model(
+        "claude_oauth",
+        [
+            _write(1, "src/upload.py", "retries = forever\n"),
+            _say("Done."),
+            _say("Still checking."),
+            _write(2, "src/upload.py", "retries = 3\n"),
+            _say("F1: fixed — set to three."),
+            _say("Checked again."),
+        ],
+    )
+    still_open = _verdict(previous=[{"id": "F1", "status": "open"}], requirements=[row])
+    reviewer = _Model(
+        "openai_oauth",
+        [
+            _verdict(findings=[FINDING], requirements=[row]),
+            still_open,
+            still_open,
+            still_open,
+        ],
+    )
+    panel = _panel(qtbot, project, builder, reviewer, max_rounds=5)
+    state = await _run(panel)
+    assert state.stop == Stop.NEEDS_YOU and state.round == 2
+    panel._input.setPlainText("Three.")
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=20)
+    assert state.stop == Stop.NEEDS_YOU and state.round == 4, state.stop_detail
+    assert [m["content"] for m in builder.requests[3]["messages"] if m["role"] == "user"].count(
+        "Three."
+    ) == 1
+    assert "same unverified requirement" in state.stop_detail
+    assert (project / "src/upload.py").read_text() == "retries = 3\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passes", [True, False])
+async def test_routing_real_pytest_integration(qtbot, project, monkeypatch, tmp_path, passes):
+    """Only model replies and the approval click are scripted. Execute pytest in a real checkout."""
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    (project / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    (project / "test_example.py").write_text(f"def test_example(): assert {passes}\n")
+    before = _git(project, "status", "--porcelain")
+    command = "python -m pytest -q"
+    builder = _Model(
+        "claude_oauth",
+        [
+            _run_command(1, "npm test"),
+            _run_command(2, command),
+            _say("Finished."),
+        ],
+    )
+    panel = _panel(
+        qtbot,
+        project,
+        builder,
+        _Model("openai_oauth", [_verdict("approve")]),
+        from_commit=True,
+        require_functional=True,
+    )
+    panel._settings_for_test["review_loop.enabled"] = True
+    pdf = tmp_path / "result.pdf"
+    pdf.write_bytes(b"fixture")
+    panel._attachments._pending.append(
+        dict(path=pdf, filename=pdf.name, size=7, mime_type="application/pdf")
+    )
+    approved = []
+
+    async def approve(name, args):
+        approved.append(json.loads(args)["command"])
+        return approved[-1] == command
+
+    monkeypatch.setattr(panel, "_request_tool_approval", approve)
+    monkeypatch.setattr(panel._tool_registry, "needs_approval", lambda *a, **kw: True)
+    panel._input.setPlainText("Please run pytest -q and summarize the results.")
+    panel._on_send()
+    await asyncio.wait_for(panel._workflow_task, timeout=30)
+    state = panel._saved_loop
+    assert approved == [command]
+    assert state.verification_only and not state.approved
+    assert state.converged == passes, (state.stop_detail, state.checks)
+    assert [(c["passed"], c["exit"]) for c in state.checks] == [(passes, 0 if passes else 1)]
+    assert LoopState.from_json(state.to_json()).checks_ok() == passes
+    assert before == _git(project, "status", "--porcelain")

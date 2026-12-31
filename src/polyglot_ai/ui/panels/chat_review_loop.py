@@ -96,7 +96,7 @@ from polyglot_ai.core.review.loop import (
     decide_after_review,
     evidence_request,
     fix_message,
-    looks_like_audit,
+    repeated_evidence_gap,
     PERMISSION_INSTRUCTION,
     latest_execution_decision,
     reconcile_images,
@@ -473,7 +473,15 @@ def start_loop(
     audit = overrides.pop("audit", None)
     if overrides:
         config = LoopConfig.from_dict({**asdict(config), **overrides})
-    if audit is None and looks_like_audit(task):
+    from polyglot_ai.core.review.task_routing import Route, route
+
+    test_instruction = task if verification_only and route(task) == Route.VERIFY else ""
+    if test_instruction:
+        config.from_commit = False
+        config.require_checks = True
+        config.require_functional = False
+        config.fix_minor = False
+    if audit is None and not verification_only and not pr_target and route(task) == Route.AUDIT:
         # A request to look over existing code names no change to make.
         # Asked before anything is sent, like the question about folders.
         choice = ask_about_audit(panel, config)
@@ -547,6 +555,7 @@ def start_loop(
         state.pr_url = pr_url
         state.pr_scope = dict(pr_scope or {})
     state.verification_only = verification_only
+    state.test_instruction = test_instruction
     state.verification_plan = list(goals) or verification.plan(
         verification.request_text(state), required=config.require_functional
     )
@@ -823,7 +832,7 @@ def _confirm_extra_round(panel, state):
     box = QMessageBox(panel)
     box.setWindowTitle("Continue after the last review round?")
     box.setText(
-        f"Round {state.round} finished while checking the other fixes. Sending your answer requires one more review round."
+        f"Round {state.round} finished. Sending your answer requires one more review round."
     )
     allow = box.addButton("Answer and allow one more round", QMessageBox.ButtonRole.AcceptRole)
     cancel = box.addButton(QMessageBox.StandardButton.Cancel)
@@ -945,7 +954,11 @@ def resume_loop(
     except ImageUnavailable as error:
         panel._add_system_message(str(error))
         return False
-    if answer and state.deferred_blockers and state.round >= state.config.max_rounds:
+    if (
+        answer
+        and (state.deferred_blockers or (state.waiting_for_user and state.evidence_gap))
+        and state.round >= state.config.max_rounds
+    ):
         if state.round >= MAX_ROUNDS or not _confirm_extra_round(panel, state):
             return False
         if (
@@ -1559,9 +1572,17 @@ class ReviewLoop:
             return "Blocked by read-only workflow permissions."
         command = ""
         if call.function_name == "shell_exec":
-            command, effective = await asyncio.to_thread(
-                _resolve_check, call, self.panel._get_project_root()
-            )
+            if verification.requested_tests(self.state):
+                command, effective = await asyncio.to_thread(
+                    verification.test_launch, self.state, call, self.panel._get_project_root()
+                )
+                if not effective:
+                    self.check_commands[call.id] = ("", "")
+                    return verification.OUTSIDE_TEST_REQUEST
+            else:
+                command, effective = await asyncio.to_thread(
+                    _resolve_check, call, self.panel._get_project_root()
+                )
             self.check_commands[call.id] = (command, effective)
             if self.state.checks_only and not effective:
                 # This tool never ran. Do not record the refusal as a failed suite.
@@ -1601,6 +1622,8 @@ class ReviewLoop:
         """Drop stale findings before offering a fresh, read-only audit."""
         state = self.state
         state.round = state.preexisting = 0
+        state.preexisting_paths.clear()
+        state.initial_tree = state.evidence_gap = ""
         state.security = {}
         state.ledger.clear()
         state.rounds.clear()
@@ -1923,6 +1946,22 @@ class ReviewLoop:
                         return
                     continue
                 if outcome[0] == "done":
+                    if (
+                        outcome[1] == Stop.NEEDS_YOU
+                        and state.evidence_gap
+                        and state.waiting_for_user
+                    ):
+                        state.phase, state.fix_reason = Phase.FIX.value, "findings"
+                        state.phase_started = False
+                        if state.round >= MAX_ROUNDS:
+                            state.waiting_for_user = False
+                            state.finish(
+                                Stop.ROUND_CAP,
+                                "The hard review limit was reached. Start a new loop with the missing evidence.",
+                            )
+                            return
+                        if state.round >= state.config.max_rounds:
+                            state.stop_detail += " Sending your answer will ask permission for one more review round."
                     if outcome[1] == Stop.ROUND_CAP:
                         state.phase = Phase.FIX.value
                         state.fix_reason = "findings" if state.blocking() else "checks"
@@ -2094,6 +2133,7 @@ class ReviewLoop:
                     )
                 )
             )
+        deliver_answer = False
         if state.phase == Phase.BUILD.value and not resuming:
             panel._add_system_message(f"**Build** · {model_name(panel, state.builder_id)}")
             images = loop_images(state, -1)
@@ -2131,33 +2171,43 @@ class ReviewLoop:
                 state.deferred_blockers.clear()
                 state.deferred_rulings.clear()
                 answers = len(state.answers) - 1
-            if state.answers and answers < len(state.answers):
-                images = loop_images(state, len(state.answers) - 1)
-                conversation.messages.append(
-                    Message(
-                        role="user",
-                        content=state.answers[-1],
-                        task_id=state.store,
-                        attachments=images or None,
-                    )
-                )
-                panel._add_message_widget("user", state.answers[-1])
-                state.completion_pending = False
-            elif not state.completion_pending:
+            deliver_answer = bool(state.answers and answers < len(state.answers))
+            if not deliver_answer and not state.completion_pending:
                 conversation.messages.append(Message(role="user", content=_CONTINUE, origin="app"))
         else:
             reviewer = model_name(panel, state.reviewer_id)
-            text = fix_message(state, reviewer, state.fix_reason)
             count = len(state.blocking())
-            what = (
-                "the checks"
-                if state.fix_reason in ("checks", "verify")
-                else f"{count} finding{'s' if count != 1 else ''}"
+            # An evidence pause finishes a review. Its answer starts a new
+            # builder pass rather than resuming an interrupted tool stream.
+            deliver_answer = bool(
+                state.evidence_gap and len(state.answers) > state.answers_reviewed
             )
+            if deliver_answer and not count:
+                what = "clarification"
+                text = "Use the user's clarification to verify the outstanding requirement. Report the evidence."
+            else:
+                text = fix_message(state, reviewer, state.fix_reason)
+                what = (
+                    "the checks"
+                    if state.fix_reason in ("checks", "verify")
+                    else f"{count} finding{'s' if count != 1 else ''}"
+                )
             panel._add_system_message(
                 f"**Fix** · round {state.round} · {what} to {model_name(panel, state.builder_id)}"
             )
             conversation.messages.append(Message(role="user", content=text, origin="app"))
+        if deliver_answer:
+            images = loop_images(state, len(state.answers) - 1)
+            conversation.messages.append(
+                Message(
+                    role="user",
+                    content=state.answers[-1],
+                    task_id=state.store,
+                    attachments=images or None,
+                )
+            )
+            panel._add_message_widget("user", state.answers[-1])
+            state.completion_pending = False
         # What you wrote during the review, before the builder changes
         # anything: "don't touch the database" is too late after its edit.
         chat_queue.deliver(panel)
@@ -2743,14 +2793,13 @@ class ReviewLoop:
                 )
                 state.config.from_commit = False
             return current
-        if state.config.from_commit:
-            return committed
+        state.initial_tree = current
         earlier = await tracker.changes(committed, current)
         state.preexisting = len(earlier.files)
         state.preexisting_paths = sorted(
             {f.path for f in earlier.files} | {f.old_path for f in earlier.files if f.old_path}
         )
-        return current
+        return committed if state.config.from_commit else current
 
     async def _note_files(self) -> None:
         """Collect a best-effort file list without overriding the builder's stop reason."""
@@ -2781,7 +2830,12 @@ class ReviewLoop:
 
         from copy import deepcopy
 
+        from polyglot_ai.core.review.task_routing import directory_evidence
+
         panel, state = self.panel, deepcopy(self.state)
+        observations = directory_evidence(
+            panel._current_conversation.messages, panel._get_project_root()
+        )
         state.round += 1
         reviewer = model_name(panel, state.reviewer_id)
         found = (
@@ -2872,6 +2926,15 @@ class ReviewLoop:
             request = review_request(
                 state, delta, changes.summary()[:3000], impact if percent >= 50 else ""
             )
+            if observations:
+                request += (
+                    "\n"
+                    + observations
+                    + (
+                        ". Use these facts only for questions about the project directory. "
+                        "They confer no test or application verification credit."
+                    )
+                )
             if question := engine.clarification(state):
                 request += "\n" + question
             if cumulative.templates:
@@ -3049,7 +3112,15 @@ class ReviewLoop:
         state.patch_manifest = cumulative.fingerprints()
         state.rename_sources = [f.old_path for f in cumulative.files if f.old_path]
         state.patch_coverage = delivery.snapshot()
+        repeated = repeated_evidence_gap(state, observations)
         outcome = decide_after_review(state)
+        if repeated and (outcome == ("fix", "findings") or outcome == ("done", Stop.ROUND_CAP)):
+            state.stop_detail = (
+                "Two reviews found the same unverified requirement on unchanged files. "
+                "No new evidence was available. Provide the missing evidence or clarify the request."
+            )
+            state.waiting_for_user = True
+            outcome = ("done", Stop.NEEDS_YOU)
         if outcome == ("done", Stop.FAILED):
             self.state.stop_detail = state.stop_detail
             return outcome
@@ -3068,6 +3139,8 @@ class ReviewLoop:
             "ledger",
             "fixed_prints",
             "stalled",
+            "evidence_gap",
+            "waiting_for_user",
             "reopened",
             "disputed_id",
             "stop_detail",
@@ -3557,6 +3630,12 @@ def builder_instruction(panel: "ChatPanel") -> str:
     state = loop.state if loop is not None else None
     if state is None:
         return ""
+    if verification.requested_tests(state):
+        return (
+            "\n[REVIEW LOOP] Run only the requested tests. Do not edit source, commit, "
+            "or substitute unrelated checks. Report the actual results, including failures."
+            + PERMISSION_INSTRUCTION
+        )
     if state.checks_only:
         return (
             "\n[REVIEW LOOP] Run verification only. Do not edit source or commit. Report failures honestly. "

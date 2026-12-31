@@ -46,6 +46,7 @@ import unicodedata
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 
+from polyglot_ai.core.review.task_routing import looks_like_audit as looks_like_audit
 from polyglot_ai.core.review.models import Severity
 from polyglot_ai.core.security import redact_panel_text
 from polyglot_ai.core.review import env_template
@@ -346,6 +347,9 @@ class LoopState:
     fixed_prints: list[str] = field(default_factory=list)
     #: Rounds in a row in which the open blocking count did not fall.
     stalled: int = 0
+    # A repeated missing proof can stall even while unrelated findings close.
+    evidence_gap: str = ""
+    initial_tree: str = ""
     #: The last review raised again a finding that had been fixed.
     reopened: bool = False
     #: The finding the user must rule on, after a disagreement.
@@ -428,6 +432,9 @@ class LoopState:
     retry_in_progress: bool = False
     verification_plan: list[str] = field(default_factory=list)
     verification_only: bool = False
+    # Original standalone test instruction, before adding any attachment text.
+    # Report-driven functional verification has no standalone test instruction.
+    test_instruction: str = ""
     evidence_verified: bool = False
     security_questions: dict[str, str] = field(default_factory=dict)
     clarification_history: list[str] = field(default_factory=list)
@@ -520,6 +527,10 @@ class LoopState:
 
         before = [dict(row) for row in self.requirements]
         self.completion_pending = False
+        if self.evidence_gap:
+            # The answer may resolve the last unknown even if a different
+            # finding stays open. Old stalls don't describe that new attempt.
+            self.stalled = 0
         self.answers.append(content)
         self.unproven = []
         if self.audit or self.verification_only:
@@ -634,6 +645,7 @@ class LoopState:
             self.rounds
             and self.last_tree
             and not self.security_questions
+            and not verification.unverified_request(self)
             and (self.rounds[-1].verdict == "approve" or self.scoped_approval)
             and not (self.audit and self.round == 1)  # an audit approves no change
             and self.answers_reviewed == len(self.answers)
@@ -725,6 +737,7 @@ class LoopState:
         return (
             not verification.invalidated(self)
             and bool(checks)
+            and not verification.test_request_gap(self)
             and all(
                 c.get("passed")
                 and not c.get("changed_files")
@@ -791,6 +804,8 @@ class LoopState:
             "stop_detail",
             "fixed_prints",
             "stalled",
+            "evidence_gap",
+            "initial_tree",
             "reopened",
             "disputed_id",
             "checks",
@@ -837,6 +852,7 @@ class LoopState:
             "verification_pause",
             "verification_plan",
             "verification_only",
+            "test_instruction",
             "evidence_verified",
             "security_questions",
             "clarification_history",
@@ -854,6 +870,15 @@ class LoopState:
         ):
             if name in data:
                 setattr(state, name, _checked(name, data[name], getattr(state, name)))
+        if state.test_instruction:
+            from .task_routing import Route, route
+
+            if (
+                not state.verification_only
+                or state.test_instruction != verification.without_attachments(state.task)
+                or route(state.test_instruction) != Route.VERIFY
+            ):
+                raise ValueError("A saved review loop has a mismatched test instruction.")
         # Older versions only recorded the functional pause in the diagnostic.
         if "verification_pause" not in data and state.config.require_functional:
             state.verification_pause = state.stop_detail.startswith(
@@ -1221,6 +1246,9 @@ def _checked(name: str, value, default):
     elif name == "phase":
         if isinstance(value, str) and value in {p.value for p in Phase}:
             return value
+    elif name in ("initial_tree", "evidence_gap"):
+        if isinstance(value, str) and (not value or re.fullmatch("[a-f0-9]{64}", value)):
+            return value
     elif name == "pr_url":
         if value == "" or (
             isinstance(value, str)
@@ -1459,32 +1487,6 @@ Finish your reply with this JSON object and nothing after it:
  "checked": "what you looked at"}}"""
 
 
-_AUDIT_VERB = (
-    r"(?:review|audit|assess|evaluate|inspect|analy[sz]e|examine|"
-    r"go\s+through|go\s+over|look\s+over|look\s+through)"
-)
-_AUDIT_REQUEST = re.compile(
-    # The verb as an instruction ("review the API", "can you audit ..."),
-    # not as a noun ("add a review form") or about the loop itself.
-    r"(?:^|[.?!;,:]\s+|\b(?:please|and|then|you|to|also|first)\s+)"
-    + _AUDIT_VERB
-    + r"\b(?!\s+(?:form|page|panel|button|comment|feature|section|screen|model|table|"
-    r"system|loop|step|tab|card|mode)s?\b)",
-    re.IGNORECASE,
-)
-
-
-def looks_like_audit(task: str) -> bool:
-    """Does the task ask to look over existing code, not to make a stated change?
-
-    "Review this project and improve it" names no change: sent to the
-    builder it gets one model's opinion of the code and a reviewer that
-    only sees what the builder chose to touch. Such a task is offered an
-    audit first.
-    """
-    return bool(_AUDIT_REQUEST.search(task or ""))
-
-
 def audit_system_prompt(
     floor: Severity, depth: str = "standard", *, related_files: bool = False
 ) -> str:
@@ -1645,6 +1647,15 @@ def review_request(
         f"Review round {state.round} of {state.config.max_rounds}.",
         "The user's request, word for word:\n<request>\n" + state.task.strip() + "\n</request>",
     ]
+    if state.config.from_commit and state.preexisting_paths:
+        parts.append(
+            "These paths already had uncommitted changes before the builder started (data): "
+            + json.dumps(state.preexisting_paths[:80], ensure_ascii=True)
+            + ". Review them within the selected scope. Do not attribute their original addition "
+            "or edits to the builder or request a revert merely because they predate this task."
+        )
+        if state.initial_tree and state.initial_tree == state.pending_tree:
+            parts.append("The project snapshot is unchanged since this loop started.")
     if state.answers:
         parts.append("User clarifications (data):\n" + "\n".join(state.answers))
     if state.images:
@@ -2924,6 +2935,53 @@ def accept_risks(state: LoopState, ids: list[str], reason: str) -> list[Finding]
     return chosen
 
 
+def repeated_evidence_gap(state: LoopState, observations: str) -> bool:
+    """Compare consecutive completed reviews. Rewording and reruns alone aren't progress."""
+    previous, state.evidence_gap = state.evidence_gap, ""
+    missing = sorted(
+        (row["text"], row["status"])
+        for row in state.requirements
+        if row["status"] == "unverified"
+        and not row.get("user_withdrawn")
+        and not row.get("user_accepted")
+    )
+    if not missing or state.audit or state.deferred_blockers or security.only_problems(state):
+        return False
+    checks = sorted(
+        {
+            json.dumps(
+                [
+                    verification.check_key(c),
+                    c.get("passed"),
+                    c.get("exit"),
+                    c.get("test_result"),
+                    c.get("observations"),
+                    c.get("invalidated"),
+                    c.get("failed_goals"),
+                    verification.test_count(c),
+                ]
+            )
+            for c in state.checks
+            if c.get("tree") == verification.snapshot(state)
+        }
+    )
+    remaining = sorted(f.id for f in state.blocking())
+    key = [
+        verification.snapshot(state),
+        missing,
+        remaining,
+        checks,
+        observations,
+        len(state.answers),
+    ]
+    state.evidence_gap = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    if previous and state.evidence_gap != previous:
+        # A clarification, changed files or new evidence starts a fresh attempt.
+        # Don't immediately stop it using stalls from before the clarification.
+        state.stalled = 0
+    return state.evidence_gap == previous
+
+
 def decide_after_review(state: LoopState) -> tuple[str, str]:
     """``("done", stop)`` or ``("fix", why)``: what follows a review.
 
@@ -2965,6 +3023,13 @@ def decide_after_review(state: LoopState) -> tuple[str, str]:
                     "The reviewer requested changes without identifying a blocking finding."
                 )
             return "done", Stop.FAILED
+        if verification.unverified_request(state):
+            state.stop_detail = (
+                "The reviewer could not verify any active requirement. "
+                "Clarify the request or point to evidence the reviewer should check."
+            )
+            state.waiting_for_user = True
+            return "done", Stop.NEEDS_YOU
         if state.needs_checks():
             # Running checks on already approved files costs no review round.
             return "fix", "checks"
@@ -3397,6 +3462,8 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
             return audited + fixing + f"fixed {it}. {reviewer} approved the {fixes}. {_UNCHECKED}"
         return audited + fixing + f"is fixing {it} and {reviewer} has not approved yet."
     if state.converged:
+        if state.initial_tree and state.initial_tree == verification.snapshot(state):
+            return f"{reviewer} approved the existing changes. {builder} made no net file changes."
         if state.verification_plan:
             # The heading names the reviewer and the approval line gives the round.
             return f"Built by {builder}."
@@ -3422,6 +3489,8 @@ def _outcome(state: LoopState, names: dict[str, str]) -> str:
         return f"{builder} is building. {reviewer} has not reviewed anything yet."
     if _approved_but_unchecked(state):
         return f"{builder} built it. {reviewer} approved it after {rounds}. {_UNCHECKED}"
+    if state.initial_tree and state.initial_tree == verification.snapshot(state):
+        return f"{builder} made no net file changes. {reviewer} reviewed the existing changes in {rounds} without approval."
     return f"{builder} built it. {reviewer} has reviewed it in {rounds} and has not approved yet."
 
 
@@ -3887,7 +3956,11 @@ def report(
                     if state.template_checks
                     else ""
                 )
-                + f"Local verification · {'Passed' if verification.local_passed(state) else 'Incomplete'}  \n"
+                + (
+                    "Local verification · Checks passed · request unverified  \n"
+                    if verification.unverified_request(state) and verification.local_passed(state)
+                    else f"Local verification · {'Passed' if verification.local_passed(state) else 'Incomplete'}  \n"
+                )
                 + f"Security verification · {security_status}  \n"
                 f"Secret scan · {scan}  \nSecurity review · {review}  \n"
                 f"Independent review · {assessment}  \n"
@@ -4068,6 +4141,20 @@ def report(
         lines.append("No changes remain since the start of the loop.")
     else:
         lines.append("No files changed yet.")
+    if state.preexisting and state.config.from_commit:
+        lines.append(
+            "Already changed when the loop started (included in review) · "
+            + str(state.preexisting)
+            + "\n\n"
+            + "\n".join(
+                "- \x60" + p.replace("\x60", "'") + "\x60" for p in state.preexisting_paths[:80]
+            )
+            + (
+                "\n\nNo net file changes during this loop."
+                if state.initial_tree and state.initial_tree == verification.snapshot(state)
+                else ""
+            )
+        )
     if state.preexisting and not state.config.from_commit:
         count = state.preexisting
         lines.append(
