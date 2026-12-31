@@ -601,6 +601,7 @@ async def clean_check(root, sha, command, current):
     cannot be copied or a missing program. Only a real run has an outcome.
     """
     from polyglot_ai.core.ai.tool_results import command_outcome
+    from . import execution_checks, verification_adapters as adapters
     from .loop_verification import runner_results
     from polyglot_ai.core.sandbox import Sandbox
 
@@ -625,14 +626,29 @@ async def clean_check(root, sha, command, current):
             ) from None
         if problem:
             raise NotRun(problem)
+        config = execution_checks.npm_config(command, folder)
         output, code = await Sandbox(folder).exec_command(command, timeout=120, user_approved=True)
         outcome = command_outcome(output, code)
         if outcome not in ("passed", "failed"):
             raise NotRun(str(output))
         if outcome == "passed":
+            # Setup commands need not be recognized checks. A known dry run
+            # or skipped test command must never fall back to quiet success.
+            if execution_checks.non_execution(command):
+                return "incomplete"
             facts = runner_results(output, folder)
-            if facts.failed or facts.php[0] == "failed":
+            tool = ""
+            if execution_checks.is_check(command):
+                runner, kind, _, _ = execution_checks._describe_check(command)
+                if kind == "test" or runner == "pint":
+                    tool = runner
+            summary = facts.for_command(
+                execution_checks._runner_argv(command),
+                tool,
+                config=config,
+            )
+            if summary.result == adapters.Result.FAILED:
                 return "failed"
-            if facts.empty or facts.php[0] == "empty":
+            if not summary.command_passed:
                 return "incomplete"
         return outcome

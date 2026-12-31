@@ -56,7 +56,7 @@ Chat can also query AWS directly. Routine listing and log reads can run without 
 - **Per-project chat history** — the conversation sidebar shows the current project's chats by default, with an "All projects" toggle
 - **AI tool calling** — File read/write/search, shell execution, git operations
 - **Command palette** — Quick actions with Ctrl+Shift+P
-- **Plan mode** — Structured step-by-step development plans
+- **Plan mode** — Review step-by-step plans and [verify tests across Python, Node.js, PHP, Java, Go and .NET](wiki/Chat.md#framework-verification).
 - **Prompt templates** — Built-in templates for code review, debugging, refactoring
 - **Project context** — search related code and use local MiniLM embeddings in Deep mode
 - **Inline completions** — AI-powered code suggestions

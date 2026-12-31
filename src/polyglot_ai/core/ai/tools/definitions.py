@@ -339,7 +339,7 @@ TOOL_DEFINITIONS = [
                                 "verification_mode": {
                                     "type": "string",
                                     "enum": ["exact", "equivalent"],
-                                    "description": "Equivalent permits matching local pytest targets with different verbosity or launcher. Other checks are exact.",
+                                    "description": "Equivalent permits supported local test aliases and display options for the same runner and targets. Explicit user commands and unsupported forms stay exact.",
                                 },
                                 "verification_outputs": {
                                     "type": "array",

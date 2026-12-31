@@ -10,6 +10,7 @@ import re
 from typing import Any, Callable
 
 from polyglot_ai.core.ai import plan_verification
+from polyglot_ai.core.review import verification_adapters
 from polyglot_ai.core.ai.models import ToolCall
 from polyglot_ai.core.ai.plan_models import Plan, PlanStatus, PlanStep, PlanStepStatus
 from polyglot_ai.core.ai.task_run import TaskLimit, TaskRun
@@ -49,46 +50,26 @@ def _check_fallback(operation: str, followup: str, retries) -> bool:
     """A retry of a test can explain a local test failure, never a different task."""
     original = operation.strip(" ,")
     operation = original.casefold()
-    if operation == "validate locally":
+    if operation == "validate locally" and retries is None:
         return bool(
             re.fullmatch(
                 r"(?i)[,\s]*all checks passed(?: in the container| in docker)?[.!]?", followup
             )
         )
-    if not re.search(
-        r"\b(?:pytest|phpunit|pest|tests?|testing|suite|specs?|jest|vitest)\b", operation
+    if not re.search(r"\b(?:tests?|testing|suite|specs?)\b", operation) and not re.search(
+        r"(?<!\w)" + verification_adapters.RUNNER_PATTERN, operation
     ):
-        return False
+        # A smoke script is a test run too, though its name is one word.
+        if not plan_verification.exact_operation(original):
+            return False
     if re.search(r"\b(?:migrat\w*|deploy\w*|build|lint|install|schema)\b", operation):
         return False
 
-    # Arbitrary project scopes (billing, search, etc.) must not
-    # disappear behind a generic "tests passed" statement.
-    def scopes(value):
-        words = re.findall(r"[a-z][\w.-]*", value.casefold().replace(".", " "))
-        return set(words) - set(
-            "run rerun validate the a all tests test checks testing specs spec for of in on locally "
-            "local host docker container passed pass succeeded ran successfully failed failures "
-            "errors pytest phpunit pest jest vitest playwright npm".split()
-        )
-
     if retries is not None:
-        if not plan_verification.matches_retry(original, retries, scopes(operation)):
+        if not plan_verification.matches_retry(original, retries, followup=followup):
             return False
-    elif scopes(operation) != scopes(followup):
+    elif not plan_verification.matches_retry_report(operation, followup):
         return False
-    # An explicit change of runner or component isn't a retry of the
-    # same check. A location change (host to container) is normal.
-    for labels in (
-        r"pytest|phpunit|pest|jest|vitest|playwright|npm",
-        r"frontend|backend",
-        r"unit|integration|e2e",
-    ):
-        pattern = rf"\b(?:{labels})\b"
-        expected = set(re.findall(pattern, operation))
-        reported = set(re.findall(pattern, followup.casefold()))
-        if expected and reported and expected != reported:
-            return False
     if retries and re.match(
         r"(?i)[,\s]*I(?:'ll|’ll| will| am going to)\s+(?:use|retry|try|run|rerun|switch)\b",
         followup,
@@ -132,16 +113,20 @@ def _step_outcome(text: str, *, has_calls: bool, test_retry=None) -> PlanStepSta
         r"(?:run|validate)\b",
         prose,
     ):
-        recovery = re.search(
-            r"(?i)\b(?:but|however|instead|so|then)\b|[.!]\s+", prose[failure.end() :]
-        )
+        recovery = plan_verification.recovery_boundary(prose[failure.end() :])
         if not recovery:
             return PlanStepStatus.NEEDS_INPUT
         tail = prose[failure.end() :]
         operation = failure.group().split()[-1] + tail[: recovery.start()]
         followup = tail[recovery.end() :]
+        if callable(test_retry):
+            # Only a recovery proposal needs a preflight scope check. Actual
+            # evidence is captured after approvals, at the point of dispatch.
+            test_retry = test_retry()
         if not _check_fallback(operation, followup, test_retry):
             return PlanStepStatus.NEEDS_INPUT
+    if callable(test_retry) and not plan_verification.allows_standalone_retry(prose, test_retry):
+        return PlanStepStatus.NEEDS_INPUT
     if not text.strip() and not has_calls:
         return PlanStepStatus.FAILED
     return PlanStepStatus.COMPLETED
@@ -345,7 +330,7 @@ class PlanExecutor:
         if step.verification:
             step_prompt += f"Required project-root check: {step.verification}\n"
             if step.verification_mode == "equivalent":
-                step_prompt += "Equivalent local pytest launchers and verbosity flags are allowed for the same targets.\n"
+                step_prompt += "Use the same local runner and targets. Only recognized equivalent launch forms and display options can substitute.\n"
         if problem := plan_verification.outstanding(step):
             step_prompt += problem + " Use tools to verify before reporting completion.\n"
         if step.files_affected:
@@ -451,13 +436,24 @@ class PlanExecutor:
                     "Resume the original step or request a revised plan in chat."
                 )
 
-            retry = None
-            if full_content.strip() and tool_calls:
-                retry = plan_verification.retry_commands(tool_calls, self._project_root)
-            outcome = _step_outcome(full_content, has_calls=bool(tool_calls), test_retry=retry)
+            recovery = {}
+
+            def retry(mode="fallback"):
+                return plan_verification.retry_commands(
+                    tool_calls, self._project_root, step=step, mode=mode, snapshots=recovery
+                )
+
+            outcome = _step_outcome(
+                full_content, has_calls=bool(tool_calls), test_retry=retry if tool_calls else None
+            )
             if outcome == PlanStepStatus.FAILED:
                 raise RuntimeError(full_content.strip() or "The AI returned no step result.")
             if outcome == PlanStepStatus.NEEDS_INPUT:
+                if not full_content.strip():
+                    raise RuntimeError(
+                        "The proposed retry conflicts with the saved check. "
+                        + plan_verification.outstanding(step)
+                    )
                 # Drop any proposed calls in this turn. The answer supplies
                 # context only and cannot authorize a pending operation.
                 step.ask(permission_question(full_content) or full_content.strip())
@@ -521,7 +517,13 @@ class PlanExecutor:
                 # Execute tool — ToolRegistry.execute() expects a JSON string
                 args_str = json.dumps(args)
                 executed = ToolCall(tool_call_id, tool_name, args_str)
-                before = await plan_verification.before_check(executed, self._project_root)
+                before, prepared = await plan_verification.before_check(
+                    executed, self._project_root
+                )
+                if tc_idx in recovery and recovery[tc_idx] != prepared:
+                    raise RuntimeError(
+                        "The verification launch changed during approval. Retry this step."
+                    )
                 if self._tools:
                     self._check_execution(plan)
                     if task_run:
@@ -548,7 +550,7 @@ class PlanExecutor:
                     }
                 )
                 record = plan_verification.observe(
-                    step, executed, result, self._project_root, before
+                    step, executed, result, self._project_root, before, prepared=prepared
                 )
                 await plan_verification.finish_check(step, self._project_root, before, record)
                 self._check_execution(plan)

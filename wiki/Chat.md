@@ -2075,15 +2075,17 @@ A declared check adds to the step's requirements. A step titled “Run
 pytest” with a required check of `ruff check .` needs both checks to pass.
 
 - **Required check** uses `verification_mode: exact`. The command must match
-  exactly. This is the default for older plans, checks other than simple
-  pytest invocations, and requests that explicitly mention pytest.
-- **Equivalent pytest check** uses `verification_mode: equivalent` for simple
-  pytest commands in new AI drafts. For example, `pytest -q` can be
-  satisfied by `pytest`, `pytest -q -x` or `python -m pytest -q`. The
-  project-root working directory and target list must match. Different
-  filters, environment overrides, subfolders and container launches
-  cannot substitute for the declared local command. A failed test still
-  needs a successful rerun of its original command.
+  exactly. Older plans keep this rule. A new draft uses it when you
+  name a recognized runner in the request, when the model specifies an
+  exact check, or when the app cannot establish an equivalent command.
+- **Equivalent test check** uses `verification_mode: equivalent`. A new
+  AI draft can accept a [supported alternative](#framework-verification)
+  for a local project-root test. For example, `pytest -q` can be satisfied
+  by `pytest`, `pytest -q -x` or `python -m pytest -q`. The working
+  directory and targets must match. Changing package managers, adding
+  environment overrides, running in a subfolder or switching to a
+  container does not satisfy the declared local check. A test that ran
+  and failed still needs a successful rerun of its original command.
 - The app recognizes the active Python interpreter by absolute path.
   With a project open, the local `.venv/bin/pytest` and
   `.venv/bin/python -m pytest` launchers can also provide equivalent
@@ -2161,10 +2163,15 @@ Start a title or description with `Run`, `Rerun` or `Execute`. Use `tests`
 for a general check or `the full suite` for an unfiltered run. Specify
 the runner directly or after `with`, `using` or `via`. Supported names
 include `pytest`, `python -m unittest`, `python manage.py test`,
-`phpunit`, `php artisan test`, `jest`, `vitest`, `npm test`, `cargo test`,
-`dotnet test`, `go test ./...`, `make test` and `rspec`.
+`phpunit`, `php artisan test`, `vendor/bin/pest`, `jest`, `vitest`, `node --test`,
+`npm test`, `pnpm test`, `mvn test`, `./gradlew test`, `dotnet test`,
+`go test ./...`, `cargo test`, `make test` and `rspec`.
 
-Join required runners with `and` or commas. Each needs a passing result.
+Join required runners with commas, `and`, `then` or `and then`. For example,
+“Run mvn test then run npm test, then summarize” requires both suites to
+pass. Summarizing adds no check. Commas in Maven selections such as
+`-pl api,web` and words inside quoted selectors such as
+`pytest -k "auth and jest"` stay part of the command.
 An intervening action such as “fix failures” or “report results” leaves
 later requirements in place. For example, “Run tests with pytest, fix
 failures, and run npm test” requires both suites to pass on the final
@@ -2173,6 +2180,11 @@ files. If a fix changes the project, rerun any checks from before that fix.
 Put a shared directory before `with`, as in “Run tests in api/ with pytest
 and npm test”. A directory after an individual runner applies to that
 runner alone. The same rule applies to a component named with `for`.
+A step such as “Run tests in backend then run npm test in frontend”
+needs a successful backend test and a separate frontend npm result.
+If the builder retries only the frontend check in a container, it can
+say which runner it is retrying. The backend requirement stays open
+until it has its own passing evidence.
 A period attached to the last runner ends the sentence. A separate
 `.` argument still means the current directory.
 
@@ -2183,16 +2195,434 @@ and mysteryrunner” pauses the step, even without the word “full”.
 Use separate steps for conditional choices or complex arguments. Free-form
 prose outside these patterns may not create a test requirement.
 
-**Equivalent full-suite commands**
+### Framework verification
 
-For an inferred test requirement, the app accepts recognized unfiltered
-forms of the same runner in the same scope. Examples include `npm test`
-and `npm run test`, `jest` and `jest --runInBand`, `python -m unittest`
-and `python -m unittest discover`, and `php artisan test` with or without
-`--parallel`. A filtered run cannot establish full coverage. An exact
-**Required check** still requires the original command in the project root. If a test
-actually failed, the original command must pass again in its original
-directory.
+Plan steps and review loops recognize tests from the executed command.
+A repository can use several frameworks in one step. For example, “Run
+the full suite with go test ./... in api and npm test in frontend”
+requires both checks in their respective directories. No framework
+setting or repository-wide language choice is needed.
+
+| Framework | Example check | A full run that can satisfy it | What leaves the original check outstanding |
+|---|---|---|---|
+| Python | `python -m unittest` | `python -m unittest discover` | A single test module |
+| Python | `python manage.py test` | `python manage.py test --noinput` | A single Django app |
+| Node.js | `npm test` | `npm t`, `npm run test` or `npm run-script test` | Switching to pnpm or selecting one file |
+| Node.js | `jest` or `vitest` | `jest --ci` or `vitest run`, respectively | Filtering by test name |
+| Node.js | `node --test` | `node --test --test-reporter=spec` or `--test-reporter=tap` | A name filter or a report with only skipped tests |
+| PHP | `php artisan test` | `php artisan test --parallel` | `--filter` or an unreadable Artisan summary |
+| PHP | `vendor/bin/phpunit` | `vendor/bin/phpunit --no-coverage` | Switching to Pest or listing tests |
+| Java | `mvn test` | `mvn -B test`, `mvn -q test` or `mvn clean test` | `-Dtest=Users`, `-pl api` or `-DskipTests` |
+| Java | `./gradlew test` | `./gradlew --no-daemon test` or `./gradlew clean test` | `--tests com.acme.Users`, `:app:test`, a different launcher or a dry run |
+| Go | `go test ./...` | `go test -v ./...`, `go test -json ./...` or `go test -race -count=1 ./...` | One package, `-run`, `-short`, compilation only or listing tests |
+| .NET | `dotnet test` | `dotnet test --verbosity minimal` or `dotnet test -c Release --no-restore` | `--filter`, `--no-build`, a specific project or listing tests |
+
+These examples apply to equivalent checks and inferred full-suite
+requests. An exact check keeps the specified command. A blocked or
+missing runner can be retried only with evidence covering the requested
+tests and location. A nonzero exit or recognized failure summary stays
+outstanding until that command passes. Output that explicitly reports
+no executed tests cannot verify the suite.
+
+**Requested options still matter.** Read the table from left to right.
+For example, `go test -race ./...` can cover a plain Go suite. When the
+step requests race detection, a plain run leaves that requirement open.
+The same applies to Go coverage and repetition counts, Java clean and
+offline builds, and .NET configuration and restore choices. A Release
+request accepts `dotnet test --configuration Release` or
+`dotnet test -c Release` in equivalent mode. A Debug run cannot satisfy it.
+These rules also apply when retrying in a container.
+
+You can write “Run the full suite with mvn clean test” or “Run the full
+suite with ./gradlew --offline test”. For selected projects, write
+“Run mvn test -pl api,web and npm test”. The first command must cover
+both named Maven modules, and the Node.js suite must also pass. A step
+such as “Run ./gradlew :app:test” requires the named Gradle project.
+
+**Named npm scripts** keep their exact spelling and case. For example,
+`npm run-script test:e2e` can satisfy “Run npm run test:e2e”. A plain
+`npm test` cannot replace that script, and the script alone cannot verify
+the full npm suite. Automatic retries use the same matching rules.
+Recognizing a script as a check does not grant permission to run it.
+
+**Filtered npm tests** use the same aliases. For instance, `npm t -- auth`
+and `npm run-script test -- auth` can both cover “Run npm test -- auth”.
+Changing `auth` to `billing`, dropping `--` or adding another selector
+changes the request. A filtered run cannot verify the full suite.
+Exact commands and retries of a failed test still need the original command.
+
+**Optional npm scripts** can exit successfully when the script is missing.
+With `npm test --if-present` or `npm run test:e2e --if-present`, the app
+requires a recognizable summary showing tests passed. An empty log or
+an npm notice alone leaves verification incomplete in plans, reviews
+and **Verify commit**, including when npm uses `--silent`. Ordinary quiet
+test runs still count. An option after `--` goes to the script, so
+`npm test -- --if-present` does not make the npm script optional.
+
+For a required check, use `npm test --if-present=false` or
+`npm run build --if-present=false` to make npm report a missing script.
+The distinction matters because `--if-present=0` on the command line
+can still skip the script, even though `if-present=0` in an `.npmrc`
+file disables skipping.
+
+The app checks command-line options first, then `npm_config_if_present`
+in the command environment, followed by the project, user and global npm
+settings. In these settings, use lowercase `false` to require the script.
+Values such as `off`, `no` and `False` can enable skipping. Text after
+`--` goes to the script, even when it looks like an environment assignment.
+The same rules apply to `--if-pres` and settings selected with
+`--userconfig` or `--globalconfig`. Keep custom files in the project so
+the app can read the relevant settings. To require a script, use a plain
+`if-present=false` line. npm 10.9.8 can still skip it with
+`if-present="false" # note`, a bare `if-present` followed by a comment,
+or a list entry such as `if-present[]=false`. Use `0` or `false` instead of
+`0_0` if you want to disable skipping.
+
+If your project’s `.npmrc` points to another file with `userconfig` or
+`globalconfig`, npm resolves relative paths from the folder where you run
+the command. Keep those files inside the project. The app reads the settings
+before starting the command, including in **Verify commit**.
+
+Plan titles and retries recognize `npm rum` and `npm urn` as aliases of
+`npm run`. A step asking for `npm rum test:unit` requires that script to run.
+If the AI says “I'll run npm run 'test:e2e'” and tries to run `test:unit`,
+automatic recovery pauses before running the wrong script.
+
+**npm workspaces.** Running `npm test` inside a workspace member uses
+the workspace root's `.npmrc`. Running `npm --prefix web test` explicitly
+selects the settings in `web`. With `--no-workspaces` or `--workspaces=false`,
+npm uses the member package's settings. When the app cannot resolve the package,
+it requires evidence that the script ran. For containers it uses the
+settings available on the host.
+
+A run limited to one workspace, such as `npm test -w web`, can verify
+that workspace. A full-suite step stays open. This applies even when
+the selector comes from `workspace=web` in an npm settings file or from
+`npm_config_workspace`. If your settings use `workspace=${TARGET}`, the app
+uses the value of `TARGET` at launch. A plan asking for `npm test` can
+complete with that workspace selected. A plan asking for the full suite
+still needs a full run. If the run failed in one workspace, switching to
+another and passing there leaves the original failure open, even after resume.
+
+A single npm selector can cover several packages. For example, `npm -w apps test`
+can run both `apps/api` and `apps/ui`. Polyglot checks shell lookup in each
+selected package. If one package's local shell may have skipped its script,
+a passing test count from another package leaves the combined run incomplete.
+
+**pnpm and Bun** can skip a missing script when you place `--if-present`
+before its name. Adding `--silent` still requires proof that the script
+ran. If **Verify commit** reports an incomplete build, rerun it with
+`pnpm run build` or `bun run build`. Options after `run <script>` go to
+the script, so moving a switch there changes the command. Polyglot reads
+these switches from the command line only.
+
+In a plan, `pnpm run --if-present "test:unit"` still requires `test:unit`.
+Automatic recovery pauses if the proposed command runs a different script
+or switches packages. You can name a single package or folder with
+`pnpm --filter web test`, `pnpm -C web test` or `bun --cwd web test`.
+These commands verify that selection only. If pnpm finds no matching
+projects or prints no evidence, check the package name and rerun without
+`--silent`. A filtered test needs a test summary and a build needs a
+matching launch message. For pnpm 11, Polyglot matches the printed command
+to the selected package's script and arguments. If the package name is
+ambiguous, use its full scoped name or a relative filter such as
+`pnpm --filter ./apps/ui run build`.
+
+Put pnpm filters and directory options before the script name. Use
+`pnpm --filter web run test` to test the web package. With
+`pnpm test --filter web`, the package that runs depends on the pnpm version.
+Polyglot requires a test summary for that shorthand and keeps it separate
+from `pnpm run test --filter web`, which forwards the filter to the script.
+
+**Bun commands.** Use `bun test` or `bun build` for Bun's built-in tools.
+Use `bun run test` or `bun run build` for your project's scripts. Passing
+one cannot clear a pending check for the other. In Bun 1.5.0 the equals sign
+matters when specifying a working directory.
+
+| Command | What runs in `web` |
+|---|---|
+| `bun --cwd=web test` | Bun's built-in test runner |
+| `bun --cwd web test` or `bun --cwd web run test` | The package's test script |
+
+The same distinction applies to `build`. Bun can run a system
+executable when a script is missing. If Polyglot cannot confirm a local
+test script in `package.json`, or you run it in a container, make sure
+the runner prints a test summary. An optional test always needs a summary.
+Bun's final total includes skipped tests and todos. Only passing tests
+count toward a pass, and a run containing only skips or todos stays incomplete.
+
+**Quiet npm runs.** `npm -s test`, `npm --silent test`, `npm -q test` and
+`npm --loglevel silent test` are the same check as `npm test`.
+
+**A package folder.** `npm --prefix web test` and `npm test` run from
+`web` are the same run, so a step that says "Run npm test in web" accepts
+either. The same applies to a generated package check. An exact command
+you specified still has to run as written. A package run cannot verify
+the whole project's test suite. If npm could not start, a run inside
+a container named `web` cannot clear the local prefix check.
+
+**A custom script shell.** If `script-shell` in `.npmrc` or the
+environment is not a normal shell (sh, bash, zsh, cmd, PowerShell), npm
+can report success without running your script. Tests then need a real
+test summary, and a build or lint stays incomplete until you remove the
+setting and rerun. This also applies if a local program shadows a standard
+shell or Polyglot cannot read the settings that select it. With `--prefix`
+or workspaces, check the selected package's `node_modules/.bin` as well
+as the project root. On Linux, npm 10 also looks up `sh` when
+`script-shell` is blank or absent. If the shell is uncertain for one
+workspace, a passing test count from another workspace cannot verify
+the combined run. After fixing the shell or settings, rerun the original
+command in the same folder.
+
+**Workspace folders.** `npm -w apps test` (also `apps/` or `./apps`) runs
+every package under `apps`. If one of them may not have run, the check is
+incomplete; rerun each package by name.
+
+**pnpm across packages.** `pnpm test -r` and `pnpm run test -r` are
+different commands: the first runs the workspace's tests, the second
+passes `-r` to the root script. A step that names one needs that one. The
+same goes for `--recursive`, `-w` and `--workspace-root`.
+
+**Commands written with a folder.** A step such as "Run docker compose
+exec api .venv/bin/pytest" or "Run ./vendor/bin/phpunit" needs that
+command to run, exactly as the bare name does.
+
+**Wrapped commands.** "Run uv run pytest", "Run poetry run pytest" and
+"Run docker compose exec frontend npx playwright test" each need that
+command to run and pass. For Playwright it must be the same command in
+the same place.
+
+**pnpm with options.** `pnpm test --coverage` and
+`pnpm run test --coverage` are treated as different commands, and so are
+`pnpm test -- file` and `pnpm run test -- file`, because pnpm handles the
+arguments differently. Without options the two spellings are the same.
+
+**Retrying with Playwright.** If the assistant says it will run
+`docker compose exec frontend npx playwright test`, only that command is
+allowed through. A different command, different arguments, or the same
+command in another service or on your machine pauses the plan.
+
+**Playwright and smoke scripts as tests.** A passing Playwright run, or a
+smoke script that prints its `PASS` lines, completes a step that just
+says "Run tests". It does not complete "Run the full test suite" or a
+step that names another tool such as pytest.
+
+**A step that names a Playwright or smoke command.** "Run npx playwright
+test" is met only by that command, with the same arguments, the same
+environment settings (`env BASE_URL=...`) and the same options
+(`npx --no-install`), run from the project folder, and only when its
+output shows the result. A run in another folder, against another URL,
+or one that prints nothing does not count.
+
+You can add where it runs, with or without backticks: "Run
+`npx playwright test` in the frontend container" is met by
+`docker compose exec frontend npx playwright test`, also with `-T` or as
+`docker compose run --rm frontend ...`. A launch that sets its own
+environment (`-e BASE_URL=...`) is a different command and does not
+count unless the step names it.
+
+**Which Compose project.** For every test tool, a step or retry that
+names a place ("in the frontend container") is not met by a launch that
+picks another project: `-p other`, `--project-directory`, another Docker
+host or context, an environment file, or a Compose file outside the
+project folder. A Compose file inside the project (`-f ci.yml`) is fine
+when it really is in the project (not a link to somewhere else), can be
+read, and runs the same Compose project as a plain `docker compose`
+there. Compose names a project after the `name` in the file, or else
+after the file's folder, so `-f compose/tests.yml` is a project called
+`compose`, and an unnamed `ci.yml` beside a default file that declares
+`name: shop` is not `shop`. Give such a file the same `name`, or name
+the full command in the step. A retry keeps the
+Compose file the failed command used, and never moves into another
+project on its own. To use a different stack on purpose, name the full
+command in the step.
+After updating, a saved plan may ask for container tests to be run once
+more.
+
+**Retrying a browser or smoke command.** If the assistant cannot start
+`npx playwright test --project=chromium` locally, it can retry that
+command in the frontend container. Switching to `--project=firefox`
+pauses the plan. If the original command already specified
+`docker compose exec frontend`, the retry must keep that launch.
+Switching to the backend service, the host, Podman or a fresh
+`compose run` container pauses the plan before execution. Adding
+`-T` to the same `exec` command is fine.
+
+**Resuming a blocked browser or smoke check.** If a Playwright or smoke
+command could not start on the host, a saved plan or review loop remembers
+which command is still needed. A matching run in a local service can clear
+that check when its output confirms success. For example, a step asking
+for browser tests in the frontend container can recover from a missing
+host runner using `docker compose exec frontend npx playwright test`.
+Keep the same browser, script arguments and environment settings.
+An empty success message is insufficient. If a test actually failed, rerun
+the original command. A step that requires a particular launch still
+requires that launch.
+
+Older saves can recover a host command automatically when the full command
+and project folder match the saved fingerprint. If the command was
+shortened or redacted, rerun the original check.
+
+**After a real failure.** Rerun the original Playwright or smoke command
+and make sure its output confirms the result. A Playwright summary such
+as `3 passed` or a smoke script's `PASS functional` line provides that
+evidence. A retry that exits successfully and prints only `ok` stays
+incomplete, even if pytest passes afterward. This rule also applies after
+reopening a plan or review loop. A custom script with no prior failure can
+still exit successfully without earning functional verification credit.
+
+**Reporting a failed smoke check.** Print a separate line such as
+`FAIL persistence` when an assertion fails. The app recognizes `FAIL`
+and `FAILED` followed by `runtime`, `functional`, `browser` or
+`persistence`. A script that prints `PASS functional` and then
+`FAIL persistence` fails the check even if it exits with code zero.
+This also works when the line is outside the displayed output. A retry
+that prints only `PASS functional` leaves persistence open, even after
+reopening the plan. Run the same check again and have the script print
+`PASS persistence` once the persistence assertion succeeds. If several
+assertions failed, one successful run must confirm them all.
+This rule also applies when a Compose repair lets the app identify
+the test script for the first time. A passing count alone cannot clear
+an earlier `FAIL browser` or `FAIL persistence`.
+
+**Automatic retries after reopening a plan.** If a saved Playwright
+check used the frontend service, saying “I'll retry the tests” keeps
+that service. The app compares the step, the saved check, the assistant's
+message and the command it proposes. A backend command pauses before it
+runs. So does a frontend command if the assistant says it will use the
+backend. If a batch contains a conflicting retry, no command in the
+batch runs. This applies even when the assistant says “I'll run it
+again” or sends only the tool call. Ordinary tool approvals still apply
+to matching retries.
+
+If the assistant says “I'll run pytest again in the frontend container”,
+the app checks the entire batch against that announcement. A backend
+build or an extra npm command pauses the batch before approval. To
+select a file or directory literally named `again`, quote the argument
+or write the path as `./again`.
+
+If a Compose file now selects a different project, the retry pauses
+even when the file path and command look identical. Check the project
+name and restore the intended stack before resuming. The app checks
+again after tool approval. Older saved checks without a project
+fingerprint acquire one when the same command runs again.
+If the app cannot determine the original project name, it cannot
+verify that a retry targets the same stack. For example, a name like
+`name: ${STACK:-blue}` depends on the environment. Start a fresh
+verification with the intended project pinned, such as
+`docker compose -p blue exec frontend pytest` for the blue stack.
+
+**A targeted failure during a full-suite step.** Suppose the plan
+requires `pytest` and `pytest tests/test_login.py` fails. The builder
+can rerun the file first or start with the full suite. Both must pass
+on the current files before the step completes. The builder can still
+inspect files and run separate diagnostics while fixing the failure.
+
+**One runner in two services.** A step can ask for pytest in the
+frontend in its title and pytest in the backend in its description.
+The builder can run either service first. Passing one leaves the other
+open. The same applies when the second command is in the verification
+field.
+
+**Retrying somewhere else.** "in", "inside", "within" and "from" all name
+the folder, whether or not the assistant also names the command. Folder
+names such as `2fa` count; times such as "in 5 minutes" do not. If the assistant says "I'll retry in
+frontend", every command it then proposes has to run in `frontend`.
+Otherwise the plan pauses.
+
+**Containers in a plan.** Any wording that names the service is kept:
+"in the frontend container", "in Docker Compose service frontend",
+"in the service named frontend". "Run npm test inside the frontend
+container" requires that service. A local folder called `frontend` cannot satisfy
+this instruction or a promised container retry. The same applies when the
+assistant says “I'll use the frontend container” before naming a command.
+If a plan says `Run docker compose exec -T frontend npm test`, the step
+needs a successful run in that Compose project and service, even when
+there is no separate verification field. When the assistant proposes
+several retries together, each call must match its announced command and
+location. If any call conflicts, the whole batch pauses before execution.
+Use “Run npm test in frontend” if either the local folder or the service
+is acceptable.
+
+npm's help options (`--usage`, `-?`, `-H`, `-h`, `--help`) show usage
+without running the script, so they never count as a check. If npm prints
+help because of `usage=true` in settings, retry with `npm test --no-usage`.
+
+For optional build, lint, check and type-check scripts, the app looks
+for npm's launch message naming the requested script and its command.
+A `prebuild` message alone cannot verify `build`. If `--silent` hides the
+launch message, rerun without `--silent`. That rerun settles the earlier
+incomplete attempt when it runs the same script with the same arguments
+in the same folder. A script that actually failed still needs its
+original command to pass. This remains true after reopening a plan or
+review, even when the failure has scrolled out of the 32-attempt history.
+
+**Quoted arguments in a step** are kept exactly. In
+“Run npm test -- --grep "sign in form" in frontend”, the folder is
+`frontend`, and `"auth."` is not the same selector as `auth`. Escaped
+quotes and spaces (`\"`, `\ `) and quoted folder names such as
+`in "front end"` are read the way a shell reads them.
+
+**Naming the retry.** When the AI cannot run a check and proposes another
+way, any command it names must be the one its tool call runs, in the place
+it says. For “Run tests in backend then run npm test in frontend”, it may
+say it will run pytest in the backend container when that is the call.
+If it names the command without a place (“I'll run npm test”), the place
+from your step is assumed, and the call still has to run there.
+If you asked only to “Run tests”, the AI can say “I'll run npm test”
+and run it in `frontend/`. An explicit folder in either the request or
+the retry still has to match the tool call. If the AI names a selector
+such as `jest billing` or a package such as `npm --prefix web test`, it
+must keep that selection when it retries.
+
+**Version and discovery commands** cannot verify the project. For example,
+`npm test -v` prints npm's version, `npm test --versions` lists versions
+and `vitest list` lists tests. Verbose runs such as `pytest -v` and
+`go test -v ./...` remain eligible. In `npm test -- -v`, the script
+receives the flag.
+
+**Verify commit** records a successful dry run, a command that disables
+tests, or a Go zero-count run as incomplete. For example, `mvn test
+-DskipTests`, `gradle test --dry-run` and `go test -count=0 ./...` cannot
+verify a commit even if the process exits successfully. Setup commands
+such as `python3 setup.py --init` can succeed. In `npm run build -- --version`,
+the build script receives the version argument. Forwarding `--help` or
+`--dry-run` still leaves the check incomplete. The temporary copy excludes
+`.git`, so commands that need Git metadata, such as
+`git submodule update --init`, can still fail there.
+
+The app tracks **what ran** separately from **how it ended**. A passing
+`./gradlew test --tests com.acme.Users` verifies that selection. A step
+asking for the full suite still needs `./gradlew test`. If the selected
+tests failed first, rerun that same selection after fixing them. A later
+full run alone leaves the failed check open. The same rule applies to
+`./mvnw test -Dtest=AdminTest`. The app preserves the case of Java options
+and test names when reading plan steps.
+
+Maven's `Tests are skipped` and Gradle's `SKIPPED` or `NO-SOURCE` leave a
+check incomplete unless another module reports tests that ran successfully.
+Go output can mix packages reporting coverage with packages containing no
+test files. The packages that ran still count. A failure in Go JSON events
+or a .NET test summary, including a multiline summary, overrides a successful
+wrapper exit.
+
+The report reads runner summaries before long logs are shortened.
+It uses reported test counts where available. A Go package marked
+`ok` does not establish a count of individual tests. A multi-module
+build may repeat totals, so the report avoids adding those figures
+together. A quiet zero exit can count as a command success without
+proving a particular test count or an end-to-end workflow.
+
+The app relies on the runner's output. For example, a Node.js test
+launcher may report one passing test file even when the file contains
+only skipped cases. For a skip-sensitive check, use a test script that
+prints individual results and the final pass and skip counts. Both TAP
+and the spec reporter support this check. An all-skipped summary leaves
+verification incomplete, and failed or cancelled tests fail the check.
+
+These rules classify evidence. Tool approval settings still determine
+whether a command can run. The app does not install runtimes or infer
+what a custom package script actually executes.
 
 **Container locations**
 
@@ -2218,6 +2648,15 @@ requires a matching rerun.
 
 **Compose project identity**
 
+If a host check could not start because the runner was missing or blocked,
+the app keeps that check open until a matching run succeeds in the same
+project. This applies to automatic retries, resumed plans and saved review
+loops, even when the step simply says **Run pytest**. A passing
+`docker compose -p unrelated exec frontend pytest` cannot clear the
+host check. A local `-f ci.yml` can qualify when its project name matches.
+If you explicitly requested a particular stack, retry that same launch.
+A new step with no location or pending check can still use any project.
+
 The app fingerprints Compose selectors explicitly supplied in the command,
 including project name, configuration files, path separator, profiles,
 environment file settings, Docker host and context. Assignment order does
@@ -2226,13 +2665,37 @@ earlier one. The parser also tracks explicit unsets and environment resets.
 Unrelated variables such as `CI` do not change this project fingerprint.
 Coverage records store the fingerprint without the raw selector values.
 
-For automatic recovery and verification, `compose run` supports a single
-explicit `COMPOSE_FILE` path relative to the command's working directory.
-The YAML file must be readable inside the project. The app checks the
-selected service's entrypoint and resolves an explicit test command or
-the service default using the same rules as `-f`. A missing file, a list
-of files or a combination of `COMPOSE_FILE` and `-f` leaves the runner
-unverified. The app won't substitute the project's default manifest.
+The same rules apply when the assistant describes a failed command or
+announces a retry. In `env COMPOSE_PROJECT_NAME=shop env CI=1 docker compose exec frontend pytest`,
+the second `env` adds `CI=1` and keeps the `shop` project. A retry that
+drops the project selection pauses before execution.
+
+For example, in `env COMPOSE_FILE=old.yml env COMPOSE_FILE=ci.yml docker compose exec frontend pytest`,
+only `ci.yml` selects the project. Using `env -u COMPOSE_FILE` instead of
+the second assignment removes that selector alone. Using `env -i` clears
+all earlier environment settings. The app uses the resulting selection
+for service discovery, retry decisions and verification.
+
+**How the app selects Compose files**
+
+Command-line `-f` or `--file` options take priority over `COMPOSE_FILE`.
+For example, `COMPOSE_FILE=local.yml docker compose -f ci.yml run --rm backend pytest`
+uses only `ci.yml` to check the project and the backend service. Without
+a file option, the app accepts a single relative path in `COMPOSE_FILE`.
+A missing or unreadable selection leaves the check unverified.
+
+With neither selector, the app searches from the command's working folder
+up to the project root. In the nearest folder with a default file it uses
+the first available file in this order — `compose.yaml`, `compose.yml`,
+`docker-compose.yml`, `docker-compose.yaml`. Only the first applicable
+override is considered. Keeping an older default file alongside the
+preferred one no longer pauses an otherwise valid retry.
+
+The app checks the selected service's entrypoint before crediting a
+`compose run` check. When a default override exists, supply the test
+command explicitly. If that override modifies the service, or several
+`-f` files require merging service definitions, the app leaves the
+runner unverified.
 
 The comparison is static. It cannot verify values inherited from the host
 or infer that different command forms point to the same running stack.

@@ -1016,7 +1016,7 @@ async def test_failed_check_survives_completion_claim_resume_and_unrelated_pass(
     plan = _plan()
     plan.steps[0].title = "Run pytest and require all tests to pass"
     plan.steps.append(PlanStep(1, "Publish", "", status=PlanStepStatus.APPROVED))
-    registry = CheckRegistry([result, ToolContent("4 passed"), ToolContent("5 passed")])
+    registry = CheckRegistry([result, ToolContent("5 passed")])
     done = _text_turn("All tests passed.\nSTATUS: completed")
     provider = FakeProvider([_shell_turn("pytest"), done, _tool_call_turn("{}"), done])
     await _executor(provider, registry).execute(plan)
@@ -1028,10 +1028,12 @@ async def test_failed_check_survives_completion_claim_resume_and_unrelated_pass(
         restored
     )
     assert restored.status == PlanStatus.PAUSED and restored.completed_count == 0
+    # A redirected retry is rejected before the registry can run it.
+    assert len(registry.executed) == 1
     provider = FakeProvider([_shell_turn("pytest"), done, _tool_call_turn("{}"), done])
     await _executor(provider, registry).execute(restored)
     assert restored.status == PlanStatus.COMPLETED
-    assert [name for name, _ in registry.executed] == ["shell_exec"] * 3 + ["file_write"]
+    assert [name for name, _ in registry.executed] == ["shell_exec"] * 2 + ["file_write"]
 
 
 @pytest.mark.parametrize(
@@ -1472,12 +1474,11 @@ async def test_same_verification_scope_on_request_and_recovery(
     step.title = "Run " + request_text
     call = _shell_turn(command, directory)
     if retry:
-        # Keep sentence punctuation on the title, not in front of "locally".
+        # Describe the actual retry. Container promises are checked separately.
+        action = "use the container" if command.startswith("docker ") else "retry"
         call[
             0
-        ].delta_content = (
-            f"I can't run {request_text.removesuffix('.')} locally, so I'll use the container."
-        )
+        ].delta_content = f"I can't run {request_text.removesuffix('.')} locally, so I'll {action}."
     registry = CheckRegistry([ToolContent("3 passed")])
     await _executor(FakeProvider([call, _text_turn("STATUS: completed")]), registry).execute(plan)
     assert plan.status == (PlanStatus.COMPLETED if allowed else PlanStatus.PAUSED)
@@ -1676,10 +1677,8 @@ async def test_runner_directories_are_independent(title, container, first, secon
 async def test_retry_checks_the_directory_of_the_proposed_runner(directory, allowed, joiner):
     plan = _plan()
     turn = _shell_turn("npm test", directory)
-    turn[0].delta_content = (
-        f"I can't run pytest in backend{joiner}npm test in frontend "
-        "locally, so I'll use the container."
-    )
+    prose = f"I can't run pytest in backend{joiner}npm test in frontend locally, so I'll retry."
+    turn[0].delta_content = prose
     registry = CheckRegistry([ToolContent("3 passed")])
     await _executor(FakeProvider([turn, _text_turn()]), registry).execute(plan)
     assert bool(registry.executed) is allowed

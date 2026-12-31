@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
+import os
 import re
 import shlex
-import sys
 
 from polyglot_ai.core.ai import tool_results
 from polyglot_ai.core.sandbox import env_command
 from . import loop_verification as verification
+from . import npm_settings
+from . import verification_adapters as adapters
 
 
 def _scope_hash(parts: list) -> str:
@@ -20,11 +22,21 @@ def _scope_hash(parts: list) -> str:
 
 
 _DEFAULT_COMPOSE_CONFIG = _scope_hash(["config", []])
+# Older checkpoints hashed a missing project name as [null]. Recognize
+# that value for diagnostics, never as proof that two launches agree.
+UNKNOWN_PROJECT = _scope_hash([None])
+
+
+def _same_project(new, old):
+    """Host checks may move to a local service. A bound stack may not change."""
+    if UNKNOWN_PROJECT in (new.get("compose_project"), old.get("compose_project")):
+        return False
+    return not old.get("compose_project") or old["compose_project"] == new.get("compose_project")
 
 
 def _covers(new: dict, old: dict) -> bool:
     """Whether a later pass verifies every target of an earlier check."""
-    if not old.get("targets") or not new.get("targets"):
+    if not _same_project(new, old) or not old.get("targets") or not new.get("targets"):
         # Old sessions have only a truncated, redacted command label. Only
         # the exact identity match in combine_checks is safe for them.
         return False
@@ -45,15 +57,58 @@ def covers_targets(actual, required):
     return all(roots.intersection(chain) for chain in required)
 
 
+def _failure_outstanding(check: dict) -> bool:
+    """Read the durable flag, falling back to history only for older records."""
+    if "pending_failure" in check:
+        return bool(check["pending_failure"])
+    attempts = check.get("attempts", [])
+    for outcome in reversed(attempts):
+        if outcome == "passed":
+            return False
+        if outcome in ("failed", "invalidated"):
+            return True
+    # A full legacy buffer of inconclusive results may have lost a failure.
+    return len(attempts) >= 32
+
+
 def _replaces(new: dict, old: dict) -> bool:
     """Whether a later pass settles ``old``, which didn't pass."""
-    if old.get("invalidated"):
+    if old.get("invalidated") or old.get("failed_goals") or not _same_project(new, old):
         return False
     if old.get("runner_missing") or old.get("sandbox_blocked"):
         if old.get("kind") == "test":
+            if expected := old.get("pending_exact_scope"):
+                # A browser or smoke command has no suite coverage. Only
+                # proven execution of that command can settle its obligation.
+                actual = new.get("exact_scope")
+                return matches_exact_command(actual, expected) and _location_matches(
+                    actual, expected, directory=expected["directory"]
+                )
             return equivalent_test(new.get("test_scope"), old.get("test_scope"))
         return bool(old.get("kind")) and new.get("kind") == old["kind"]
-    return old.get("kind") != "test" and _covers(new, old)
+    if old.get("kind") != "test" and _covers(new, old):
+        return True
+    # An optional script that showed no sign of running has not failed. The
+    # same script, in the same place, with proof that it ran settles it.
+    # A real failure never takes this path and still needs its exact rerun.
+    if (
+        not old.get("summary_missing")
+        or old.get("exit") != 0
+        or _failure_outstanding(old)
+        or not old.get("script_id")
+        or any(new.get(k) != old.get(k) for k in ("directory_id", "service", "kind"))
+    ):
+        return False
+    if new.get("script_id") == old["script_id"]:
+        return True
+    # Once an unreadable config is repaired, allow an exact rerun with
+    # no implicit selection. Never drop a known workspace or a real failure.
+    original = old.get("command_identity")
+    return bool(
+        original
+        and new.get("identity") == original
+        and old.get("identity") == _scope_hash([original, [npm_settings.UNKNOWN_SELECTION]])
+    )
 
 
 def _attempt_trees(item):
@@ -62,34 +117,85 @@ def _attempt_trees(item):
     return trees if len(trees) == len(attempts) else [""] * len(attempts)
 
 
+def _proves_goals(previous, check):
+    return check.get("passed") and set(previous.get("failed_goals", ())).issubset(
+        check.get("passed_goals", ())
+    )
+
+
+def _reconcile_goals(previous, check):
+    """Only one successful rerun proving every failed assertion discharges them."""
+    if _proves_goals(previous, check):
+        return check
+    required = set(previous["failed_goals"])
+    required.update(check.get("failed_goals", ()))
+    check = dict(check, failed_goals=sorted(required))
+    if check.get("passed"):
+        check.update(
+            passed=False,
+            summary_missing=True,
+            test_result=adapters.Result.INCOMPLETE.value,
+            observations=[],
+        )
+        check.pop("exact_scope", None)
+    return check
+
+
 def combine_checks(checks: list[dict]) -> list[dict]:
     """Keep the latest results and require exact reruns for real test failures."""
-    latest: dict[str, dict] = {}
+    latest = {}
     for check in checks:
-        key = check.get("identity") or check["command"]
+        key = verification.check_key(check)
+        # An older checkpoint has no resolved stack. Upgrade its identical
+        # command once, without ever replacing an already bound project.
+        legacy = (key[0], "")
+        if key[1] and legacy in latest and key not in latest:
+            latest[key] = latest.pop(legacy)
         previous = latest.get(key)
+        if previous and not previous.get("passed") and key[1] == UNKNOWN_PROJECT:
+            # A positive result on an unidentified stack cannot settle this
+            # failure, even when the command text and service are identical.
+            if check.get("passed") or check.get("unconfirmed_pass"):
+                continue
         if previous and previous.get("unconfirmed_pass"):
             # A marker holds no result of its own.
             latest.pop(key)
             previous = None
+        if previous and not previous.get("passed") and check.get("passed"):
+            if previous.get("pending_exact_scope") and not check.get("exact_scope"):
+                # Preserve the missing runner's eligibility for a local fallback.
+                continue
+            if check.get("unproven_exact") and not previous.get("invalidated"):
+                # A custom harness can exit successfully without reporting
+                # results. After a failure it must demonstrate the workflow.
+                # Keep this attempt in the history as incomplete.
+                check = dict(
+                    check,
+                    passed=False,
+                    summary_missing=True,
+                    test_result=adapters.Result.INCOMPLETE.value,
+                )
         if check.get("unconfirmed_pass"):
             # The same command, in the same place, now passes. That is as much
             # as its earlier failure ever showed, so it settles that failure
             # and nothing else: no pass is recorded and no evidence is earned.
             if previous is None or (
-                previous.get("unresolved_runner") and not previous.get("invalidated")
+                previous.get("unresolved_runner")
+                and not previous.get("invalidated")
+                and not previous.get("failed_goals")
             ):
                 latest.pop(key, None)
                 latest[key] = check
             continue
-        original = check.get("original_identity")
+        original = (check.get("original_identity"), key[1])
         pending = latest.get(original)
         if (
             pending
             and pending.get("unresolved_runner")
+            and _same_project(check, pending)
             and not pending.get("invalidated")
             and not pending.get("passed")
-            and check.get("passed")
+            and _proves_goals(pending, check)
             and pending.get("kind") == check.get("kind")
         ):
             latest.pop(original)
@@ -123,6 +229,8 @@ def combine_checks(checks: list[dict]) -> list[dict]:
         ):
             # A retry that never started cannot erase a real test failure.
             continue
+        if previous and previous.get("failed_goals"):
+            check = _reconcile_goals(previous, check)
         if previous and (previous.get("invalidated") or previous.get("reverified")):
             # Only an exact rerun proving the affected assertions can restore credit.
             goals = previous.get("observations", [])
@@ -159,6 +267,14 @@ def combine_checks(checks: list[dict]) -> list[dict]:
                 else "failed"
             )
             history = [*previous.get("attempts", []), outcome, *check.get("attempts", [])]
+
+            # Carry the exact command's obligation across inconclusive runs,
+            # independently of how many attempts the report can display.
+            if check.get("script_id") and not check.get("passed"):
+                pending_failure = outcome in ("failed", "invalidated") or (
+                    outcome != "passed" and _failure_outstanding(previous)
+                )
+                check = dict(check, pending_failure=pending_failure or _failure_outstanding(check))
 
             # Failures also need a snapshot to distinguish fixes from flaky reruns.
             trees = [*_attempt_trees(previous), previous.get("tree") or "", *_attempt_trees(check)]
@@ -298,6 +414,9 @@ def _container_command(argv: list[str], *, launch=None, environment=None) -> tup
             # Include even the default binding so an old fingerprint that
             # discarded env assignments cannot match a new default project.
             launch["compose_env"] = _scope_hash(sorted((environment or {}).items()))
+        elif environment:
+            # A direct Docker or Podman launch can also select a remote host.
+            launch["engine_env"] = _scope_hash(sorted(environment.items()))
     at = _past_options(words, at + 1, execution=True, launch=launch)
     # The service (or container, or image), then the command it runs.
     if at is None or at + 1 >= len(words):
@@ -397,43 +516,6 @@ def _is_project_check(argv: list[str]) -> bool:
     return "/" in argv[0] and _is_check_script(argv[0])
 
 
-# Modes that can exit successfully without exercising the project.
-_NON_CHECK_FLAGS = frozenset(
-    {
-        "--help",
-        "--version",
-        "--dry-run",
-        "--collect-only",
-        "--collectonly",
-        "--co",
-        "-h",
-        "-V",
-        "-help",
-        "-version",
-        "--list-files",
-        "--list-optional",
-        "--list-hosts",
-        "--list-tasks",
-        "--list-tags",
-        "--list-rules",
-        "--list-profiles",
-        "--list-tests",
-        "--listTests",
-        "--list",
-        "--init",
-        "--print-config",
-        "--show-config",
-        "--showConfig",
-        "--show-settings",
-        "--show-files",
-        "--fixtures",
-        "--fixtures-per-test",
-        "--markers",
-        "--setup-plan",
-    }
-)
-
-
 def _wrapper_inner(argv):
     """Peel one supported launcher, leaving any nested env for the next pass."""
     base, rest = PurePosixPath(argv[0]).name, argv[1:]
@@ -444,56 +526,6 @@ def _wrapper_inner(argv):
     if base in _ENVIRONMENT_RUNNERS and rest[:1] == [_ENVIRONMENT_RUNNERS[base]]:
         return rest[1:]
     return None
-
-
-def _known_python(executable):
-    """Recognize the active interpreter by its installed path, never by basename alone."""
-    path = Path(executable)
-    return path.is_absolute() and path == Path(sys.executable) and path.is_file()
-
-
-def pytest_requirement(command, root=None):
-    """Fingerprint simple local pytest runs. Never unwrap env, containers or selectors."""
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return None
-    if not words:
-        return None
-    exe = words[0]
-    if exe == "pytest":
-        args = words[1:]
-    elif (
-        exe in ("python", "python3")
-        or (root and _known_python(exe) and not (Path(root) / ".venv").exists())
-    ) and words[1:3] == ["-m", "pytest"]:
-        args = words[3:]
-    else:
-        path = Path(exe)
-        if not root:
-            return None
-        folder = Path(root).resolve()
-        executable = folder / path
-        if (
-            executable.parent != folder / ".venv" / "bin"
-            or not executable.is_file()
-            or not os.access(executable, os.X_OK)
-            or executable.parent.is_symlink()
-            or (path.name == "pytest" and executable.is_symlink())
-        ):
-            return None
-        if not (folder / ".venv" / "pyvenv.cfg").is_file() or (folder / ".venv").is_symlink():
-            return None
-        if path.name == "pytest":
-            args = words[1:]
-        elif path.name in ("python", "python3") and words[1:3] == ["-m", "pytest"]:
-            args = words[3:]
-        else:
-            return None
-    args = [arg for arg in args if arg not in {"-q", "--quiet", "-v", "-vv", "-x", "--verbose"}]
-    if any(not re.fullmatch(r"[\w.][\w./-]*", a) or ".." in PurePosixPath(a).parts for a in args):
-        return None
-    return _scope_hash(["pytest", *args])
 
 
 def _local_health(argv):
@@ -513,6 +545,57 @@ def _local_health(argv):
         )
         and any(a == "--fail" or (a.startswith("-") and "f" in a) for a in argv[1:-1])
     )
+
+
+def _runner_argv(command, *, on_environment=None):
+    """Only the inner runner owns its flags, including package-script arguments."""
+    argv = shlex.split(command)
+    while argv:
+        if on_environment and re.fullmatch(r"[A-Za-z_]\w*=.*", argv[0], re.S):
+            # Bare assignment before the executable. Once the runner is
+            # reached, neither its options nor forwarded words are bindings.
+            name, _, value = argv[0].partition("=")
+            on_environment(name, value)
+            argv = argv[1:]
+            continue
+        plain = env_command(argv, on_environment=on_environment)
+        if not plain:
+            break
+        if plain != argv:
+            argv = plain
+            continue
+        sub, inner = _container_command(argv)
+        child = inner if sub in ("run", "exec") else _wrapper_inner(argv)
+        if not child:
+            break
+        argv = child
+    return argv
+
+
+def non_execution(command: str) -> bool:
+    return adapters.non_execution(_runner_argv(command))
+
+
+def npm_config(command: str, root=None, directory=None):
+    """Resolve settings against the launched command and its actual project directory."""
+    environment = npm_settings.Environment()
+    argv = _runner_argv(command, on_environment=environment.bind)
+    if not argv or PurePosixPath(argv[0]).name not in ("npm", "pnpm", "bun"):
+        return npm_settings.Settings()
+    base = Path(root).resolve() if root else None
+    folder = None
+    local_manifest = PurePosixPath(argv[0]).name in ("bun", "pnpm")
+    # A host manifest cannot establish what a wrapped command (in
+    # particular a container) will find in its working directory.
+    if base and (not local_manifest or argv == shlex.split(command)):
+        folder = (base / (directory or ".")).resolve()
+        if not folder.is_relative_to(base):
+            folder = None if local_manifest else base
+    return adapters.npm_config(argv, folder=folder, root=base, environment=environment)
+
+
+def requires_summary(command: str, root=None, directory=None) -> bool:
+    return npm_config(command, root, directory).needs_proof
 
 
 def is_check(command: str, *, root=None) -> bool:
@@ -541,7 +624,7 @@ def is_check(command: str, *, root=None) -> bool:
         return False
     if not argv:
         return False
-    if any(word.partition("=")[0] in _NON_CHECK_FLAGS for word in argv):
+    if non_execution(command):
         return False
     plain = _without_variables(argv)
     if plain is None:
@@ -569,7 +652,13 @@ def is_check(command: str, *, root=None) -> bool:
         )
     if inner:
         return is_check(shlex.join(inner))
-    if root and Path(argv[0]).is_absolute() and pytest_requirement(command, root):
+    if adapters.java_test(argv):
+        return True
+    if (plain := adapters.without_clean(argv)) is not None:
+        # ``mvn clean verify`` checks what ``mvn verify`` checks. This only
+        # recognizes the run: approval is still decided on the real command.
+        return is_check(shlex.join(plain))
+    if root and Path(argv[0]).is_absolute() and adapters.requirement(command, root):
         return True
     if argv[0] in {"tox", "nox"}:
         return len(argv) == 1 or (
@@ -583,10 +672,28 @@ def is_check(command: str, *, root=None) -> bool:
         )
     if argv[0] == "curl":
         return _local_health(argv)
-    if _known_python(argv[0]) and argv[1:3] == ["-m", "pytest"]:
+    if adapters.known_python(argv[0]) and argv[1:3] == ["-m", "pytest"]:
         return is_verification_command(shlex.join(["python", *argv[1:]]))
     if verification.php_check(argv) or verification.runner(argv):
         return True
+    if script := adapters.package_script(argv):
+        if script.unresolved:
+            return False
+        # Reuse the existing path and option guards for recognized test names.
+        # This is evidence classification only. Tool approval sees the real command.
+        args = list(script.arguments)
+        if argv[0] == "npm":
+            # Credit a relative package prefix after dispatch. Keep its path
+            # in the existing path guard and its full selector in the scope.
+            for index, arg in enumerate(args):
+                if arg == "--":
+                    break
+                if arg.startswith("--prefix="):
+                    args[index] = arg.split("=", 1)[1]
+        if script.test:
+            return is_verification_command(shlex.join([argv[0], "test", *args]))
+        if script.name in {"build", "check", "lint", "typecheck", "type-check"}:
+            return is_verification_command(shlex.join([argv[0], "run", script.name, *args]))
     if is_verification_command(command):
         return not any(word in {"format", "fmt"} for word in argv) and not any(
             PurePosixPath(word).name in {"black", "isort", "gofmt", "rustfmt", "prettier"}
@@ -607,58 +714,14 @@ def is_check(command: str, *, root=None) -> bool:
 
 
 _TEST_TOOLS = frozenset({"tox", "nox", "pytest", "unittest", "jest", "vitest", "rspec", "bats"})
-_TARGET_TOOLS = frozenset({"make", "rake", "mvn", "gradle", "gradlew"})
+_TARGET_TOOLS = frozenset({"make", "rake", "mvn", "mvnw", "gradle", "gradlew"})
 _SUBCOMMAND_TOOLS = frozenset({"cargo", "go", "dotnet", "composer", "next", "manage.py"})
-_SCRIPT_TOOLS = frozenset({"npm", "pnpm", "yarn", "bun"})
+_SCRIPT_TOOLS = adapters.PACKAGE_MANAGERS
 
 
 #: Options that change how a container or a tool runs or reports, not what a
 #: passing check has shown.
 _NEUTRAL_CONTAINER_FLAGS = _CONTAINER_FLAGS - {"--no-deps"}
-_NEUTRAL_TEST_FLAGS = {
-    "pytest": frozenset(
-        {
-            "-q",
-            "-v",
-            "-vv",
-            "--quiet",
-            "--verbose",
-            "-x",
-            "-pno:cacheprovider",
-            "--disable-warnings",
-            "--disable-pytest-warnings",
-        }
-    ),
-    "manage.py": frozenset({"--noinput", "--no-input", "--keepdb", "--failfast"}),
-}
-_NEUTRAL_TEST_OPTIONS = {
-    "pytest": {"-p": r"no:cacheprovider", "--tb": r"auto|long|short|line|native|no"},
-    "manage.py": {"-v": r"[0-3]", "--verbosity": r"[0-3]"},
-}
-
-
-def _without_neutral_options(base: str, args: list[str]) -> list[str]:
-    kept, at = [], 0
-    options = _NEUTRAL_TEST_OPTIONS[base]
-    while at < len(args):
-        if args[at] == "--":
-            return kept + args[at:]
-        option, sep, value = args[at].partition("=")
-        if args[at] in _NEUTRAL_TEST_FLAGS[base]:
-            at += 1
-        elif option in options and sep and re.fullmatch(options[option], value):
-            at += 1
-        elif (
-            option in options
-            and not sep
-            and at + 1 < len(args)
-            and re.fullmatch(options[option], args[at + 1])
-        ):
-            at += 2
-        else:
-            kept.append(args[at])
-            at += 1
-    return kept
 
 
 def _pytest_paths(args):
@@ -690,14 +753,14 @@ def _check_targets(argv: list[str]) -> list[list[str]]:
     if base == "ruff" and args[:1] == ["check"]:
         args = [a for a in args[1:] if a not in {"--no-cache", "-q", "--quiet"}]
     elif base == "pytest":
-        args = _without_neutral_options(base, args)
+        args = adapters.without_neutral_options(base, args)
     elif base == "manage.py" and args[:1] == ["test"]:
         # Labels are dotted names below the project: ``tasks.tests.ApiTests``.
         # Another manage.py is another project.
         root = ["django", argv[0]]
         args = [
             a if a.startswith("-") or "/" in a else a.replace(".", "/") or a
-            for a in _without_neutral_options(base, args[1:])
+            for a in adapters.without_neutral_options(base, args[1:])
         ]
     elif base == "make" and args in (["test"], ["tests"]):
         args = []
@@ -737,18 +800,7 @@ def _suite_id(command):
     return _scope_hash(argv)
 
 
-_COMPOSE_SELECTORS = frozenset(
-    {
-        "COMPOSE_PROJECT_NAME",
-        "COMPOSE_FILE",
-        "COMPOSE_PATH_SEPARATOR",
-        "COMPOSE_ENV_FILES",
-        "COMPOSE_DISABLE_ENV_FILE",
-        "COMPOSE_PROFILES",
-        "DOCKER_HOST",
-        "DOCKER_CONTEXT",
-    }
-)
+_PROJECT_VARIABLE = re.compile(r"(?:COMPOSE|DOCKER|PODMAN|CONTAINER)_\w*")
 
 
 class _ComposeEnvironment(dict):
@@ -758,7 +810,7 @@ class _ComposeEnvironment(dict):
         if name is None:
             self.clear()
             self["-i"] = None
-        elif name in _COMPOSE_SELECTORS:
+        elif _PROJECT_VARIABLE.fullmatch(name):
             self[name] = value
 
 
@@ -809,7 +861,12 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
             if evidence is not None:
                 launch["service"] = argv[-len(inner) - 1]
                 evidence["launches"].append(launch)
-                # An inner process has its own environment.
+                # The launch exactly as written, so its boundaries in the
+                # command never have to be rebuilt from a filtered copy.
+                evidence.setdefault("launch_words", []).append(list(argv[: -len(inner)]))
+                # Keep final bindings for manifest resolution, separate from
+                # the hashed launch data saved with a check.
+                evidence.setdefault("launch_environments", []).append(dict(environment))
                 environment.clear()
             # Include every enclosing container, its options, image/service,
             # compose files, project and internal working directory.
@@ -828,22 +885,21 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
         return "HTTP health", "runtime", service, _check_targets(argv)
     php = verification.php_check(argv)
     if evidence is not None:
-        evidence["full"] = _full_suite(base, rest, php)
-        if evidence["full"]:
-            # Canonicalize only coverage fingerprints for known unfiltered
-            # forms. Keep executable paths, exact checks and failure IDs intact.
-            if php:
-                argv = argv[: 1 + int(base == "php") + int(php == "artisan")]
-            elif base in _SCRIPT_TOOLS:
-                argv = [argv[0], "test"]
-            elif base in {"jest", "vitest", "unittest"}:
-                argv = argv[:1]
+        decision = evidence["decision"] = adapters.classify(argv, php)
+        if decision.suite is not None:
+            # Only coverage uses canonical forms. Exact command and failure
+            # identities still refer to the original execution.
+            argv = list(decision.suite)
     if php:
         return php, "lint/type" if php == "pint" else "test", service, _check_targets(argv)
     words = [word for word in rest if not word.startswith("-")]
+    script = adapters.package_script(argv)
     if base in _SCRIPT_TOOLS:
-        words = words[1:2] if words[:1] in (["run"], ["run-script"]) else words[:1]
-        what = "test" if words == ["t"] else " ".join(words)
+        what = script.name if script else ""
+        if evidence is not None and script and script.test:
+            argv = list(script.canonical(argv[0]))
+    elif adapters.java_test(argv):
+        what = "test"
     elif base in _TARGET_TOOLS:
         what = " ".join(words)
     elif base in _SUBCOMMAND_TOOLS or base in _CHECK_SUBCOMMANDS:
@@ -854,8 +910,10 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
         what, base = PurePosixPath(base).stem, argv[0]
     else:
         what = ""
-    runs_tests = re.search(r"test|spec", what) or (
-        base in ("mvn", "gradle", "gradlew") and re.search(r"check|verify", what)
+    runs_tests = (
+        (script and script.test)
+        or re.search(r"test|spec", what)
+        or (base in adapters.JAVA_TOOLS and re.search(r"check|verify", what))
     )
     if runs_tests:
         kind = "test"
@@ -873,7 +931,7 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
                 base,
                 *[
                     arg
-                    for arg in _without_neutral_options(base, rest)
+                    for arg in adapters.without_neutral_options(base, rest)
                     if not re.fullmatch(r"-r[fEsxXwpaAP]+", arg)
                 ],
             ]
@@ -882,38 +940,11 @@ def _describe_check(command: str, *, evidence=None) -> tuple[str, str, str, list
                 evidence.setdefault("target_labels", []).append([_label(c) for c in parts])
         elif base in _SCRIPT_TOOLS:
             components.update(what.split(":")[1:])
+            # The runner must identify native Bun separately even when
+            # component matching allows a narrower set of test targets.
+            if script:
+                what = script.key
     return f"{base} {what}".strip(), kind, service, _check_targets(argv)
-
-
-def _full_suite(base, args, php):
-    """Only recognize unfiltered invocations. Unknown selectors cannot prove breadth."""
-    if base == "pytest":
-        return all(
-            x == "." or re.fullmatch(r"-r[fEsxXwpaAP]+", x)
-            for x in _without_neutral_options(base, args)
-        )
-    if base == "manage.py" and args[:1] == ["test"]:
-        return not _without_neutral_options(base, args[1:])
-    if php:
-        tail = args[1:] if base == "php" else args
-        if php == "artisan":
-            tail = tail[1:]
-        return all(x in {"--no-coverage", "--no-progress", "--parallel", "--compact"} for x in tail)
-    if base in _SCRIPT_TOOLS:
-        return args in (["test"], ["t"], ["run", "test"], ["run-script", "test"])
-    if base in ("make", "rake", "cargo", "mvn", "gradle", "gradlew", "dotnet"):
-        return args == ["test"]
-    if base == "go":
-        return args == ["test", "./..."]
-    if base == "node":
-        return args == ["--test"]
-    if base == "unittest":
-        return [x for x in args if x not in ("-q", "-v")] in ([], ["discover"])
-    if base == "jest":
-        return all(x in {"--runInBand", "--ci"} for x in args)
-    if base == "vitest":
-        return args in ([], ["run"], ["--run"])
-    return base == "rspec" and not args
 
 
 def _label(value):
@@ -925,16 +956,62 @@ _ROOT = _scope_hash(["."])
 _LAYOUT_LABELS = frozenset(_label(c) for c in ("tests", "test", "src", "spec", "specs"))
 
 
-_CONTAINER_VERSION = 2  # Includes explicit Compose environment selectors.
+_CONTAINER_VERSION = 3  # Records which Compose project a launch selects.
 
 
-def test_scope(command, directory="."):
+_RELOCATED = ("directory", "components", "targets", "coverage", "full", "target_names")
+
+
+def _package_folder_run(command, directory, config):
+    """The same npm script as if started inside the folder ``--prefix`` names.
+
+    ``npm --prefix web test`` and ``npm test`` run from ``web`` launch one
+    script in one package, so either satisfies a step that names the other.
+    Only a single relative prefix on a plain host command is rewritten.
+    """
+    argv = _runner_argv(command)
+    if (config and config.selection) or not argv or argv != shlex.split(command):
+        return None
+    script = adapters.package_script(argv)
+    if PurePosixPath(argv[0]).name != "npm" or not script or not script.arguments:
+        return None
+    first, rest = script.arguments[0], script.arguments[1:]
+    owned = rest[: rest.index("--")] if "--" in rest else rest
+    if not first.startswith("--prefix=") or any(
+        arg.startswith(("--prefix=", "--workspace", "--include-workspace-root")) for arg in owned
+    ):
+        return None
+    prefix = first.split("=", 1)[1]
+    if not prefix or prefix.startswith(("/", "~")) or "\\" in prefix or ":" in prefix:
+        return None
+    folder = os.path.normpath(str(PurePosixPath(directory or ".") / prefix))
+    if folder == ".." or folder.startswith("../"):
+        return None
+    plain = adapters.PackageScript(script.name, rest).canonical(argv[0])
+    return shlex.join(plain), folder
+
+
+def test_scope(command, directory=".", *, config=None, foreign=False):
     """Only fingerprints leave this parser, including for saved review checks."""
     path = PurePosixPath(directory or ".")
     evidence = {"paths": set(), "launches": []}
     tool, kind, _, targets = _describe_check(command, evidence=evidence)
-    if kind != "test":
+    if kind != "test" or not evidence["decision"].eligible:
         return None
+    decision = evidence["decision"]
+    if config and config.usage:
+        return None
+    command_scope = {}
+    if config and config.selection:
+        # The unconfigured target answers "did this command run?" only.
+        # Full-suite and cross-run coverage always use the effective targets.
+        command_scope["command_target"] = _scope_hash(targets)
+        argv = _runner_argv(command)
+        script = adapters.package_script(argv, config.selection)
+        if not script:
+            return None
+        targets = _check_targets(list(script.canonical(argv[0])))
+        decision = adapters.Verification(True, adapters.Coverage.TARGETED)
     launches = evidence["launches"]
     if any("compose_env" in item and item.get("volume_override") for item in launches):
         return None
@@ -944,37 +1021,345 @@ def test_scope(command, directory="."):
     labels = evidence["paths"] | set(path.parts)
     if service:
         labels.add(service)
+    if not launches and (moved := _package_folder_run(command, directory, config)):
+        if inner := test_scope(*moved):
+            command_scope["relocated"] = {key: inner[key] for key in _RELOCATED}
     return {
+        **command_scope,
         "runner": _scope_hash([tool]),
         "directory": _scope_hash([str(path)]),
         "components": sorted(_label(c) for c in labels),
         "targets": targets,
-        "full": evidence["full"],
+        "coverage": decision.coverage.value,
+        "full": decision.coverage == adapters.Coverage.FULL,
+        **({"execution": list(decision.requirements)} if decision.requirements else {}),
         **({"container_version": _CONTAINER_VERSION} if launches else {}),
         "container": _scope_hash(launches) if launches else "",
         "service": _label(service) if service else "",
         "workdir": _label(PurePosixPath(cwd).name) if cwd else "",
+        **_selected_project(command, evidence, foreign),
         "target_names": sorted(_label(c) for c in evidence["paths"]),
         "target_labels": evidence.get("target_labels", []),
     }
 
 
-def _location_matches(
-    actual, required, *, directory, components=frozenset(), allow_component_host=False
-):
-    """Compare execution locations for plan evidence, retries and missing runners.
+_LAUNCH_ENVIRONMENT = ("-e", "--env", "--env-file")
 
-    The host directory selects the project. Inside a container the service
-    and explicit working directory determine where tests actually run.
+
+def _inside_project(path):
+    """A relative path that stays in the project folder, as far as its text says."""
+    return bool(path) and not (
+        path.startswith(("/", "~", "\\"))
+        or "$" in path
+        or ":" in path
+        or ".." in PurePosixPath(path.replace("\\", "/")).parts
+    )
+
+
+def _project_selection(words, files=None):
+    """Which of a launch's leading options choose another stack.
+
+    A Compose file or profile inside this project is still this project:
+    ``-f ci.yml`` runs the services this repository defines. Such files are
+    added to ``files`` so they can be validated against the project on
+    disk. A project name, a project directory, a Docker host or context,
+    an environment file, or a file outside the folder is somewhere else,
+    or not known to be here. An option this reader does not know is
+    treated the same way.
     """
-    # Even two equal legacy hashes can describe different Compose projects.
+    selected = []
+    it = iter(words)
+    for word in it:
+        key, sep, value = word.partition("=")
+        if key.startswith("-") and not sep and key in _CONTAINER_VALUE_OPTIONS | {"-H", "-c"}:
+            value = next(it, "")
+        if key in ("-f", "--file"):
+            if files is not None:
+                files.append(value)
+            if _inside_project(value):
+                continue
+        if key == "--profile":
+            continue
+        selected.append([key, value])
+    return selected
+
+
+def _environment_selection(environment, *, cli_files):
+    """Classify the final bindings observed by the launch parser.
+
+    Explicit unsets and a reset stay in the launch fingerprint. They do
+    not select a foreign project, and neither do the values they removed.
+    """
+    selected = []
+    for name, value in sorted(environment.items()):
+        if value is None:
+            continue
+        if name == "COMPOSE_FILE" and (cli_files or _inside_project(value)):
+            continue
+        if name == "COMPOSE_PROFILES":
+            continue
+        selected.append([name, value])
+    return selected
+
+
+def _launch_parts(launch):
+    """Separate global options from execution flags, skipping option values."""
+    at = _past_options(launch, 1)
+    if at is None:
+        return None, launch
+    before = launch[1:at]
+    if launch[at : at + 1] == ["compose"]:
+        start = at + 1
+        at = _past_options(launch, start)
+        if at is None:
+            return None, launch
+        before += launch[start:at]
+    if at >= len(launch) or launch[at] not in ("run", "exec"):
+        return None, launch
+    options = [w for w in launch[at + 1 : -1] if w not in _NEUTRAL_CONTAINER_FLAGS]
+    return before, options
+
+
+def _launch_selection(command):
+    """``(selection, files, explicit project names)``: everything a command says about which stack it runs.
+
+    ``selection`` is every leading option and ``COMPOSE_*`` / ``DOCKER_*``
+    assignment, local files included: the identity a retry must keep.
+    ``files`` are the effective manifests, or None for an unclear selection.
+    """
+    from .compose_checks import selected_files
+
+    evidence = {"paths": set(), "launches": []}
+    try:
+        _describe_check(command, evidence=evidence)
+    except ValueError:
+        return [], [], []
+    launches = evidence.get("launch_words", [])
+    if not launches:
+        return [], [], []
+    files = []
+    selection = []
+    projects = []
+    for launch, environment, details in zip(
+        launches, evidence["launch_environments"], evidence["launches"], strict=True
+    ):
+        before, _ = _launch_parts(launch)
+        selection.append((sorted(environment.items()), before if before is not None else launch))
+        cli_files = []
+        options = _project_selection(before or [], cli_files)
+        if "compose_env" in details:
+            name = environment.get("COMPOSE_PROJECT_NAME")
+            for key, value in options:
+                if key in ("-p", "--project-name"):
+                    name = value
+            projects.append(name)
+        effective = selected_files(cli_files, environment)
+        # Files from separate container launches never form one Compose stack.
+        if effective is None or (files and effective):
+            files = None
+        elif effective and files is not None:
+            files = effective
+    return (selection if any(env or opts for env, opts in selection) else []), files, projects
+
+
+def launch_selection(command):
+    selection, files, _ = _launch_selection(command)
+    return selection, files
+
+
+def _stack_binding(command, root, directory):
+    """Resolve once per dispatch. Never persist project names or file contents."""
+    if not root or not command:
+        return False, ""
+    from .compose_checks import project_name
+
+    _, files, projects = _launch_selection(command)
+    if not projects:
+        return False, ""
+    selected = project_name(root, directory, files) if files is not None else None
+    foreign = files is None or bool(
+        files and (not selected or selected != project_name(root, directory))
+    )
+    if selected is None and files is not None:
+        # A service alias can obscure the runner without obscuring the
+        # project. Preserve the conservative foreign classification above.
+        selected = project_name(root, directory, files, binding_only=True)
+    resolved = [name or selected for name in projects]
+    if not all(resolved):
+        return True, UNKNOWN_PROJECT
+    return foreign, _scope_hash(resolved)
+
+
+def other_stack(command, root, directory):
+    """Whether a launch's local Compose files fail validation against the project on disk."""
+    return _stack_binding(command, root, directory or ".")[0]
+
+
+def _command_prefix(words, first):
+    """Leave selector-only env wrappers to the launch fingerprint.
+
+    Use the same env parser as discovery. A wrapper or a setting such as
+    BASE_URL still belongs to the exact command, including explicit unsets.
+    """
+    if not first:
+        return []
+    prefix = words[:first]
+    remaining = env_command(
+        words[: first + 1],
+        reject_assignment=lambda part: not _PROJECT_VARIABLE.fullmatch(part.partition("=")[0]),
+    )
+    if remaining == [words[first]]:
+        return []
+    return [
+        w for w in prefix if "=" not in w or not _PROJECT_VARIABLE.fullmatch(w.partition("=")[0])
+    ]
+
+
+def _exact_words(command, launches):
+    """``(outside, launch, inside, options)`` around a container launch.
+
+    ``launches`` are the launch words the parser recorded, as written.
+    Nothing else is dropped: environment bindings and launcher options such
+    as ``env BASE_URL=...`` or ``npx --no-install`` change what a browser
+    run exercises, so they belong to its identity. Only hashes are kept.
+    """
+    words = shlex.split(command)
+    if not launches:
+        # A host run is the same words as the inside of a container run, so
+        # "npx playwright test in the web container" can name either.
+        return [], [], words, []
+    first = last = None
+    at = 0
+    for launch in launches:
+        size = len(launch)
+        found = next(
+            (i for i in range(at, len(words) - size + 1) if words[i : i + size] == launch), None
+        )
+        if found is None:
+            # Unreadable layout: the whole command is its own identity.
+            return [], words, [], [words]
+        at = found + size
+        first = found if first is None else first
+        last = at
+    neutral = [w for w in words[first:last] if w not in _NEUTRAL_CONTAINER_FLAGS]
+    options = [_launch_parts(item)[1] for item in launches]
+    return _command_prefix(words, first), neutral, words[last:], options
+
+
+def _selected_project(command, evidence, foreign=False):
+    """``{"project": digest}`` when a launch selects its own Compose project.
+
+    Use the same per-launch bindings as service lookup and retry identity.
+    ``foreign`` marks local files that failed project validation on disk.
+    """
+    if not evidence["launches"]:
+        return {}
+    project = []
+    for launch, environment in zip(
+        evidence["launch_words"], evidence["launch_environments"], strict=True
+    ):
+        before, _ = _launch_parts(launch)
+        if before is None:
+            project.append(["unknown", launch])
+            continue
+        cli_files = []
+        options = _project_selection(before, cli_files)
+        project.extend(_environment_selection(environment, cli_files=cli_files))
+        project.extend(options)
+    if foreign:
+        project = [*project, ["unvalidated", launch_selection(command)[1]]]
+    return {"project": _scope_hash(project)} if project else {}
+
+
+def exact_scope(command, directory=".", *, foreign=False):
+    """Identity and location of a browser or functional run, in test_scope's shape.
+
+    These runs have no coverage fingerprint. This one says which command
+    ran, with which environment and launcher options, and where: the host
+    folder as well as any container. The shared location rules then apply
+    to it too. It is never coverage: ``full`` is always False, and it is
+    kept apart from ``test_scope`` so no coverage rule ever reads it.
+    """
+    try:
+        if not is_check(command) or _verification_mode(command) not in ("browser", "functional"):
+            return None
+        path = PurePosixPath(directory or ".")
+        evidence = {"paths": set(), "launches": []}
+        tool = _describe_check(command, evidence=evidence)[0]
+        outside, launch, inside, options = _exact_words(command, evidence.get("launch_words", []))
+    except ValueError:
+        return None
+    launches = evidence["launches"]
+    if bool(launches) != bool(launch):
+        return None
+    if any("compose_env" in item and item.get("volume_override") for item in launches):
+        return None
+    last = launches[-1] if launches else {}
+    service, cwd = last.get("service", ""), last.get("cwd", "")
+    labels = set(path.parts) | ({service} if service else set())
+    return {
+        "runner": _scope_hash([tool]),
+        "directory": _scope_hash([str(path)]),
+        "components": sorted(_label(c) for c in labels),
+        # Every word of the command, around the launch: a different argument,
+        # environment binding or launcher option is a different run. So is a
+        # launch that sets the environment itself (``exec -e BASE_URL=...``).
+        "targets": [[_scope_hash(["exact", outside, inside, [o for o in options if o]])]],
+        "coverage": adapters.Coverage.UNKNOWN.value,
+        "full": False,
+        **({"container_version": _CONTAINER_VERSION} if launches else {}),
+        # The launch as written, without flags that change nothing (-T, --rm).
+        "container": _scope_hash([launches, launch]) if launches else "",
+        "service": _label(service) if service else "",
+        "workdir": _label(PurePosixPath(cwd).name) if cwd else "",
+        "target_names": [],
+        "target_labels": [],
+        # A launch that selects its own Compose project, file or Docker host.
+        # A service name alone does not say which stack was exercised.
+        **_selected_project(command, evidence, foreign),
+    }
+
+
+def matches_exact_command(actual, required):
+    """Compare the complete inner command independently of where it was run."""
+    return bool(
+        actual
+        and required
+        and actual["runner"] == required["runner"]
+        and actual["targets"] == required["targets"]
+    )
+
+
+def matches_project(actual, required=None, *, bind_project=True):
+    """Apply the same project boundary before dispatch and when settling evidence.
+
+    A host check can move to a local service. A different stack is only
+    eligible when the original request named that launch. An unplaced,
+    standalone result has no previous project to recover.
+    """
     for scope in (actual, required):
         if scope and scope["container"] and scope.get("container_version") != _CONTAINER_VERSION:
             return False
+    if required and required["container"]:
+        return actual["container"] == required["container"]
+    return not bind_project or not actual.get("project")
+
+
+def _location_matches(
+    actual,
+    required,
+    *,
+    directory,
+    components=frozenset(),
+    allow_component_host=False,
+    bind_project=True,
+):
+    """Check the host folder, service and explicit cwd within the selected project."""
+    if not matches_project(actual, required, bind_project=bind_project):
+        return False
     host = actual["directory"]
     if required and required["container"]:
-        # A container-to-container retry must keep its original launch binding.
-        return actual["container"] == required["container"] and host == required["directory"]
+        return host == required["directory"]
 
     host_matches = (
         directory is None or host == directory or (allow_component_host and host in components)
@@ -1023,19 +1408,90 @@ def _location_matches(
     return True
 
 
+def _scope_views(scope, other):
+    """Package relocation applies only when both sides are on the host."""
+    yield scope
+    if (
+        scope
+        and not scope["container"]
+        and not (other and other["container"])
+        and (moved := scope.get("relocated"))
+    ):
+        yield {**scope, **moved}
+
+
+def _same_runner(actual, required):
+    return actual["runner"] == required["runner"] and adapters.satisfies_execution(actual, required)
+
+
 def equivalent_test(actual, required):
     """An alternate launch must cover the check that could not start."""
     return bool(
         actual
         and required
-        and actual["runner"] == required["runner"]
-        and covers_targets(actual["targets"], required["targets"])
-        and _location_matches(actual, required, directory=required["directory"])
+        and _same_runner(actual, required)
+        and any(
+            covers_targets(run["targets"], need["targets"])
+            and _location_matches(run, need, directory=need["directory"])
+            for run in _scope_views(actual, required)
+            for need in _scope_views(required, actual)
+        )
     )
 
 
-def matches_test_scope(scope, *, command=None, components=(), directory=None, full=False):
-    if not scope or (full and not scope["full"]):
+def matches_test_scope(
+    scope,
+    *,
+    command=None,
+    components=(),
+    directory=None,
+    full=False,
+    inherit_location=False,
+    require_container=False,
+    retry=False,
+):
+    if not scope or (require_container and not scope["container"]):
+        return False
+    required = test_scope(command, directory) if command else None
+    if command and (not required or not _same_runner(scope, required)):
+        return False
+    bind_project = bool(retry or components or directory is not None or require_container)
+    # Compare both spellings in either direction. A prefix never moves a
+    # host request into a container or widens a package run to the root.
+    for need in _scope_views(required, scope):
+        relocated = need is not required
+        location = None
+        if relocated:
+            location = need["directory"]
+        elif directory is not None or (command and not inherit_location) or full:
+            location = _scope_hash([str(PurePosixPath(directory or "."))])
+        for run in _scope_views(scope, required):
+            if _matches_coverage(
+                run,
+                need,
+                components,
+                full,
+                inherit_location,
+                location,
+                allow_component_host=directory is None and not relocated,
+                bind_project=bind_project,
+            ):
+                return True
+    return False
+
+
+def _matches_coverage(
+    scope,
+    required,
+    components,
+    full,
+    inherit_location,
+    location,
+    *,
+    allow_component_host,
+    bind_project,
+):
+    if full and not scope["full"]:
         return False
     labels = {_label(name) for name in components}
     if not labels.issubset(scope["components"]):
@@ -1044,7 +1500,6 @@ def matches_test_scope(scope, *, command=None, components=(), directory=None, fu
     # test paths. Check the union so a run can cover several components.
     if labels and scope["target_names"] and not labels.issubset(scope["target_names"]):
         return False
-    required = test_scope(command, directory) if command else None
     # A filtered run with no recognized target cannot establish component
     # coverage from a service name alone. Explicit selectors still match exactly.
     if (
@@ -1054,25 +1509,32 @@ def matches_test_scope(scope, *, command=None, components=(), directory=None, fu
         and (not required or required["full"])
     ):
         return False
-    if required and scope["runner"] != required["runner"]:
-        return False
-    if command and not required:
+    if required and not full and scope.get("command_target") == _scope_hash(required["targets"]):
+        # A literal npm command may select a workspace via settings. All
+        # component, service and working-directory constraints still apply.
+        required = dict(required, targets=scope["targets"])
+    # Describing the proposed call is stricter than satisfying an earlier
+    # request. A broader run doesn't match the announced selector.
+    if (
+        inherit_location
+        and required
+        and not required["full"]
+        and scope["targets"] != required["targets"]
+    ):
         return False
 
     # A component-only request can be satisfied by an explicit test path.
     # It still has to pass the same service and cwd checks as a full run.
-    targeted = labels and required and required["full"] and not full
+    targeted = labels and required and not required["container"] and required["full"] and not full
     if required and not targeted and not covers_targets(scope["targets"], required["targets"]):
         return False
-    location = None
-    if directory is not None or command or full:
-        location = _scope_hash([str(PurePosixPath(directory or "."))])
     return _location_matches(
         scope,
         None if targeted else required,
         directory=location,
         components=labels,
-        allow_component_host=directory is None,
+        allow_component_host=allow_component_host,
+        bind_project=bind_project,
     )
 
 
@@ -1139,6 +1601,25 @@ def _check_identity(directory, command):
     return hashlib.sha256(json.dumps([directory, command]).encode()).hexdigest()
 
 
+def restore_pending_exact_scope(check):
+    """Upgrade a legacy host check only if its label is the complete original command."""
+    if (
+        check.get("kind") != "test"
+        or check.get("passed")
+        or not (check.get("start_error") or check.get("sandbox_blocked"))
+        or any(k in check for k in ("pending_exact_scope", "exact_scope", "test_scope"))
+        or check.get("unresolved_runner")
+    ):
+        return
+    command = check["command"]
+    # Only a project-root command can match. Redaction, clipping or a
+    # folder prefix changes the digest. Never infer an old stack selection.
+    if check.get("identity") == _check_identity(".", command):
+        expected = exact_scope(command)
+        if expected and not expected["container"]:
+            check["pending_exact_scope"] = expected
+
+
 def _resolve_check(call, root=None):
     """Return the original command and its verified runner.
 
@@ -1193,6 +1674,85 @@ def _resolve_check(call, root=None):
     return "", ""
 
 
+@dataclass(frozen=True)
+class PreparedCheck:
+    """Launch-time inputs. Keep raw settings out of persisted check records."""
+
+    command: str
+    effective: str
+    config: npm_settings.Settings = field(repr=False)
+    # The launch's local Compose files are not this project's own stack.
+    foreign: bool = False
+    compose_project: str = ""
+
+    def identity_fields(self, directory, service, argv):
+        """Use the same launch keys for retry preflight and collected evidence."""
+        effective = self.effective or self.command
+        identity = _check_identity(
+            directory, self.command if self.command == effective else [self.command, effective]
+        )
+        fields = {
+            "identity": identity,
+            "directory_id": hashlib.sha256(directory.encode()).hexdigest(),
+            "service": hashlib.sha256(service.encode()).hexdigest() if service else "",
+        }
+        if self.compose_project:
+            fields["compose_project"] = self.compose_project
+        selection = self.config.selection
+        if selection:
+            fields["command_identity"] = identity
+            fields["identity"] = _scope_hash([identity, selection])
+        if self.effective and (script := adapters.package_script(argv, selection)):
+            fields["script_id"] = _scope_hash(
+                [PurePosixPath(argv[0]).name, script.key, *script.arguments]
+            )
+        return fields
+
+
+def retry_candidate(prepared, directory, scope):
+    """Transient launch metadata only. Never record a proposed call as a pass."""
+    command = prepared.effective
+    tool, _, service, _ = _describe_check(command)
+    candidate = prepared.identity_fields(directory, service, _runner_argv(command))
+    candidate["tool"] = hashlib.sha256(tool.encode()).hexdigest()
+    candidate["kind"] = "test"
+    candidate["exact_scope" if scope.get("exact") else "test_scope"] = scope
+    if command != prepared.command and is_check(prepared.command):
+        candidate["original_identity"] = _check_identity(directory, prepared.command)
+    return candidate
+
+
+def separate_diagnostic(candidate, pending):
+    """A different test invocation in the same execution context."""
+    return candidate["identity"] != pending.get("identity") and all(
+        candidate.get(k) == pending.get(k)
+        for k in ("tool", "directory_id", "service", "compose_project")
+    )
+
+
+def can_retry(candidate, pending):
+    """A proposed rerun must be capable of settling the saved check if it passes."""
+    return _same_project(candidate, pending) and (
+        candidate["identity"] == pending.get("identity")
+        or (
+            pending.get("unresolved_runner")
+            and candidate.get("original_identity") == pending.get("identity")
+        )
+        or _replaces(candidate, pending)
+    )
+
+
+def prepare_check(call, root=None, *, resolved=None):
+    command, effective = resolved if resolved is not None else _resolve_check(call, root)
+    config = npm_settings.Settings()
+    if command:
+        directory = json.loads(call.arguments).get("workdir")
+        config = npm_config(effective or command, root, directory)
+        foreign, project = _stack_binding(effective or command, root, directory or ".")
+        return PreparedCheck(command, effective, config, foreign, project)
+    return PreparedCheck(command, effective, config)
+
+
 def check_command(call, root=None):
     command, effective = _resolve_check(call, root)
     return command if effective else ""
@@ -1213,11 +1773,11 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
         if message.role != "tool":
             continue
         call = calls.get(message.tool_call_id)
-        command, effective = (
-            resolved[call.id]
-            if call and resolved is not None and call.id in resolved
-            else _resolve_check(call, root)
-        )
+        prepared = resolved.get(call.id) if call and resolved is not None else None
+        if not isinstance(prepared, PreparedCheck):
+            # Imported messages and older callers can lack a dispatch snapshot.
+            prepared = prepare_check(call, root, resolved=prepared)
+        command, effective = prepared.command, prepared.effective
         if not command:
             if (
                 call
@@ -1251,9 +1811,6 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
         # Store only redacted labels and fingerprints in the check report.
         # Deduplicate by their full values, never by the shortened display label.
         directory = str(json.loads(call.arguments).get("workdir") or ".")
-        identity = _check_identity(
-            directory, command if command == effective else [command, effective]
-        )
         label = _short_command(command)
         if len(label) > 200:
             label = label[:119] + "…" + label[-80:]
@@ -1264,39 +1821,47 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
         facts = verification.runner_results(output, root)
         output = verification.plain_output(output)
         observations = facts.observations(mode) if not failed and not unresolved else []
-        # The exit code decides whether a check passed. Output the app can't read
-        # earns no credit towards the plan, but is no failure either.
+        # Runner evidence can veto a zero exit, never rescue a failed process.
         passed = not failed
         if mode == "services":
             passed = bool(observations)
         elif mode in ("functional", "browser"):
             kind = "test"
-        summary = ""
+        empty_suite = False
+        summary = adapters.Summary()
+        argv = _runner_argv(effective)
         details = {}
-        if not failed and tool in ("artisan", "phpunit", "pest", "pint"):
-            summary, count = facts.pint if tool == "pint" else facts.php
-            passed = summary == "passed"
-            if count:
-                details["php_tests"] = count
-            if summary == "incomplete":
+        config = prepared.config
+        if config.selection:
+            # Changing the configured workspace cannot discharge a failure
+            # or an incomplete attempt for another workspace.
+            targets = [[_scope_hash([targets, config.selection])]]
+        if kind == "test" or tool == "pint" or config.needs_proof:
+            summary = facts.for_command(argv, tool, failed=failed, config=config)
+            passed = summary.command_passed
+            empty_suite = summary.no_tests
+            if (kind == "test" or tool == "pint") and outcome in ("passed", "failed"):
+                details["test_result"] = summary.result.value
+            if not passed:
+                observations = []
+            if summary.result == adapters.Result.INCOMPLETE:
                 details["summary_missing"] = True
-        if kind == "test":
-            details["suite_id"] = _suite_id(effective)
-            if not failed and not summary:
-                details.update(reported_tests=facts.count, tests_run=facts.ran)
-        empty_suite = (
-            summary == "empty" if summary else (not failed and kind == "test" and facts.empty)
-        )
-        if empty_suite:
-            passed = False
+            if tool in ("artisan", "phpunit", "pest", "pint"):
+                if summary.count:
+                    details["php_tests"] = summary.count
+            elif passed and kind == "test":
+                details.update(reported_tests=summary.count, tests_run=summary.tests_run)
+            if kind == "test":
+                if facts.failed_goals and outcome in ("passed", "failed"):
+                    details["failed_goals"] = list(facts.failed_goals)
+                if passed and facts.passed_goals:
+                    details["passed_goals"] = list(facts.passed_goals)
+                details["suite_id"] = _suite_id(effective)
+                if config.selection:
+                    details["suite_id"] = _scope_hash([details["suite_id"], config.selection])
         expanded = command != effective and is_check(command)
-        if kind == "test" and facts.failed:
-            passed = False
-            observations = []
-            details.clear()
-            summary = "failed"
         if unresolved:
-            if not failed and not empty_suite and summary != "failed":
+            if not failed and not empty_suite and summary.result != adapters.Result.FAILED:
                 counted = kind != "test" or verification.test_count(
                     {"kind": "test", "passed": True, "output": output, **details}
                 )
@@ -1313,14 +1878,28 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
             requested = _verification_mode(command)
             if not requested or requested in observations:
                 details["original_identity"] = _check_identity(directory, command)
-        if kind == "test" and not unresolved and (scope := test_scope(effective, directory)):
+        if (
+            kind == "test"
+            and not unresolved
+            and (scope := test_scope(effective, directory, config=config, foreign=prepared.foreign))
+        ):
             details["test_scope"] = scope
+        elif not unresolved and kind == "test" and mode in ("browser", "functional"):
+            # Keep an unstarted command's obligation separate from evidence.
+            # Actual failures still need an identical rerun.
+            exact = exact_scope(command, directory, foreign=prepared.foreign)
+            if exact and outcome in ("blocked", "start_error"):
+                details["pending_exact_scope"] = exact
+            elif exact and passed and _verification_mode(command) in observations:
+                details["exact_scope"] = exact
+            elif exact and passed:
+                # The earlier failure may be in a different turn or saved loop.
+                details["unproven_exact"] = True
         if OUTPUT_TRUNCATED in output.splitlines():
             details["output_truncated"] = True
         checks.append(
             {
-                "identity": identity,
-                "directory_id": hashlib.sha256(directory.encode()).hexdigest(),
+                **prepared.identity_fields(directory, service, argv),
                 "command": label,
                 "output": redact_secrets_in_content(output)[-300:].replace("\n", " "),
                 "tree": (trees or {}).get(call.id),
@@ -1330,7 +1909,6 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
                 "observations": observations,
                 **details,
                 "empty_suite": empty_suite,
-                "service": hashlib.sha256(service.encode()).hexdigest() if service else "",
                 "exit": code if code is not None else "unknown" if failed else 0,
                 "passed": passed and (trees is None or call.id in trees),
                 "changed_files": not unresolved

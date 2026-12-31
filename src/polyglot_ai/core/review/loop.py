@@ -49,6 +49,7 @@ from enum import StrEnum
 from polyglot_ai.core.review.models import Severity
 from polyglot_ai.core.security import redact_panel_text
 from polyglot_ai.core.review import env_template
+from polyglot_ai.core.review.verification_adapters import Coverage, Result
 from polyglot_ai.core.review import loop_security as security
 from polyglot_ai.core.review import loop_verification as verification
 
@@ -862,10 +863,13 @@ class LoopState:
             raise ValueError("A saved review loop has a damaged checklist.")
         if any(not -1 <= image["answer"] < len(state.answers) for image in state.images):
             raise ValueError("A saved review loop has invalid images.")
+        from .execution_checks import restore_pending_exact_scope
+
         # Legacy runner_missing flags came from printed diagnostics alone.
         for check in state.checks:
             if check.get("runner_missing") and not check.get("start_error"):
                 check["runner_missing"] = False
+            restore_pending_exact_scope(check)
         # Older reports saved the reviewer's empty-diff placeholder as a file list.
         if state.files == "(no changes)":
             state.files = ""
@@ -925,9 +929,28 @@ def _valid_test_scope(scope):
     def digest(value):
         return isinstance(value, str) and bool(re.fullmatch(r"[a-f0-9]{64}", value))
 
+    moved = scope.get("relocated") if isinstance(scope, dict) else None
+    if moved is not None:
+        # The same run as seen from the package folder its --prefix names.
+        keys = {"directory", "components", "targets", "coverage", "full", "target_names"}
+        if not isinstance(moved, dict) or set(moved) != keys or scope.get("container"):
+            return False
+        scope = {key: value for key, value in scope.items() if key != "relocated"}
+        if not _valid_test_scope({**scope, **moved}):
+            return False
     return (
         isinstance(scope, dict)
-        and set(scope) - {"target_labels", "container_version"}
+        and ("command_target" not in scope or digest(scope["command_target"]))
+        and ("project" not in scope or (bool(scope.get("container")) and digest(scope["project"])))
+        and set(scope)
+        - {
+            "target_labels",
+            "container_version",
+            "coverage",
+            "execution",
+            "command_target",
+            "project",
+        }
         == {
             "runner",
             "directory",
@@ -947,6 +970,8 @@ def _valid_test_scope(scope):
                 and scope["container_version"] > 0
             )
         )
+        and isinstance(scope.get("execution", []), list)
+        and all(digest(option) for option in scope.get("execution", []))
         and isinstance(scope.get("target_labels", []), list)
         and all(
             isinstance(row, list) and len(row) <= 64 and all(digest(key) for key in row)
@@ -955,6 +980,13 @@ def _valid_test_scope(scope):
         and digest(scope["runner"])
         and digest(scope["directory"])
         and type(scope["full"]) is bool
+        and (
+            "coverage" not in scope
+            or (
+                scope["coverage"] in tuple(Coverage)
+                and scope["full"] == (scope["coverage"] == Coverage.FULL)
+            )
+        )
         and all(
             scope[key] == "" or digest(scope[key]) for key in ("container", "service", "workdir")
         )
@@ -971,14 +1003,45 @@ def _valid_test_scope(scope):
     )
 
 
+def _valid_exact_scope(scope):
+    """The shape of a test scope, and never full."""
+    return _valid_test_scope(scope) and not scope["full"]
+
+
 def _valid_check(item):
     return (
         isinstance(item, dict)
         and isinstance(item.get("command"), str)
+        and (
+            "compose_project" not in item
+            or (
+                isinstance(item["compose_project"], str)
+                and re.fullmatch(r"[a-f0-9]{64}", item["compose_project"])
+            )
+        )
+        and ("test_result" not in item or item["test_result"] in tuple(Result))
         and ("test_scope" not in item or _valid_test_scope(item["test_scope"]))
+        and ("exact_scope" not in item or _valid_exact_scope(item["exact_scope"]))
+        and (
+            "pending_exact_scope" not in item
+            or (
+                _valid_exact_scope(item["pending_exact_scope"])
+                and "exact_scope" not in item
+                and "test_scope" not in item
+                and not item.get("passed")
+                and (item.get("runner_missing") or item.get("sandbox_blocked"))
+            )
+        )
         and all(
             isinstance(item.get(k, ""), str)
             for k in ("identity", "directory_id", "kind", "output", "tool", "service")
+        )
+        and (
+            "command_identity" not in item
+            or (
+                isinstance(item["command_identity"], str)
+                and re.fullmatch(r"[a-f0-9]{64}", item["command_identity"])
+            )
         )
         and (
             "original_identity" not in item
@@ -992,6 +1055,13 @@ def _valid_check(item):
             or (
                 isinstance(item["suite_id"], str)
                 and re.fullmatch(r"[a-f0-9]{64}", item["suite_id"])
+            )
+        )
+        and (
+            "script_id" not in item
+            or (
+                isinstance(item["script_id"], str)
+                and re.fullmatch(r"[a-f0-9]{64}", item["script_id"])
             )
         )
         and type(item.get("reported_tests", 0)) is int
@@ -1012,7 +1082,7 @@ def _valid_check(item):
         and all(
             isinstance(item.get(field, []), list)
             and all(isinstance(k, str) and k in verification.LABELS for k in item.get(field, []))
-            for field in ("observations", "unproven")
+            for field in ("observations", "unproven", "failed_goals", "passed_goals")
         )
         and isinstance(item.get("targets", []), list)
         and all(
@@ -1032,6 +1102,8 @@ def _valid_check(item):
                 "earlier",
                 "empty_suite",
                 "summary_missing",
+                "unproven_exact",
+                "pending_failure",
                 "output_truncated",
                 "after_review",
                 "unresolved_runner",
@@ -1691,6 +1763,16 @@ _INCOMPLETE_SUMMARY = "verification incomplete (exit 0, unrecognized runner summ
 
 
 def _missing_summary(check):
+    if check.get("failed_goals"):
+        return (
+            "verification incomplete (still needs PASS for "
+            + ", ".join(check["failed_goals"])
+            + ")"
+        )
+    if check.get("unproven_exact"):
+        return "verification incomplete (rerun did not confirm the browser or smoke test result)"
+    if check.get("kind") in {"build", "lint/type"} and not check.get("output_truncated"):
+        return "verification incomplete (optional script launch unconfirmed)"
     if check.get("output_truncated"):
         return "verification incomplete (output truncated, runner summary unavailable)"
     return _INCOMPLETE_SUMMARY
@@ -1746,6 +1828,8 @@ def checks_text(state: LoopState, *, outstanding_only=False) -> str:
             if why
             else CHANGED_FILES
             if c.get("changed_files")
+            else "tests skipped (no tests ran)"
+            if c.get("test_result") == Result.SKIPPED
             else "no tests ran"
             if c.get("empty_suite")
             else _missing_summary(c)
@@ -1794,6 +1878,8 @@ def checks_summary(state: LoopState, *, numbered=False) -> str:
             parts.append(f"{c['command']} → couldn't start ({why})")
         elif c.get("changed_files"):
             parts.append(f"{c['command']} → {CHANGED_FILES}")
+        elif c.get("test_result") == Result.SKIPPED:
+            parts.append(f"{c['command']} → tests skipped (no tests ran)")
         elif c.get("empty_suite"):
             parts.append(f"{c['command']} → no tests ran")
         elif c.get("summary_missing"):

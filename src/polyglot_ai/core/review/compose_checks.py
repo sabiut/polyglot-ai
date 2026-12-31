@@ -14,7 +14,6 @@ import yaml
 
 from .loop_ship import ShipError
 
-_NAMES = ("compose", "docker-compose")
 _SUFFIXES = (".yaml", ".yml")
 _LIMIT = 512 * 1024
 
@@ -155,38 +154,20 @@ def _package_command(root, folder, words):
     return script
 
 
-def _service(root, start, file, name, explicit):
-    if file:
-        manifest = _inside(root, start / file)
-        if manifest.suffix not in _SUFFIXES:
+def _service(root, start, files, name, explicit):
+    manifests = _manifest_paths(root, start, files)
+    if not manifests:
+        # Preserve explicit runners in projects without local manifests.
+        return explicit or []
+    if len(manifests) > 1:
+        # Multiple explicit files require a Compose merge. For a default
+        # override, only trust a supplied command on an untouched service.
+        if files or not explicit:
             return []
-    else:
-        folder = start
-        while True:
-            files = [
-                folder / (base + ext)
-                for base in _NAMES
-                for ext in _SUFFIXES
-                if (folder / (base + ext)).exists()
-            ]
-            if files or folder == root:
-                break
-            folder = folder.parent
-        if not files:
-            # Preserve explicit runners in projects without local manifests.
-            return explicit or []
-        if len(files) != 1:
+        extra = _manifest(root, manifests[1])
+        if extra is None or name in extra.get("services", {}):
             return []
-        for base in _NAMES:
-            for ext in _SUFFIXES:
-                override = folder / (base + ".override" + ext)
-                if override.exists():
-                    if not explicit:
-                        return []
-                    extra = _manifest(root, override)
-                    if extra is None or name in extra.get("services", {}):
-                        return []
-        manifest = files[0]
+    manifest = manifests[0]
     doc = _manifest(root, manifest)
     if doc is None:
         return []
@@ -248,6 +229,157 @@ def _service_command(root, manifest, spec, explicit):
     return words
 
 
+# The order Compose itself looks in (compose-go; measured with Compose 2.26).
+_DEFAULT_FILES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
+_OVERRIDE_FILES = (
+    "compose.override.yml",
+    "compose.override.yaml",
+    "docker-compose.override.yml",
+    "docker-compose.override.yaml",
+)
+
+
+def _project_name(text):
+    """A folder name as Compose turns it into a project name."""
+    return re.sub(r"[^a-z0-9_-]", "", str(text).lower()).lstrip("_-")
+
+
+def _effective_name(manifests, docs):
+    """The project name Compose gives a list of manifests, in its own order.
+
+    The last manifest that declares ``name`` wins. With none, it is the
+    folder of the first manifest. A name that needs interpolation, or a
+    manifest that cannot be read here, is not known: ``ValueError``.
+    """
+    name = None
+    for doc in docs:
+        if doc is None:
+            raise ValueError("manifest needs a real Compose evaluator")
+        if "name" in doc:
+            declared = doc["name"]
+            if not isinstance(declared, str) or not declared or "$" in declared:
+                raise ValueError("project name is not literal")
+            name = declared
+    return name or _project_name(manifests[0].parent.name)
+
+
+def selected_files(cli_files, environment):
+    """Return the effective file arguments, or None for an unresolved selection.
+
+    Compose uses all command-line files in order, or the final COMPOSE_FILE
+    binding. An empty list requests normal discovery. Never combine sources.
+    """
+    if cli_files:
+        return list(cli_files) if all(f and f != "-" for f in cli_files) else None
+    file = environment.get("COMPOSE_FILE")
+    if file is None:
+        return []
+    separator = environment.get("COMPOSE_PATH_SEPARATOR")
+    if "COMPOSE_PATH_SEPARATOR" not in environment and "-i" not in environment:
+        separator = os.environ.get("COMPOSE_PATH_SEPARATOR")
+    if (
+        not file
+        or file == "-"
+        or Path(file).is_absolute()
+        or any(c in file for c in ":;$")
+        or (separator and separator in file)
+    ):
+        return None
+    return [file]
+
+
+def _manifest_paths(root, start, files):
+    """One ordered manifest list for project names and service discovery.
+
+    Explicit files replace default discovery. Otherwise take the first
+    default in the nearest folder and only its first matching override.
+    """
+    if files:
+        paths = [_inside(root, start / file) for file in files]
+        if any(path.suffix not in _SUFFIXES for path in paths):
+            raise ValueError("unsupported Compose manifest")
+        return paths
+    folder = start
+    while True:
+        base = next((folder / name for name in _DEFAULT_FILES if (folder / name).is_file()), None)
+        if base or folder == root:
+            break
+        folder = folder.parent
+    if not base:
+        return []
+    override = next((folder / name for name in _OVERRIDE_FILES if (folder / name).is_file()), None)
+    return [base, override] if override else [base]
+
+
+def _project_header(root, manifest):
+    """Read only the project header, without expanding any service aliases.
+
+    This can bind an unresolved runner to a project. It cannot establish
+    local-stack eligibility or identify what a service actually runs.
+    """
+    node = yaml.compose(_read(root, manifest), Loader=yaml.SafeLoader)
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    header = {}
+    for key, value in node.value:
+        if not isinstance(key, yaml.ScalarNode) or key.value in ("<<", "include"):
+            return None
+        if key.value == "name":
+            if (
+                "name" in header
+                or not isinstance(value, yaml.ScalarNode)
+                or value.tag != "tag:yaml.org,2002:str"
+            ):
+                return None
+            header["name"] = value.value
+        elif key.value == "services" and isinstance(value, yaml.MappingNode):
+            header["services"] = {}
+    return header
+
+
+def project_name(root, workdir, files=(), *, binding_only=False):
+    """The effective Compose project name for a launch, or ``None`` when unknown.
+
+    ``files`` are the manifests the launch selects, relative to the folder
+    it starts in. With none, it is the project a plain ``docker compose``
+    runs there. Every file must really be inside the project (no symlink,
+    no ``..``) and be a readable manifest.
+    """
+    try:
+        root = Path(root).resolve()
+        start = _inside(root, root / workdir)
+        manifests = _manifest_paths(root, start, files)
+        if not manifests:
+            return _project_name(start.name)
+        read = _project_header if binding_only else _manifest
+        docs = [read(root, manifest) for manifest in manifests]
+        if files and not any(doc and isinstance(doc.get("services"), dict) for doc in docs):
+            return None
+        return _effective_name(manifests, docs) or None
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        RuntimeError,
+        yaml.YAMLError,
+        ShipError,
+    ):
+        return None
+
+
+def local_stack(root, workdir, files):
+    """Whether explicitly selected Compose files run this project's own stack.
+
+    Decided by effective project identity, as Compose computes it: the
+    selection must resolve to the same project name as a plain launch from
+    the same folder. A local CI manifest passes exactly when it does.
+    Anything that cannot be validated is not known to be this stack.
+    """
+    selected = project_name(root, workdir, files)
+    return bool(selected) and selected == project_name(root, workdir)
+
+
 def default_command(root, workdir, argv, *, environment=None):
     """Resolve a service default without running Compose."""
     return resolve_run(root, workdir, argv, environment=environment)
@@ -258,12 +390,6 @@ def resolve_run(root, workdir, argv, explicit=None, *, environment=None):
     environment = environment or {}
     if not root or not argv:
         return []
-    if (
-        "COMPOSE_FILE" not in environment
-        and "-i" not in environment
-        and os.environ.get("COMPOSE_FILE")
-    ):
-        return []
     argv = [posixpath.basename(argv[0]), *argv[1:]]
     if argv[:2] in (["docker", "compose"], ["podman", "compose"]):
         args = argv[2:]
@@ -271,21 +397,7 @@ def resolve_run(root, workdir, argv, explicit=None, *, environment=None):
         args = argv[1:]
     else:
         return []
-    # Resolve a single literal selector relative to the invocation directory.
-    # Keep the original argv for fingerprinting. Multiple sources need Compose.
-    file = environment.get("COMPOSE_FILE")
-    if file is not None:
-        separator = environment.get("COMPOSE_PATH_SEPARATOR")
-        if "COMPOSE_PATH_SEPARATOR" not in environment and "-i" not in environment:
-            separator = os.environ.get("COMPOSE_PATH_SEPARATOR")
-        if (
-            not file
-            or file == "-"
-            or Path(file).is_absolute()
-            or any(c in file for c in ":;$")
-            or (separator and separator in file)
-        ):
-            return []
+    cli_files = []
     while args and args[0] != "run":
         key, eq, value = args[0].partition("=")
         if key not in ("-f", "--file", "--profile", "-p", "--project-name", "--env-file"):
@@ -294,13 +406,25 @@ def resolve_run(root, workdir, argv, explicit=None, *, environment=None):
             return []
         value = value if eq else args[1]
         if key in ("-f", "--file"):
-            if file is not None or not value or value == "-":
-                return []
-            file = value
+            cli_files.append(value)
         args = args[1 if eq else 2 :]
-    if len(args) < 2 or (
-        not explicit
-        and any(w not in ("--rm", "-T", "--build", "--no-deps", "--quiet-pull") for w in args[1:-1])
+    if (
+        not cli_files
+        and "COMPOSE_FILE" not in environment
+        and "-i" not in environment
+        and os.environ.get("COMPOSE_FILE")
+    ):
+        return []
+    files = selected_files(cli_files, environment)
+    if (
+        files is None
+        or len(args) < 2
+        or (
+            not explicit
+            and any(
+                w not in ("--rm", "-T", "--build", "--no-deps", "--quiet-pull") for w in args[1:-1]
+            )
+        )
     ):
         return []
     if (
@@ -314,7 +438,7 @@ def resolve_run(root, workdir, argv, explicit=None, *, environment=None):
     try:
         root = Path(root).resolve()
         start = _inside(root, root / workdir)
-        return _service(root, start, file, args[-1], explicit)
+        return _service(root, start, files, args[-1], explicit)
     except (
         OSError,
         ValueError,
