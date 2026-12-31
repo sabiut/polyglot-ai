@@ -29,6 +29,22 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.65" date="2027-01-01">
+      <description>
+        <p>Plan steps are now checked the same way for every test
+        runner: Python, Node.js, PHP, Java, Go, .NET, Playwright and
+        smoke scripts. A step is complete only when the right command
+        ran in the right place and its output shows it passed.</p>
+        <p>Checks run through Docker Compose are tied to the project
+        they belong to. A Compose file inside the project is accepted
+        when it runs the same project as a plain launch there; a file
+        that links outside the project, or that selects a different
+        project, pauses for your decision.</p>
+        <p>When a check cannot run and the agent retries, the retry
+        keeps the same command, arguments, Compose file and project,
+        and does not move into another project on its own.</p>
+      </description>
+    </release>
     <release version="0.18.64" date="2026-12-30">
       <description>
         <p>A plan step that asks for tests, or names a required check,
