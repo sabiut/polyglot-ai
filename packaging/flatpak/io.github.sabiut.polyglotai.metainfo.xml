@@ -29,6 +29,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.66" date="2027-01-01">
+      <description>
+        <p>With Loop on, a new message is now sorted before the review
+        loop starts. A question about the working folder is answered
+        straight away, a question about the project or an audit runs
+        read-only, and a request that only asks to run tests runs just
+        that check.</p>
+        <p>Anything that changes the project still goes to the builder
+        and the independent reviewer as before. Sorting a message never
+        grants a tool permission, and a second instruction in the same
+        message is never dropped.</p>
+      </description>
+    </release>
     <release version="0.18.65" date="2027-01-01">
       <description>
         <p>Plan steps are now checked the same way for every test
