@@ -1,10 +1,15 @@
 """Desktop clean-copy recovery stays explicit and tied to the original selection."""
 
+import shutil
+
 import pytest
 
 from polyglot_ai.core.review import guided_verification as g, published
 from polyglot_ai.ui import theme_colors as tc
 from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification, VerificationProgress
+from tests.ui import test_chat_review_loop as loop_tests
+
+project = loop_tests.project  # Shared Git fixture.
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
@@ -87,51 +92,77 @@ def test_retry_preserves_private_custom_command_and_setup_only_in_preview(qtbot,
     assert not w.action.isEnabled()
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 async def test_retry_button_runs_only_confirmed_checks_in_original_commit(
-    qtbot, tmp_path, monkeypatch
+    qtbot, project, monkeypatch
 ):
     from tests.ui.test_chat_review_loop import _buttons, _ready_to_ship, _until, _git
-    import polyglot_ai.constants as constants
-    from tests.core.test_guided_verification import commit
+    from tests.core.test_guided_verification import files
 
-    monkeypatch.setattr(constants, "DATA_DIR", tmp_path / "data")
     monkeypatch.delenv("DJANGO_SECRET_KEY", raising=False)
-    root = tmp_path / "repo"
-    root.mkdir()
-    commit(
-        root,
+    # Use the review fixture's byte-preserving Git configuration. Windows
+    # autocrlf would otherwise change the reviewed upload.py during commit.
+    files(
+        project,
         {
-            "src/upload.py": "retries = 0\n",
             "backend/manage.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE','settings')\nimport settings\n",
             "backend/settings.py": "import os\nSECRET_KEY = os.environ['DJANGO_SECRET_KEY']\n",
         },
     )
-    _git(root, "config", "user.email", "test@example.org")
-    _git(root, "config", "user.name", "Test")
-    panel, state, _ = await _ready_to_ship(qtbot, root, monkeypatch)
+    _git(project, "add", "backend")
+    _git(project, "commit", "-qm", "Add Django checks")
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+
+    async def run_selection(dialog, expected):
+        assert dialog.action.isEnabled(), dialog.labelText()
+        dialog.action.click()
+
+        # Wait for completion independently of the expected verdict so a
+        # rejected snapshot or skipped check reports its actual reason.
+        def completed():
+            return [
+                w
+                for w in panel.findChildren(VerificationProgress)
+                if w.isVisible() and w.done_running
+            ]
+
+        await _until(lambda: not panel._shipping and completed(), timeout=20)
+        (progress,) = completed()
+        assert progress.sha == state.shipped["commit"]
+        assert progress.results == expected, (
+            progress.message.text(),
+            [n.text() for n in progress.notes],
+        )
+        return progress
+
     _buttons(panel)["Commit"].click()
-    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    await _until(
+        lambda: not panel._shipping and "Verify local commit…" in _buttons(panel), timeout=20
+    )
+    assert state.shipped.get("setup_check") == "checked", state.shipped.get("setup_reason")
     _buttons(panel)["Verify local commit…"].click()
     page = panel.findChild(GuidedVerification)
-    await _until(lambda: page.loaded)
+    await _until(lambda: page.loaded, timeout=20)
     page.clear_checks()
     for step, box in page.items:
         if step.command.endswith("manage.py check") or "compileall" in step.command:
             box.click()
-    page.action.click()
-    await _until(lambda: not panel._shipping and bool(published.outstanding(state.shipped)))
-    progress = panel.findChild(VerificationProgress)
-    assert progress.results == ["passed", "blocked"]
+    assert len(page.selection) == 2, page.labelText()
+    blocked = published.command_key(page.selection[1].key)
+    progress = await run_selection(page, ["passed", "blocked"])
+    assert published.outstanding(state.shipped) == {blocked}
     progress.retry.click()
     preview = next(w for w in panel.findChildren(GuidedVerification) if w.isVisible())
     assert len(preview.selection) == 1 and preview.selection[0].command.endswith("manage.py check")
-    assert published.outstanding(state.shipped) and not preview.selection[0].prepare
+    assert published.command_key(preview.selection[0].key) == blocked
+    assert not preview.selection[0].prepare
     preview.prepare_inputs.click()
-    preview.action.click()
-    await _until(lambda: not panel._shipping and not published.outstanding(state.shipped))
+    assert preview.selection[0].prepare
+    retry = await run_selection(preview, ["passed"])
+    assert not published.outstanding(state.shipped)
     assert len(published.commands(state.shipped, "passed")) == 2
-    assert not (root / ".env").exists()
-    panel.findChild(VerificationProgress).reject()
+    assert not (project / ".env").exists()
+    retry.reject()
 
 
 @pytest.mark.parametrize("path", ["immediate", "saved", "deleted"])
