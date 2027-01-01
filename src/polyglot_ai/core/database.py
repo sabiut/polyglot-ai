@@ -723,11 +723,13 @@ class Database:
                 and record.get("setup_check") == "checked"
                 and data.get("project_key")
             ):
+                plan = published.retry_plan(record)
                 recovery = json.dumps(
                     [
                         data["project_key"],
-                        published.retry_plan(record),
+                        plan,
                         published.retry_goals(record),
+                        plan.isolation,
                     ]
                 )
             await self._conn.execute(
@@ -774,15 +776,21 @@ class Database:
                     continue
             except (AttributeError, ValueError, TypeError):
                 continue
-            yield row, pending, published.saved_assertions(pending, goals)
+            isolation = extra[1] if len(extra) > 1 else {}
+            plan = published.RetryPlan(pending, isolation if isolation is not None else False)
+            yield row, plan, published.saved_assertions(plan, goals)
 
     async def orphan_checks(self, url, head, project, status=None, *, include_setup=False):
-        plan = {}
+        from .review import published
+
+        plan = published.RetryPlan()
         async for _, pending, _ in self._orphan_rows(url, head, project, status):
             for key, dependencies in pending.items():
                 # One preview can contain a command only once. Offer its oldest
                 # unresolved setup first, then reload for different sequences.
                 plan.setdefault(key, dependencies)
+                if key in pending.isolation:
+                    plan.isolation[key] = plan.isolation.get(key, 0) | pending.isolation[key]
         return plan if include_setup else set(plan)
 
     async def resolve_orphan_check(
@@ -798,6 +806,11 @@ class Database:
         ]
         if not rows:
             return published.CheckOutcome("incomplete")
+        if any(
+            pending.isolation.get(fingerprint, 0) & ~getattr(outcome, "isolation", 0)
+            for row, pending, goals in rows
+        ):
+            return published.CheckOutcome("blocked")
         remaining = set()
         for row, pending, goals in rows:
             result = published.reconcile_outcome(outcome, goals.get(fingerprint, ()))
@@ -806,10 +819,14 @@ class Database:
             if result == "passed":
                 pending.pop(fingerprint)
                 goals.pop(fingerprint, None)
-            elif result.failed_goals:
-                goals[fingerprint] = result.failed_goals
+                pending.isolation.pop(fingerprint, None)
             else:
-                continue
+                if result.failed_goals:
+                    goals[fingerprint] = result.failed_goals
+                if result.isolation:
+                    pending.isolation[fingerprint] = result.isolation
+                if not result.failed_goals and not result.isolation:
+                    continue
             condition = (
                 " WHERE request_key=? AND head=? AND origin=? AND recovery=? "
                 "AND (SELECT state FROM review_loops WHERE conversation_id=?) IS ?"
@@ -819,7 +836,7 @@ class Database:
                 await self.execute(
                     "UPDATE publication_blockers SET recovery=?,problem='Clean-copy checks outstanding'"
                     + condition,
-                    (json.dumps([project, pending, goals]), *args),
+                    (json.dumps([project, pending, goals, pending.isolation]), *args),
                 )
             else:
                 await self.execute("DELETE FROM publication_blockers" + condition, args)

@@ -259,7 +259,7 @@ class Card(QWidget):
                     "Publication evidence unavailable. Refresh before merging."
                 )
 
-    def retry_check(self):
+    def retry_check(self, *, selected=None):
         if (
             not self.current()
             or not self.recoverable
@@ -296,7 +296,10 @@ class Card(QWidget):
         dialog.finished.connect(dialog.deleteLater)
         dialog.accepted.connect(submit)
         dialog.open()
-        safe_task(dialog.prepare(ready), name="suggest_outstanding_checks")
+        if selected is None:
+            safe_task(dialog.prepare(ready), name="suggest_outstanding_checks")
+        else:
+            dialog.preview_retry(selected)
 
     async def retry_orphan(self, command):
         panel = self.panel
@@ -359,19 +362,40 @@ class Card(QWidget):
                     )
                 return outcome
 
-            if len(steps) == 1 and steps[0].custom:
-                outcome = await published.clean_check(
-                    Path(self.project), self.head, steps[0].command, current
-                )
-                outcome = await record(steps[0].key, outcome)
-                if current() and getattr(outcome, "failed_goals", ()):
-                    panel._add_system_message(guided.guidance(steps[0], outcome))
-            else:
-                from polyglot_ai.ui.dialogs.commit_verification import VerificationProgress
+            from polyglot_ai.ui.dialogs.commit_verification import VerificationProgress
 
-                progress = VerificationProgress(self, self.head, steps)
+            def retry(selected):
+                if (
+                    not self.current()
+                    or self.busy
+                    or not self.snapshot
+                    or self.head != snapshot.head
+                    or self.snapshot.head != snapshot.head
+                    or panel._context_key(self.project) != project
+                    or not self.recoverable
+                ):
+                    return False
+                Card.retry_check(self, selected=selected)
+                return True
+
+            progress = None
+            if isinstance(self, QWidget):
+                progress = VerificationProgress(self, self.head, steps, retry=retry)
                 progress.open()
-                try:
+            try:
+                if len(steps) == 1 and steps[0].custom:
+                    note = await guided.run_single(
+                        Path(self.project),
+                        self.head,
+                        steps[0],
+                        current,
+                        progress.update_step if progress else None,
+                        record,
+                        lambda: bool(progress and progress.stopping),
+                    )
+                    if note:
+                        panel._add_system_message(note)
+                else:
                     await guided.run(
                         Path(self.project),
                         self.head,
@@ -381,9 +405,9 @@ class Card(QWidget):
                         record,
                         lambda: progress.stopping,
                     )
-                finally:
-                    if not sip.isdeleted(progress):
-                        progress.finish_checks()
+            finally:
+                if progress and not sip.isdeleted(progress):
+                    progress.finish_checks()
             if current():
                 if outstanding:
                     message = "Retry did not pass. Verification remains outstanding."

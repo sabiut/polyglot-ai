@@ -1,5 +1,6 @@
 """Opt-in clean-copy verification. The model never sees custom commands or output."""
 
+from dataclasses import replace
 import subprocess
 
 from PyQt6 import sip
@@ -106,6 +107,13 @@ class GuidedVerification(ReviewInput):
         self.clear.clicked.connect(self.clear_checks)
         self.hint = _label()
         self.scroll, self.rows = _scroll()
+        self.preflight = _label()
+        self.prepare_inputs = QCheckBox()
+        self.postgres = QCheckBox()
+        for choice in (self.prepare_inputs, self.postgres):
+            choice.hide()
+            choice.setStyleSheet(f"color: {tc.get('text_primary')};")
+            choice.toggled.connect(self.update_selection)
         self.field = self.findChild(QLineEdit)
         self.field.setMinimumWidth(0)
         self.field.setAccessibleName("Custom verification command")
@@ -132,13 +140,16 @@ class GuidedVerification(ReviewInput):
         layout.insertLayout(1, heading)
         layout.insertWidget(2, self.hint)
         layout.insertWidget(3, self.scroll, 1)
+        layout.insertWidget(4, self.preflight)
+        layout.insertWidget(5, self.prepare_inputs)
+        layout.insertWidget(6, self.postgres)
         layout.removeWidget(self.field)
         custom = QHBoxLayout()
         custom.addWidget(self.field, 1)
         custom.addWidget(self.add)
-        layout.insertLayout(4, custom)
+        layout.insertLayout(7, custom)
         layout.insertWidget(
-            5,
+            8,
             _label(
                 "Only tracked files are copied. No untracked .env or Git metadata. Commands run with your account and network access and may affect other files and services. "
                 "Never enter secrets. Only results and fingerprints are saved. 120 seconds per command."
@@ -229,6 +240,8 @@ class GuidedVerification(ReviewInput):
                     f"Uses the nearest installed Playwright in this package or its workspace up to {step.bin_root}/. No global fallback."
                 )
             )
+        if step.inputs.database:
+            widgets.append(_label(f"Requires a test database ({step.inputs.database})."))
         if step.problem:
             widgets.append(_label(step.problem))
         if step.cleanup:
@@ -316,9 +329,39 @@ class GuidedVerification(ReviewInput):
             steps = guided.execution_plan(steps)
             if guided.missing_setup(steps, self.pending):
                 problem = "Select the original setup first, then add the check you want to retry."
-            elif self.recovery and guided.matching_steps(steps, self.pending) != steps:
-                problem = "Select the matching check with its setup, or enter its original command and keep the required setup selected."
-        self.selection = tuple(steps)
+        names = sorted({name for step in steps for name in step.inputs.credentials})
+        images = sorted({step.inputs.image for step in steps if step.inputs.image})
+        self.prepare_inputs.setVisible(bool(names))
+        self.prepare_inputs.setText("Use temporary test credentials")
+        self.prepare_inputs.setToolTip(
+            "Only for the selected generated checks. Overrides these settings for this run · "
+            + ", ".join(names)
+        )
+        self.postgres.setVisible(bool(images))
+        self.postgres.setText("Start disposable PostgreSQL on localhost · Docker, local image only")
+        self.postgres.setToolTip(
+            "Uses the local Docker socket, a random loopback port and a fresh password. Removes the container and volumes after testing. "
+            + ", ".join(images)
+        )
+        self.selection = tuple(
+            replace(
+                step,
+                prepare=bool(step.inputs.credentials and self.prepare_inputs.isChecked()),
+                disposable=bool(step.inputs.image and self.postgres.isChecked()),
+            )
+            for step in steps
+        )
+        problem = problem or guided.isolation_problem(self.selection, self.pending)
+        if (
+            not problem
+            and self.recovery
+            and guided.matching_steps(self.selection, self.pending) != self.selection
+        ):
+            problem = "Select the matching check with its setup, or enter its original command and keep the required setup selected."
+        missing = guided.environment.missing_settings(self.selection)
+        self.preflight.setText(missing)
+        self.preflight.setVisible(bool(missing))
+        self.preflight.setStyleSheet(f"color: {tc.get('accent_warning')};")
         self.action.setEnabled(bool(steps) and not problem)
         self.action.setText(
             f"Run selected checks ({len(steps)})" if steps else "Run selected checks"
@@ -330,12 +373,25 @@ class GuidedVerification(ReviewInput):
             )
         self.setLabelText(problem or message)
 
+    def preview_retry(self, steps):
+        self.setWindowTitle("Retry verification · " + self.sha[:12])
+        self.level.hide()
+        self.level.setCurrentIndex(guided.Level.FULL)
+        self.add.hide()
+        self.field.hide()
+        self.populate(guided.Plan(("Retry checks",), steps, guided.notes_for(steps)))
+        for _, box in self.items:
+            if box.isEnabled():
+                box.setChecked(True)
+        self.hint.setText("Review these checks and their prerequisites. They run in a fresh copy.")
+        self.update_selection()
+
     def revalidate(self):
         self.update_selection()
 
 
 class VerificationProgress(QDialog):
-    def __init__(self, parent, sha, steps):
+    def __init__(self, parent, sha, steps, *, retry=None):
         super().__init__(parent)
         self.setWindowTitle("Verifying commit " + sha[:12])
         self.setStyleSheet(
@@ -344,7 +400,12 @@ class VerificationProgress(QDialog):
         self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
         self.stopping = self.done_running = False
         self.steps = steps
+        self.sha = sha
+        self.cleanup_warning = False
+        self.notes = []
         self.results = ["waiting"] * len(steps)
+        self.links = guided.setup_links(guided.execution_plan(steps))
+        self.unsuccessful = set()
         self.title = _label("Preparing a clean copy…", heading=True)
         self.bar = QProgressBar()
         self.bar.setRange(0, len(steps))
@@ -352,14 +413,32 @@ class VerificationProgress(QDialog):
         scroll, rows = _scroll()
         self.scroll = scroll
         self.status = []
+        self.details = []
+        self.expand = QCheckBox("Show commands")
+        self.expand.setStyleSheet(f"color: {tc.get('text_primary')};")
+        self.expand.toggled.connect(self.show_commands)
         for step in steps:
             row = _label("Waiting · " + step.title, heading=True)
             self.status.append(row)
             rows.addWidget(row)
-            rows.addWidget(_label(_display(step)))
+            note = _label()
+            note.hide()
+            self.notes.append(note)
+            rows.addWidget(note)
+            command = _label(_display(step))
+            command.setStyleSheet(
+                f"font-family: monospace; color: {tc.get('text_secondary')}; padding: 0 0 6px 16px;"
+            )
+            command.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            command.hide()
+            self.details.append(command)
+            rows.addWidget(command)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
-        layout.addWidget(self.title)
+        header = QHBoxLayout()
+        header.addWidget(self.title, 1)
+        header.addWidget(self.expand)
+        layout.addLayout(header)
         layout.addWidget(self.bar)
         layout.addWidget(scroll, 1)
         self.message = _label()
@@ -367,7 +446,14 @@ class VerificationProgress(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.button = buttons.button(QDialogButtonBox.StandardButton.Close)
         self.button.setText("Stop after current check")
-        style_actions(buttons, None)
+        self.retry = buttons.addButton(
+            "Retry failed checks…", QDialogButtonBox.ButtonRole.ActionRole
+        )
+        self.retry.hide()
+        self.retry.setAutoDefault(False)
+        self.on_retry = retry
+        self.retry.clicked.connect(self.retry_checks)
+        style_actions(buttons, self.retry)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.finished.connect(self.deleteLater)
@@ -375,6 +461,19 @@ class VerificationProgress(QDialog):
             min(640, int(self.screen().availableGeometry().width() * 0.9)),
             min(480, int(self.screen().availableGeometry().height() * 0.85)),
         )
+
+    def show_commands(self, checked):
+        for command in self.details:
+            command.setVisible(checked)
+
+    def retry_checks(self):
+        if self.on_retry and self.done_running and self.retry_plan:
+            if self.on_retry(self.retry_plan) is False:
+                self.message.setText(
+                    "The project or request status changed. Wait for a refresh or reopen verification."
+                )
+                return
+            self.accept()
 
     def reject(self):
         if self.done_running:
@@ -385,10 +484,29 @@ class VerificationProgress(QDialog):
             self.message.setText("Stopping after the current command and cleanup.")
 
     def update_step(self, i, status, note):
+        step = self.steps[i]
+        if status == "skipped" and guided.blocked_by_setup(step, self.links, self.unsuccessful):
+            status = "blocked"
+            if self.stopping:
+                note = "A prerequisite did not pass. Retry this check with its setup."
+        if status in ("failed", "incomplete", "blocked"):
+            self.unsuccessful.add(step.key)
+        if self.results[i] not in ("waiting", "running") and note:
+            self.cleanup_warning = True
+            note = " ".join(filter(None, (self.notes[i].text(), note)))
         self.results[i] = status
-        self.status[i].setText(
-            f"{status.capitalize()} · {self.steps[i].title}" + ("\n" + note if note else "")
-        )
+        icon, tone = {
+            "passed": ("✓", "accent_success_muted"),
+            "failed": ("✕", "accent_error"),
+            "blocked": ("!", "accent_warning"),
+            "incomplete": ("!", "accent_warning"),
+            "skipped": ("–", "text_secondary"),
+            "running": ("▶", "text_heading"),
+        }.get(status, ("", "text_primary"))
+        self.status[i].setStyleSheet(f"color: {tc.get(tone)}; font-weight: 600; padding: 3px 0;")
+        self.status[i].setText(f"{icon} {status.capitalize()} · {self.steps[i].title}")
+        self.notes[i].setText(note)
+        self.notes[i].setVisible(bool(note))
         if status == "running":
             self.title.setText(f"Running check {i + 1} of {len(self.steps)}")
             self.scroll.ensureWidgetVisible(self.status[i])
@@ -401,12 +519,44 @@ class VerificationProgress(QDialog):
                 self.update_step(i, "skipped", "")
         self.button.setEnabled(True)
         self.button.setText("Close")
+        self.retry_plan = guided.retry_steps(self.steps, self.results)
+        self.retry.setVisible(bool(self.on_retry and self.retry_plan))
+        passed = all(status == "passed" for status in self.results) and not (
+            detail or self.cleanup_warning
+        )
+        action = self.cleanup_warning or bool(self.retry_plan)
+        heading = (
+            "Selected checks passed"
+            if passed
+            else ("Action required" if action else "Verification incomplete")
+        )
+        self.setWindowTitle(heading + " · " + self.sha[:12])
+        tone = (
+            "accent_success"
+            if passed
+            else ("accent_error" if "failed" in self.results else "accent_warning")
+        )
+        self.bar.setFormat(
+            "Stopped" if self.stopping else f"{len(self.results)} of {len(self.results)} processed"
+        )
+        self.bar.setStyleSheet(
+            f"QProgressBar {{text-align:center; border: 1px solid {tc.get('border_input')}; color: {tc.get('text_heading')};}} QProgressBar::chunk {{background: {tc.get('bg_surface_raised')}; border-bottom: 3px solid {tc.get(tone)};}}"
+        )
         self.title.setText(
-            " · ".join(
+            heading
+            + " · "
+            + " · ".join(
                 f"{self.results.count(status)} {status}"
-                for status in ("passed", "failed", "incomplete", "skipped")
+                for status in ("passed", "failed", "blocked", "incomplete", "skipped")
                 if status in self.results
             )
         )
-        self.message.setText(detail)
+        self.message.setText(
+            detail
+            or ("Check the cleanup warning before continuing." if self.cleanup_warning else "")
+        )
         self.scroll.verticalScrollBar().setValue(0)
+        for i, status in enumerate(self.results):
+            if status in {"failed", "blocked", "incomplete"}:
+                self.scroll.ensureWidgetVisible(self.status[i])
+                break

@@ -326,3 +326,240 @@ async def test_reviewer_disconnected_during_diff_never_falls_back(qtbot, monkeyp
     await review.run()
     result = review.panel._current_result
     assert result.status == "failed" and GPT in result.error
+
+
+@pytest.mark.parametrize(
+    "prior,argument,mode",
+    [(8, "", "working"), (3, "", "working"), (1, "", "working"), (8, "main", "branch")],
+)
+async def test_project_welcome_review_uses_requested_git_mode(
+    qtbot, monkeypatch, tmp_path, prior, argument, mode
+):
+    from polyglot_ai.ui.panels.chat_panel import ChatPanel
+    from PyQt6.QtWidgets import QTabWidget
+
+    review = _Review(qtbot, monkeypatch)
+    tabs = QTabWidget()
+    qtbot.addWidget(tabs)
+    chat = ChatPanel()
+    tabs.addTab(chat, "Chat")
+    tabs.addTab(review.panel, "Review")
+    tabs._right_tabs = tabs
+    tabs._review_panel = review.panel
+    tabs.file_explorer = SimpleNamespace(project_root=tmp_path)
+    chat._refresh_welcome()
+    tabs.show()
+    modes = []
+
+    async def diff(root, mode):
+        modes.append(mode)
+        return ""
+
+    monkeypatch.setattr(review_engine, "get_git_diff", diff)
+    review.panel._mode_combo.setCurrentIndex(prior)
+    chat._welcome.commands["review"].click()
+    assert chat._input.toPlainText() == "/review " and not modes
+    chat._input.insertPlainText(argument)
+    chat._on_send()
+    assert tabs.currentWidget() is review.panel
+    assert review.panel._mode_combo.currentIndex() == (2 if argument else 0)
+    review.panel._mode_combo.setCurrentIndex(1)
+    for _ in range(100):
+        if modes:
+            break
+        await asyncio.sleep(0.01)
+    assert modes == [mode]
+
+
+@pytest.mark.parametrize("stage", ["queued", "diff", "review", "iac"])
+async def test_project_welcome_late_review_cannot_replace_current_project(
+    qtbot, monkeypatch, stage
+):
+    from polyglot_ai.core import panel_state
+
+    review = _Review(qtbot, monkeypatch)
+    panel = review.panel
+    panel._task_manager = SimpleNamespace(active=object())
+    recorded = []
+    monkeypatch.setattr(panel, "_record_review_on_task", recorded.append)
+    started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    requested = []
+
+    async def delayed(*args, **kwargs):
+        requested.append(args[0])
+        started.set()
+        await release.wait()
+        finished.set()
+        if stage == "diff":
+            return "old diff"
+        return ReviewResult(summary="old project", files_reviewed=1)
+
+    if stage == "diff":
+        monkeypatch.setattr(review_engine, "get_git_diff", delayed)
+    elif stage == "iac":
+        panel._mode_combo.setCurrentIndex(3)
+        monkeypatch.setattr(review_engine, "collect_iac_files", lambda *_: {"old.tf": "old"})
+        monkeypatch.setattr(review.engine, "review_content", delayed)
+    else:
+        monkeypatch.setattr(review.engine, "review_diff", delayed)
+
+    panel._on_run_review()
+    if stage != "queued":
+        await asyncio.wait_for(started.wait(), 2)
+    panel.set_project_root("/tmp/other")
+    assert panel._run_btn.isEnabled() and not panel._copy_btn.isEnabled()
+    assert panel._current_result is None and panel_state.get_last_review() is None
+    panel.set_project_root("/tmp/project")
+    panel._mode_combo.setCurrentIndex(0)
+
+    async def fresh(*args, **kwargs):
+        return "new diff"
+
+    monkeypatch.setattr(review_engine, "get_git_diff", fresh)
+    panel.set_review_engine(_Engine())
+    await review.run()
+    result = panel._current_result
+    snapshot = panel_state.get_last_review()
+    assert result.summary == "Looks fine." and snapshot
+    release.set()
+    if stage != "queued":
+        await asyncio.wait_for(finished.wait(), 2)
+    else:
+        assert not requested
+    assert recorded == [result]
+    assert panel._current_result is result and panel_state.get_last_review() == snapshot
+    panel.set_project_root("/tmp/other")
+    assert panel._current_result is None and panel_state.get_last_review() is None
+    assert not panel._copy_btn.isEnabled()
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("staged", "Select Staged Changes"),
+        ("unstaged", "Select Working Changes"),
+        ("untracked", "Untracked files"),
+        ("nonrepo", "Git could not read"),
+        ("clean", "working tree is clean"),
+        ("branch", "selected Git comparison"),
+    ],
+)
+async def test_project_welcome_real_git_scope_and_snapshot(
+    qtbot, monkeypatch, tmp_path, case, expected
+):
+    import json
+    import subprocess
+    from polyglot_ai.core.ai.tools.panel_tools import get_review_findings
+    from tests.core.test_guided_verification import commit
+
+    real_diff = review_engine.get_git_diff
+    review = _Review(qtbot, monkeypatch)
+    panel = review.panel
+    panel.set_project_root(str(tmp_path))
+    await review.run()
+    assert json.loads(await get_review_findings({}))["available"]
+    monkeypatch.setattr(review_engine, "get_git_diff", real_diff)
+    if case != "nonrepo":
+        commit(tmp_path, {"file.txt": "initial\n"})
+    if case in ("staged", "unstaged"):
+        (tmp_path / "file.txt").write_text("edit\n")
+        if case == "staged":
+            subprocess.run(["git", "add", "file.txt"], cwd=tmp_path, check=True)
+        else:
+            panel._mode_combo.setCurrentIndex(1)
+    if case == "untracked":
+        (tmp_path / "untracked.txt").touch()
+    if case == "branch":
+        subprocess.run(["git", "branch", "-M", "main"], cwd=tmp_path, check=True)
+        panel._mode_combo.setCurrentIndex(2)
+        (tmp_path / "file.txt").write_text("local edit\n")
+    await review.run()
+    message = panel._content_layout.itemAt(0).widget().text()
+    assert expected in message
+    assert ("working tree is clean" in message) == (case == "clean")
+    assert panel._current_result is None and not panel._copy_btn.isEnabled()
+    assert not json.loads(await get_review_findings({}))["available"]
+    assert review.engine.asked == [CLAUDE]
+
+
+@pytest.mark.parametrize("mode", ["working", "staged", "branch", "head", "revision"])
+async def test_project_welcome_nested_git_scope(tmp_path, monkeypatch, mode):
+    import subprocess
+    from tests.core.test_guided_verification import commit
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+
+    sha = commit(tmp_path, {"app/main.py": "start\n", "other/file.py": "start\n"})
+    git("branch", "-M", "main")
+    git("checkout", "-qb", "test-feature")
+    project = tmp_path / "app"
+
+    async def change(path):
+        (tmp_path / path).write_text("changed\n")
+        if mode in ("staged", "branch"):
+            git("add", path)
+        if mode == "branch":
+            git("-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "change")
+        return await review_engine.get_git_diff(project, mode, revision=sha)
+
+    assert not await change("other/file.py")
+    (tmp_path / "other/new-file").touch()
+    if mode in ("working", "staged", "head"):
+        message = await review_engine.empty_diff_message(project, mode)
+        assert "selected project folder" in message and "Untracked" not in message
+    diff = await change("app/main.py")
+    assert diff.startswith("diff --git a/main.py b/main.py") and "other/" not in diff
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "missing"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "other"))
+    assert await review_engine.get_git_diff(project, mode, revision=sha) == diff
+
+
+@pytest.mark.parametrize("file", ["café.py", "file with spaces.py", "source.py"])
+async def test_project_welcome_normalizes_git_for_reviewer(qtbot, tmp_path, monkeypatch, file):
+    import subprocess
+    from tests.core.test_guided_verification import commit
+
+    commit(tmp_path, {file: "before = 1\n"})
+    for key in ("diff.noprefix", "core.quotePath", "color.diff"):
+        subprocess.run(["git", "config", key, "true"], cwd=tmp_path, check=True)
+    (tmp_path / file).write_text("after = 2\n")
+    real_diff = review_engine.get_git_diff
+    review = _Review(qtbot, monkeypatch)
+    monkeypatch.setattr(review_engine, "get_git_diff", real_diff)
+    review.panel.set_project_root(str(tmp_path))
+    engine = review_engine.ReviewEngine(None)
+    prompts = []
+
+    async def stream(**kwargs):
+        prompts.append(kwargs["messages"][-1]["content"])
+        yield SimpleNamespace(delta_content='{"summary":"Inspected","findings":[]}')
+
+    async def resolve(model_id):
+        return SimpleNamespace(name="test", stream_chat=stream), "test"
+
+    monkeypatch.setattr(engine, "_resolve_provider", resolve)
+    review.panel.set_review_engine(engine)
+    await review.run()
+    assert review.panel._current_result.files_reviewed == 1
+    assert len(prompts) == 1 and file in prompts[0] and "+after = 2" in prompts[0]
+
+
+@pytest.mark.parametrize("prefix", ["", "diff --git a/ok b/ok\n@@ -1 +1 @@\n-old\n+new\n"])
+@pytest.mark.parametrize("bad", ["diff --cc conflict.py", "* Unmerged path conflict.py"])
+async def test_project_welcome_unreadable_diff_never_records_clean(qtbot, monkeypatch, prefix, bad):
+    review = _Review(qtbot, monkeypatch)
+    notes = []
+
+    async def diff(*args):
+        return prefix + bad + "\n@@@ -1,1 -1,1 +1,1 @@@\n++conflict\n"
+
+    monkeypatch.setattr(review_engine, "get_git_diff", diff)
+    review.panel.set_review_engine(review_engine.ReviewEngine(None))
+    review.panel._task_manager = SimpleNamespace(
+        active=object(), add_note=lambda kind, *a, **kw: notes.append(kind)
+    )
+    await review.run()
+    assert notes == ["review_failed"]
+    assert review.panel._current_result.status == "failed"
+    assert not review.panel._copy_btn.isEnabled()

@@ -6,6 +6,27 @@ app. Toggle it with `Ctrl+Shift+A`.
 
 [Connect an account or key](Getting-Started#set-up-an-ai-provider) · [Switch providers](#switching-model-mid-conversation) · [Use AWS tools](AWS#the-ai-can-use-aws-too)
 
+## Start a conversation
+
+An empty chat shows the current project name. Choose **Explore the
+project** (`/explain`), **Run project tests** (`/test`), **Review my
+changes** (`/review`), **Audit existing code** (`/audit`), **Build with
+a reviewer** (`/loop`) or **Review a pull request** (`/pr`). Each choice
+puts a draft in the message box. Add details, such as a PR number after
+`/pr`, then send when ready. You can also type a question directly.
+Existing drafts and attachments stay in place.
+
+Sending **Review my changes** without an argument selects **Working
+Changes** and reviews the unstaged Git diff, even if you last ran an
+audit. To review staged files, choose **Staged Changes** in the Review
+tab. To include a new untracked file, stage it first. A branch argument
+selects **Branch vs Main**.
+
+Without a project, choose **Open a project**, browse commands with
+`/help`, or check your session with `/status`. **Connect an AI provider**
+opens Settings if you haven't configured one yet. You can sign in with
+ChatGPT, Claude or Gemini, or use an API key.
+
 ## Anatomy
 
 ```
@@ -72,7 +93,7 @@ later in a message or for a path such as `/home/me/notes.txt`.
 | `/clear` | Clear the message area and reset the conversation |
 | `/model [name]` | Show the current model, or switch to one matching `name` |
 | `/agent [on\|off]` | Show whether Agent mode is on, or switch it — see [Agent mode](#agent-mode) |
-| `/review [branch]` | Run a code review on working changes (no arg) or `branch` |
+| `/review [branch]` | Review unstaged changes or select Branch vs Main with a branch argument |
 | `/fix [issue]` | Ask the AI to analyze and fix an error or failing test |
 | `/test [command]` | Run tests (auto-detects framework if `command` is omitted) and fix failures |
 | `/explain [target]` | Ask the AI to explain the current project or a specific target |
@@ -130,16 +151,37 @@ Without an argument, says whether [Agent mode](#agent-mode) is on.
 **Agent** pill next to the model picker.
 
 #### `/review [branch]`
-Runs the code-review engine on a diff. Without arguments, reviews
-the uncommitted working changes. With a branch name, reviews
-`branch..HEAD`. Output lands in the **Review** panel (right tabs),
-and the next AI turn can see the findings via the
-`get_review_findings` tool.
+Sending `/review` selects **Working Changes** for the unstaged Git
+diff. This also applies when you start from **Review my changes**.
+The app remembers the requested mode for that run even if you change
+the dropdown while the review starts. To review only staged files,
+choose **Staged Changes** directly in the Review tab.
+
+If the selected diff is empty, the panel points out staged or untracked
+files and suggests where to review them. It reports a clean working tree
+only after Git confirms it. A failed Git command shows an error. An empty
+branch comparison says nothing about local edits.
+
+When you open a subfolder of a larger repository, the review covers only
+that folder and its descendants. Paths are relative to the open folder.
+Open the repository root to include sibling projects. The panel uses
+consistent Git prefixes and preserves Unicode filenames. If it cannot
+read all file headers, the review fails and the task history shows the
+failure. Resolve any merge conflicts and try again.
+
+Opening a different project or starting another review clears the previous
+result, the copy action and the findings available to chat. A late reply
+from an earlier review cannot replace the current result or add a note to
+the new project's task, even if you switch back.
+
+Adding a branch argument selects **Branch vs Main**. The Review panel
+compares HEAD to the merge base with local `main`, falling back to
+`master`. It does not resolve an arbitrary remote reference from the
+argument. The next AI turn can read the findings via `get_review_findings`.
 
 ```
-/review              → review of working changes
-/review main         → review of everything since main
-/review origin/main  → remote comparison
+/review              → review unstaged changes
+/review main         → review changes since branching from main
 ```
 
 See [Tests and Review](Tests-and-Review.md).
@@ -1911,13 +1953,82 @@ commands before anything runs.
    suggested Compose checks and cleanup first, followed by other suggested
    checks, then your custom commands in the order you entered them.
    Setup files remain available to subsequent steps. A failed
-   prerequisite skips its dependent tests. Independent checks can continue.
-   **Stop after current check** lets the current command finish, skips
-   pending work and runs cleanup.
-5. Review the progress list and guidance, then check **Clean-copy verification**
-   and **Latest attempt** in the report. Resolve problems and rerun the
-   matching check in its original folder. A different successful command
-   leaves the failure outstanding.
+   prerequisite leaves selected dependent tests blocked. Independent
+   checks can continue. For example, if `npm ci` fails, a later successful
+   install still leaves `npm test` outstanding until you run it with setup.
+   **Stop after current check** lets the current command finish and runs
+   cleanup. If that command fails, tests that depend on it stay **Blocked**
+   and appear in the retry preview. Unrelated pending checks are **Skipped**
+   and stay out of the retry.
+5. Read the outcome above the progress bar. The bar counts processed
+   steps. **Selected checks passed** means every selected step succeeded.
+   **Action required** flags failed, blocked or incomplete checks and
+   cleanup warnings. A blocked test may be waiting for an installer
+   or a database. A test runner reporting failures takes priority over
+   environment hints such as “Connection refused” in its logs. Expand
+   **Show commands** for exact commands and folders.
+6. Choose **Retry failed checks…** to review the unsuccessful checks
+   and their setup in the original order. The preview restores project
+   warnings. Reconfirm any temporary settings. A check that used temporary
+   credentials or disposable PostgreSQL requires those options again,
+   even after a restart or when recovering from the PR screen. The app
+   saves the required options without saving permission or secret values.
+   **Run selected checks** starts a fresh copy of the same commit. An
+   unrelated success cannot clear an earlier failure. Check **Clean-copy
+   verification** and **Latest attempt** in the report for outstanding work.
+
+If a running command is interrupted, its result is **Incomplete**. Checks
+that depend on the interrupted setup are **Blocked**. The retry preview
+includes both. Unrelated checks that never started remain **Skipped**.
+Stopping during temporary database preparation leaves no new retry to
+resolve. If a check has already finished, the app finishes saving its
+result before closing when possible. An unconfirmed save leaves a failed
+check visible and marks a successful check **Incomplete** for retry.
+
+**Prepare a test environment.** Missing settings appear before execution.
+Example files may list optional values. Check the README when unsure.
+The app never copies your untracked `.env`. Two optional controls appear
+for supported projects.
+
+- **Use temporary test credentials** generates random settings for recognized
+  Compose, Django or Laravel checks. These replace the named settings for
+  the selected commands, even if your shell or a Compose example file
+  already supplies them. In Compose, this includes inherited entries such
+  as `- POSTGRES_PASSWORD` and `POSTGRES_PASSWORD: null`, including entries
+  inherited through YAML merge keys. A quoted `#` stays part of the value.
+  If the preview warns about settings it could not inspect, check those
+  settings before running. External environment files may still supply
+  credentials. In Django,
+  this covers literal names in `os.getenv`, `os.environ.get` and lookups
+  such as `os.environ["DJANGO_SECRET_KEY"].strip()`. Optional lookups
+  with defaults stay optional. Custom commands and package
+  installers do not receive generated values. Other inherited environment
+  settings still apply.
+- **Start disposable PostgreSQL on localhost** is available for Django checks and tests
+  with a recognized PostgreSQL configuration and a matching versioned
+  `postgres` image in Compose. Have that image available locally. This
+  option uses the local Docker socket at `/var/run/docker.sock` or the
+  Windows Docker Engine named pipe. It ignores `DOCKER_HOST` and context
+  overrides. If you use only a remote daemon or a custom socket, configure
+  a separate test database yourself. The app creates a separate container with
+  a random password and port, then removes it and its volumes. It never
+  pulls an image for this option. Configuration checks and tests for one
+  Django project share this database during the run. The option requires
+  a single, recognizable connection. The app checks that the launcher and
+  the loaded settings both use the database it started. The child process
+  also pins PostgreSQL's driver address and port and clears inherited
+  service and password settings. Your shell stays unchanged. A mismatch blocks
+  the check. If loading settings fails because a required key is missing,
+  the message identifies the key so you can retry with the right option.
+  If Docker becomes unavailable or its identity changes, check the cleanup
+  warning. Verify the original daemon and container name before removing
+  any resources.
+
+For a Django project missing `DJANGO_SECRET_KEY` and `POSTGRES_PASSWORD`,
+select both options when offered. The first supplies values for Compose
+validation and Django configuration. The second gives the Django test
+runner its own database. For other services, configure a disposable test
+instance yourself. A temporary password alone does not isolate a database.
 
 **Run trusted projects only.** Project code, package installations and tests
 run with your account, environment and network access. They can affect

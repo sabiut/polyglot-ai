@@ -14160,3 +14160,36 @@ async def test_guided_verification_retry_separates_saved_setups(db, qtbot, proje
         assert bool(await db.publication_problem(url, head)) == (index == 0)
         assert ("remaining checks" in messages[-1]) == (index == 0)
         dialog.reject()
+
+
+async def test_interrupted_verification_failed_save_keeps_publication_blocked(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification, VerificationProgress
+    from polyglot_ai.ui.panels import chat_loop_ship as ui
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    attempts = []
+
+    async def check(*args):
+        return "passed"
+
+    async def failed_write(*args):
+        attempts.append(1)
+        return False
+
+    monkeypatch.setattr(ui.published, "clean_check", check)
+    monkeypatch.setattr(ui, "_save", failed_write)
+    _buttons(panel)["Verify local commit…"].click()
+    page = panel.findChild(GuidedVerification)
+    await _until(lambda: page.loaded)
+    page.clear_checks()
+    page.setTextValue("python setup.py")
+    page.accept()
+    await _until(lambda: bool(attempts) and not panel._shipping)
+    dialog = panel.findChild(VerificationProgress)
+    assert dialog.results == ["incomplete"] and dialog.retry_plan
+    assert ui.published.outstanding(state.shipped) == {ui.published.command_key("python setup.py")}
+    assert len(attempts) == 1

@@ -61,6 +61,7 @@ class ReviewPanel(QWidget):
         self._provider_manager = None
         self._editor_panel: EditorPanel | None = None
         self._project_root: str = ""
+        self._review_generation = 0
         self._current_result: ReviewResult | None = None
         # Set later via set_event_bus() once init_task_manager has run.
         self._task_manager = None
@@ -287,7 +288,31 @@ class ReviewPanel(QWidget):
         self._editor_panel = editor_panel
 
     def set_project_root(self, path: str) -> None:
+        if self._project_root == path:
+            return
+        keep_welcome = self._review_generation == 0 and not self._project_root
         self._project_root = path
+        self._invalidate_review()
+        if not keep_welcome:
+            self._show_message(
+                "Select a mode and run a review for this project."
+                if path
+                else "Open a project first.",
+                tc.get("text_secondary"),
+            )
+
+    def _invalidate_review(self):
+        from polyglot_ai.core import panel_state
+
+        self._review_generation += 1
+        self._current_result = None
+        self._copy_btn.setEnabled(False)
+        panel_state.set_last_review(None)
+        self._reset_run_button()
+
+    def _reset_run_button(self):
+        self._run_btn.setEnabled(True)
+        self._run_btn.setText("▶ Run Review")
 
     def set_event_bus(self, event_bus) -> None:
         """Subscribe to task lifecycle events.
@@ -449,6 +474,7 @@ class ReviewPanel(QWidget):
         )
 
     def _on_run_review(self) -> None:
+        self._invalidate_review()
         if not self._project_root:
             self._show_message("Open a project first.", tc.get("accent_error"))
             return
@@ -466,12 +492,38 @@ class ReviewPanel(QWidget):
         self._run_btn.setText("Reviewing...")
         from polyglot_ai.core.async_utils import safe_task
 
-        safe_task(self._run_review(model_id), name="run_review")
+        safe_task(
+            self._run_review(
+                model_id,
+                self._mode_combo.currentIndex(),
+                self._project_root,
+                self._review_generation,
+                getattr(self._task_manager, "active", None),
+            ),
+            name="run_review",
+        )
 
-    async def _run_review(self, model_id: str) -> None:
-        from polyglot_ai.core.review.review_engine import collect_iac_files, get_git_diff
+    async def _run_review(self, model_id, idx, root, generation, task):
+        from polyglot_ai.core.review.review_engine import GitDiffError
 
-        idx = self._mode_combo.currentIndex()
+        if generation != self._review_generation:
+            return
+        try:
+            await self._review_for_project(model_id, idx, root, generation, task)
+        except GitDiffError as error:
+            if generation == self._review_generation:
+                self._show_message(str(error), tc.get("accent_error"))
+        finally:
+            if generation == self._review_generation:
+                self._reset_run_button()
+
+    async def _review_for_project(self, model_id, idx, root, generation, task):
+        from polyglot_ai.core.review.review_engine import (
+            collect_iac_files,
+            empty_diff_message,
+            get_git_diff,
+        )
+
         diff_modes = {0: "working", 1: "staged", 2: "branch"}
         iac_modes = {
             3: "terraform",
@@ -498,15 +550,13 @@ class ReviewPanel(QWidget):
             self._clear_results()
             self._show_message("Getting git diff...", tc.get("text_tertiary"))
 
-            diff_text = await get_git_diff(self._project_root, mode)
+            diff_text = await get_git_diff(root, mode)
+            if generation != self._review_generation:
+                return
             if not diff_text.strip():
-                self._clear_results()
-                self._show_message(
-                    "No changes found. Your working tree is clean.",
-                    tc.get("accent_success_muted"),
-                )
-                self._run_btn.setEnabled(True)
-                self._run_btn.setText("▶ Run Review")
+                message = await empty_diff_message(root, mode)
+                if generation == self._review_generation:
+                    self._show_message(message, tc.get("text_secondary"))
                 return
 
             self._clear_results()
@@ -533,14 +583,12 @@ class ReviewPanel(QWidget):
             self._clear_results()
             self._show_message(f"Scanning for {mode_pretty} files...", tc.get("text_tertiary"))
 
-            files = collect_iac_files(self._project_root, iac_mode)
+            files = collect_iac_files(root, iac_mode)
             if not files:
                 self._clear_results()
                 self._show_message(
                     f"No {mode_pretty} files found in this project.", tc.get("accent_warning")
                 )
-                self._run_btn.setEnabled(True)
-                self._run_btn.setText("▶ Run Review")
                 return
 
             self._clear_results()
@@ -552,18 +600,19 @@ class ReviewPanel(QWidget):
             review_mode_label = iac_mode
             files_scanned = sorted(files.keys())
 
+        if generation != self._review_generation:
+            return
         self._current_result = result
 
         self._clear_results()
         self._display_results(result)
 
-        self._run_btn.setEnabled(True)
-        self._run_btn.setText("▶ Run Review")
         self._copy_btn.setEnabled(result.status != "failed")
 
         # Record on the active task so the timeline reflects the review
         # and the AI's system prompt knows the latest review outcome.
-        self._record_review_on_task(result)
+        if task is getattr(self._task_manager, "active", None):
+            self._record_review_on_task(result)
 
         # Publish the review snapshot to panel_state so the AI chat
         # can see it — both as a compact block in the system prompt
@@ -644,6 +693,7 @@ class ReviewPanel(QWidget):
         while self._content_layout.count():
             item = self._content_layout.takeAt(0)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
 
     def _show_message(self, text: str, color: str) -> None:

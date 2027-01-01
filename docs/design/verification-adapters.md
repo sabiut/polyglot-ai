@@ -114,6 +114,64 @@ provider calls or current working-tree dependencies are needed for discovery.
   steps. The app disables unavailable tools and dependent steps. Adding a
   custom command keeps the existing command policy. Selection and acceptance
   never imply permission for a future run.
+- **Prerequisites.** `verification_environment.Inputs` carries names and
+  service requirements. Discovery reads bounded examples in detected
+  projects and reports blank settings and common database markers as hints.
+  Direct Compose required substitutions, literal Django environment lookups
+  and a conventional Laravel application key can drive setup choices.
+  Dynamic project code is never evaluated for discovery. Environment checks
+  are advisory because the application can supply defaults at startup.
+  Keep required names, values available from a template and optional
+  credential references separate. A supplied placeholder affects the
+  missing-input warning only. Explicit generation overrides inherited and
+  example values for recognized references, including Compose defaults.
+  Compose discovery reads bounded YAML documents as a graph. It visits
+  each node once per scope, including aliases and merge keys, without
+  expanding a duplicated subtree. Read substitutions from scalar values
+  so quoted and multiline values retain literal `#` characters. Bare list
+  entries and null mapping values can inherit host credentials. Include
+  these in optional generation. Leave explicit assignments, including
+  empty strings, alone. Warn in both discovery and retry when external
+  inputs, unsupported tags or unreadable manifests limit coverage. In Django
+  assignments, literal `os.getenv` and `os.environ.get` lookups contribute
+  optional names from the credential allowlist. A direct `os.environ[key]`
+  lookup stays required through chained calls such as `.strip()`. Nested
+  conditional lookups outside database settings are eligible for generation
+  without causing a missing-settings warning.
+- **Temporary inputs.** Generate per-run, per-directory values only on
+  explicit selection. Supported names are `DJANGO_SECRET_KEY`, `SECRET_KEY`,
+  `POSTGRES_PASSWORD` and a base64-encoded 32-byte `APP_KEY`. Supply values
+  through child environments, including the matching Compose cleanup.
+  Keep values out of argv, project files, prompts and persisted outcomes.
+  Installers and custom commands inherit the ordinary environment.
+- **Disposable database.** For Django's single default PostgreSQL connection,
+  require literal mappings to `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_HOST`,
+  `POSTGRES_PORT` and `POSTGRES_PASSWORD`, and a single supported official
+  image tag in a nearby Compose manifest. A separate opt-in starts that
+  local image with `--pull=never`, no project mounts and an ephemeral
+  loopback port. The disposable database helper removes inherited `DOCKER_*`
+  variables and supplies an explicit local `--host` for every operation.
+  Use the native Docker named pipe on Windows and `/var/run/docker.sock`
+  on Unix. Check the daemon ID before creation, reuse and cleanup. Abort
+  on a missing or changed ID and report any unconfirmed cleanup. Ordinary
+  Compose checks retain their existing Docker configuration. Check readiness
+  before launching tests. Reject extra writes and aliases to `DATABASES`.
+  Recheck the literal configuration after installation. Django configuration
+  checks and tests share one database per folder in a run. Before launching
+  Python, the parent fingerprints the database name, user, random password,
+  host and port together. The temporary settings module checks the child
+  environment against that fingerprint before and after importing project
+  settings. The child pins libpq's `PGHOSTADDR`, `PGHOST`, `PGPORT`,
+  `PGDATABASE` and `PGUSER` to this connection. It omits inherited
+  `PGSERVICE`, `PGSERVICEFILE`, `PGPASSWORD` and `PGPASSFILE`. The guard
+  checks these driver settings along with the effective Django connection,
+  engine and allowed options.
+  Only successful validation writes the confirmation marker. The module
+  contains no credential values. Report recognized missing inputs before
+  falling back to a generic unconfirmed destination message. A missing
+  confirmation can never count as a pass. Abort on setup failure and
+  clean up on exit, cancellation and project switches. Dynamic settings or test code can
+  override configuration. Only run trusted projects.
 - **Execution.** Recheck the owner, commit and approved paths before running.
   Export a fresh copy once for all selected steps. Use the shared sandbox
   and `published.run_in_copy` for each 120-second command.
@@ -123,7 +181,39 @@ provider calls or current working-tree dependencies are needed for discovery.
   Run setup before dependents, skip dependents of a failed prerequisite and continue
   independent work. Recheck ownership and cancellation between steps.
   The same result classifier handles guided checks and custom commands.
-  Fixed diagnostic messages keep raw process output out of the report.
+  Shared failure diagnosis covers every runner and custom commands. Only
+  fixed guidance and recognized setting names reach the screen. A failed
+  prerequisite blocks dependent rows without manufacturing test evidence.
+  Consult structured runner failures and assertion markers before scanning
+  log text for missing settings, dependency or connectivity hints. The
+  same priority applies to custom commands and clipped output.
+  Completion counts include blocked and skipped rows. A cleanup warning
+  prevents an all-clear heading.
+- **Retry preview.** Build the transitive closure of failed, incomplete
+  and blocked steps over the original execution plan. Restore ordering,
+  workspace identity and dependencies, drop temporary setup consent and
+  require confirmation. A new copy and the usual publication guards apply.
+  Recheck orphaned PR failures against the current stored fingerprints at
+  dispatch. Only matching passes can resolve those failures.
+  Preserve project advisories on the checks that produced them. Persist
+  selected transitive dependents as blocked with a failed prerequisite in
+  the same save. `blocked_by_setup` applies the same dependency rule to
+  the progress display and retry preview when the user stops during an
+  installer. The shared `_Verification` handler coordinates guided batches,
+  custom checks and legacy revalidation. Cancellation during workspace or
+  database preparation creates no new obligation. After dispatch, interrupting
+  a command records an incomplete attempt. Once a command finishes, shield
+  its single result write from cancellation and allow up to two seconds to
+  finish that write during shutdown. Use the reconciled outcome for progress
+  and retry before propagating cancellation. An unconfirmed save keeps a
+  known failure visible and makes an apparent pass incomplete. Unrelated
+  skipped work creates no obligation.
+  `published.RetryPlan` carries ordered prerequisites and minimum isolation
+  by fingerprint for live loops and SQLite recovery rows. Old records
+  default to ordinary execution. A damaged isolation value blocks recovery.
+  Require fresh consent for every previously selected option in preview
+  and at dispatch, and compare the actual run again before recording a
+  pass. Typing the same command manually cannot replace an isolated check.
   For generated Playwright launches, resolve the installed binary after
   setup from the member up to its declared owner. Keep the member working
   directory and the original command fingerprint. Reject targets outside
@@ -219,7 +309,9 @@ provider calls or current working-tree dependencies are needed for discovery.
   A different setup order stays pending for the next preview. Existing
   fingerprint-only rows remain recoverable without a schema migration.
 
-The core matrix lives in `tests/core/test_guided_verification.py`. Desktop
+The core matrix lives in `tests/core/test_guided_verification.py` and
+`tests/core/test_verification_environment.py`. Desktop recovery tests live in
+`tests/ui/test_verification_recovery.py`. Desktop
 coverage in `tests/ui/test_chat_review_loop.py` includes the real commit
 path, cancellation, saved results, retry controls and deleted conversations.
 

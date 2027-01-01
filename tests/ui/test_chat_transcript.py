@@ -318,3 +318,59 @@ async def test_context_choices_stay_with_project(panel, tmp_path):
     panel._context_builder.set_project_root(other)
     panel._context_builder.set_indexer(SimpleNamespace(is_ready=True, query=lambda *a, **kw: []))
     assert "lib_body" not in await panel._project_prompt("help", "")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_project_welcome_commands_draft_only(qtbot, monkeypatch, tmp_path, theme):
+    from polyglot_ai.ui import theme_colors as tc
+
+    monkeypatch.setattr(tc, "_current_theme", theme)
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    panel.resize(430, 720)
+    panel.show()
+    welcome = panel._welcome
+    assert welcome.open_project.isVisible() and welcome.settings.isVisible()
+    assert "Gemini" in welcome.tip.text() and "Claude" in welcome.tip.text()
+    assert {k for k, v in welcome.commands.items() if v.isVisible()} == {"help", "status"}
+    panel._action_open_project = Mock()
+    panel._action_settings = Mock()
+    welcome.settings.click()
+    welcome.open_project.click()
+    panel._action_open_project.trigger.assert_called_once()
+    panel._action_settings.trigger.assert_called_once()
+    project = tmp_path / ("<folder>" + "x" * 140)
+    monkeypatch.setattr(panel, "_get_project_root", lambda: project)
+    panel.set_provider_manager(SimpleNamespace(has_providers=True))
+    assert welcome.project.full_text() == project.name
+    assert not welcome.settings.isVisible() and not welcome.open_project.isVisible()
+    assert welcome.minimumSizeHint().width() < 400
+    assert {k for k, v in welcome.commands.items() if v.isVisible()} == {
+        "loop",
+        "review",
+        "audit",
+        "test",
+        "explain",
+        "pr",
+    }
+    assert "unstaged" in welcome.commands["review"].toolTip()
+    submissions = []
+    panel._input.submit_requested.connect(lambda: submissions.append(1))
+    for command, button in welcome.commands.items():
+        if button.isVisible():
+            button.click()
+            assert panel._input.toPlainText() == f"/{command} "
+            assert panel._input.textCursor().atEnd()
+            assert not button.isEnabled()
+            panel._input.clear()
+    assert not submissions
+    panel._input.setPlainText("keep this draft")
+    welcome.commands["review"].click()
+    assert panel._input.toPlainText() == "keep this draft"
+    panel._input.clear()
+    monkeypatch.setattr(panel._attachments, "has_pending", lambda: True)
+    welcome.commands["audit"].click()
+    assert panel._input.document().isEmpty()
+    monkeypatch.setattr(panel, "_get_project_root", lambda: None)
+    panel._refresh_welcome()
+    assert welcome.open_project.isVisible() and not welcome.commands["loop"].isVisible()

@@ -24,6 +24,7 @@ from . import (
     loop_verification,
     npm_settings,
     published,
+    verification_environment as environment,
 )
 
 
@@ -48,6 +49,11 @@ class Check:
     # Only generated Node binaries may search up to their declared owner.
     bin_root: str | None = None
     members: tuple[str, ...] = ()
+    inputs: environment.Inputs = environment.Inputs()
+    prepare: bool = False
+    disposable: bool = False
+    required_isolation: int = 0
+    notes: tuple[str, ...] = ()
 
     @classmethod
     def manual(cls, text):
@@ -260,6 +266,7 @@ class _Project:
         setup=False,
         generated=False,
         bin_root=None,
+        inputs=environment.Inputs(),
         cleanup="",
         problem="",
     ):
@@ -285,11 +292,12 @@ class _Project:
             cleanup,
             setup,
             bin_root=bin_root,
+            inputs=inputs,
         )
         self.checks.append(step)
         return step
 
-    def python(self):
+    def python(self, root):
         django = "manage.py" in self.files
         smoke = (self.folder / "scripts/smoke_test.py").is_file()
         if smoke and self.files.intersection(compose_checks._DEFAULT_FILES):
@@ -357,14 +365,20 @@ class _Project:
                 )
             ]
         if django:
+            inputs = environment.django(root, self.folder)
             self.add(
                 "Check Django configuration",
                 f"{python} manage.py check",
+                inputs=inputs,
                 needs=needs,
                 generated=bool(needs),
             )
             self.add(
-                "Run Django tests", f"{python} manage.py test", needs=needs, generated=bool(needs)
+                "Run Django tests",
+                f"{python} manage.py test",
+                inputs=inputs,
+                needs=needs,
+                generated=bool(needs),
             )
             self.notes.append("Django may require database access and environment settings.")
         elif pytest:
@@ -494,6 +508,12 @@ class _Project:
                     "Run PHP tests",
                     "php artisan test" if laravel else "php vendor/bin/phpunit",
                     needs=[install],
+                    inputs=environment.Inputs(("APP_KEY",))
+                    if laravel
+                    and re.search(
+                        r"""env\(\s*['"]APP_KEY['"]\s*\)""", _text(self.folder / "config/app.php")
+                    )
+                    else environment.Inputs(),
                 )
         if "pom.xml" in self.files:
             self.names.append("Maven")
@@ -611,7 +631,17 @@ def _compose(project, root):
         and env_template.clean(env_template.validate(example.read_bytes()))
     ):
         prefix += " --env-file .env.example"
-    config = project.add("Validate Compose configuration", prefix + " config --quiet", Level.QUICK)
+    inputs = environment.compose(
+        manifests, example if "--env-file" in prefix else project.folder / ".env"
+    )
+    if inputs.uncertain:
+        project.notes.append(
+            f"[{project.directory}] Some Compose settings could not be inspected. "
+            "Temporary credentials cover only recognized names. Check inherited settings before running."
+        )
+    config = project.add(
+        "Validate Compose configuration", prefix + " config --quiet", Level.QUICK, inputs=inputs
+    )
     try:
         services = (
             _isolated_services(compose_checks._manifest(root, manifest))
@@ -658,6 +688,7 @@ def _compose(project, root):
             prefix + f" run --rm --build -T {name} {command}",
             Level.FULL,
             needs=[config],
+            inputs=inputs,
             cleanup=prefix + " down --volumes --remove-orphans --rmi local",
         )
         offered = True
@@ -712,7 +743,7 @@ def discover(root: Path, evidence=(), outstanding=()) -> Plan:
             "setup.py",
             "pytest.ini",
         }:
-            inspect("Python", project.python)
+            inspect("Python", project.python, root)
             if "Python" in project.names or "Django" in project.names:
                 python_roots.add(folder)
         inspect("Node.js", project.node, owners)
@@ -727,8 +758,14 @@ def discover(root: Path, evidence=(), outstanding=()) -> Plan:
         inspect("project files", project.other)
         if not project.names and not project.notes:
             continue
+        if project.names:
+            try:
+                if note := environment.template_note(folder, directory):
+                    project.notes.append(note)
+            except OSError:
+                project.notes.append(f"Check the example settings in {directory}.")
         detected.extend(project.names)
-        checks.extend(project.checks)
+        checks.extend(replace(step, notes=tuple(project.notes)) for step in project.checks)
         notes.extend(project.notes)
         if len(checks) >= 80 or len(notes) >= 40:
             notes.append("Large project. Only the first packages are shown.")
@@ -830,6 +867,11 @@ def setup_links(steps):
     return links
 
 
+def blocked_by_setup(step, links, unsuccessful):
+    """A selected check stays blocked by a failed prerequisite even after Stop."""
+    return not step.problem and any(key in unsuccessful for key in links.get(step.key, ()))
+
+
 def missing_setup(steps, links):
     """A retry must depend on the saved prerequisites, in the same order."""
     actual = setup_links(steps)
@@ -842,13 +884,40 @@ def missing_setup(steps, links):
     return False
 
 
+def notes_for(steps):
+    return tuple(dict.fromkeys(note for step in steps for note in step.notes))
+
+
+def _minimum(step, pending):
+    return step.required_isolation | getattr(pending, "isolation", {}).get(
+        published.command_key(step.key), 0
+    )
+
+
+def isolation_problem(steps, pending=()):
+    """Retry permissions are fresh, but the previous isolation is a minimum."""
+    missing = 0
+    for step in steps:
+        minimum = _minimum(step, pending)
+        available = environment.isolation(replace(step, prepare=True, disposable=True))
+        if minimum & ~available:
+            return "This retry needs the original generated check and its temporary environment. Reopen verification."
+        missing |= minimum & ~environment.isolation(step)
+    choices = []
+    if missing & environment.TEMPORARY:
+        choices.append("temporary test credentials")
+    if missing & environment.DISPOSABLE:
+        choices.append("disposable PostgreSQL")
+    return "Confirm " + " and ".join(choices) + " again to retry." if choices else ""
+
+
 def matching_steps(steps, outstanding, *, preview=False):
     """Intersect the selected checks with current failures and known prerequisites."""
     links = outstanding if isinstance(outstanding, dict) else {}
     steps = execution_plan(steps)
     needed = {s.key for s in steps if published.command_key(s.key) in outstanding}
     allowed = {published.command_key(s.key): s.key for s in steps if s.setup}
-    if not preview and missing_setup(steps, links):
+    if not preview and (missing_setup(steps, links) or isolation_problem(steps, links)):
         return ()
     selected = {published.command_key(key) for key in needed}
     for fingerprint, dependencies in links.items():
@@ -860,7 +929,11 @@ def matching_steps(steps, outstanding, *, preview=False):
                 # Reconstructing a typed command must not authorize unrelated setup.
                 continue
             needed.update(step.needs)
-    return tuple(s for s in steps if s.key in needed)
+    return tuple(
+        replace(s, required_isolation=_minimum(s, links)) if preview else s
+        for s in steps
+        if s.key in needed
+    )
 
 
 def restore_order(steps, pending):
@@ -909,48 +982,37 @@ async def suggest(root, sha, state=None, *, recovery=()):
             ordered = restore_order((*plan.checks, *setup.checks), pending)
             plan = replace(plan, checks=execution_plan(ordered))
     if state is None:
-        return Plan(plan.detected, matching_steps(plan.checks, recovery, preview=True), ())
+        selected = matching_steps(plan.checks, recovery, preview=True)
+        return Plan(plan.detected, selected, notes_for(selected) if selected else plan.notes)
     return plan
 
 
-def _diagnosis(output):
-    """Return fixed guidance. Never echo untrusted command output or secret values."""
-    text = str(output).lower()
-    for patterns, hint in (
-        (
-            ("command timed out after",),
-            "The 120-second limit was reached. Try a smaller check or run the longer test in CI.",
-        ),
-        (
-            (
-                "modulenotfounderror",
-                "no module named",
-                "cannot find module",
-                "could not find driver",
-            ),
-            "A dependency is missing. Include dependency setup and check the project’s test extras.",
-        ),
-        (
-            ("cannot connect to the docker daemon", "docker daemon socket"),
-            "Check that Docker is running and your account can use it.",
-        ),
-        (
-            ("connection refused", "could not connect to server"),
-            "A service is unavailable. Check the test database and server settings.",
-        ),
-        (("permission denied",), "Check access to the required files or service before retrying."),
-        (
-            ("no tests ran", "no tests found", "no tests were executed"),
-            "No tests were discovered. Check the folder, runner and test filters.",
-        ),
-        (
-            ("lock file", "lockfile", "package-lock.json"),
-            "Check that the committed lockfile matches the dependency manifest.",
-        ),
-    ):
-        if any(pattern in text for pattern in patterns):
-            return hint
-    return ""
+def retry_steps(steps, results):
+    """Rebuild the attempted subset in the same order, including its prerequisites."""
+    status_by_key = {step.key: status for step, status in zip(steps, results, strict=True)}
+    needed = {
+        key
+        for key, status in status_by_key.items()
+        if status in {"failed", "blocked", "incomplete"}
+    }
+    ordered = execution_plan(steps)
+    links = setup_links(ordered)
+    for step in ordered:
+        if status_by_key[step.key] == "skipped" and blocked_by_setup(step, links, needed):
+            needed.add(step.key)
+    for step in reversed(ordered):
+        if step.key in needed:
+            needed.update(step.needs)
+    return tuple(
+        replace(
+            step,
+            prepare=False,
+            disposable=False,
+            required_isolation=step.required_isolation | environment.isolation(step),
+        )
+        for step in ordered
+        if step.key in needed
+    )
 
 
 def guidance(step, outcome):
@@ -958,6 +1020,8 @@ def guidance(step, outcome):
         if published.UNKNOWN_ASSERTION in goals:
             return published.UNREADABLE_EVIDENCE
         return "Retry this check and confirm all required assertions together · " + ", ".join(goals)
+    if outcome == "blocked":
+        return "Check the required environment settings and services before retrying."
     if outcome == "incomplete":
         return "Check test discovery, skipped tests and dry-run options. Retry this check."
     if outcome != "failed":
@@ -996,17 +1060,120 @@ def _workspace_command(folder, cwd, step):
         directory = directory.parent
 
 
+class _Verification:
+    """One owner for dispatch, durable results and progress across both execution paths."""
+
+    def __init__(self, steps, progress, record):
+        self.steps = steps
+        self.progress = progress
+        self.record = record
+        self.links = setup_links(steps)
+        self.results = {}
+
+    def show(self, index, status, note=""):
+        if self.progress:
+            self.progress(index, status, note)
+
+    async def dispatch(self, index, command, *, single=False):
+        # Single commands export their workspace inside clean_check. That
+        # path signals CheckInterrupted only after the final confirmation.
+        try:
+            return await command
+        except asyncio.CancelledError as error:
+            if single and not isinstance(error, published.CheckInterrupted):
+                self.show(index, "skipped", "Verification stopped before launch.")
+            else:
+                await self.finish(
+                    index,
+                    "incomplete",
+                    "Verification was interrupted. Retry this check with its prerequisites.",
+                )
+            raise
+
+    async def finish(self, index, result, hint=""):
+        step = self.steps[index]
+        blocked = ()
+        if result != "passed":
+            blocked = tuple(
+                (child.key, self.links[child.key], environment.isolation(child))
+                for child in self.steps
+                if blocked_by_setup(child, self.links, {step.key})
+            )
+        outcome = published.CheckOutcome(
+            result,
+            getattr(result, "failed_goals", ()),
+            getattr(result, "passed_goals", ()),
+            hint=getattr(result, "hint", ""),
+            isolation=environment.isolation(step),
+            blocked=blocked,
+        )
+
+        # A completed check owns its result, even if Stop arrives while
+        # SQLite is saving it. Never replay a write or replace a failure
+        # with "skipped". Limit the shutdown wait for an unresponsive store.
+        write = asyncio.create_task(self.record(step.key, outcome))
+        interrupted = None
+        try:
+            try:
+                saved = await asyncio.shield(write)
+            except asyncio.CancelledError as error:
+                interrupted = error
+                saved = await asyncio.wait_for(write, timeout=2)
+            outcome = saved or outcome
+            note = hint or getattr(result, "hint", "") or guidance(step, outcome)
+        except (Exception, asyncio.CancelledError):
+            if not write.done():
+                write.cancel()
+            self.results[step.key] = status = "incomplete" if result == "passed" else result
+            self.show(index, status, "Could not confirm the saved result. Retry this check.")
+            if interrupted:
+                raise interrupted from None
+            raise
+        self.results[step.key] = outcome
+        self.show(index, outcome, note)
+        if interrupted:
+            raise interrupted
+        return note
+
+
+async def run_single(root, sha, step, current, progress, record, stopped):
+    """Use the same interruption and retry semantics for custom and legacy checks."""
+    session = _Verification((step,), progress, record)
+    session.show(0, "running")
+    result = await session.dispatch(
+        0,
+        published.clean_check(root, sha, step.command, lambda: current() and not stopped()),
+        single=True,
+    )
+    if result:
+        note = await session.finish(0, result)
+        if current():
+            return note
+    return ""
+
+
 async def run(root, sha, steps, current, progress, record, stopped):
     """Run approved steps in order, including post-install binary validation."""
     steps = execution_plan(steps)
-    results = {}
+    if problem := isolation_problem(steps):
+        raise published.NotRun(problem)
+    verification = _Verification(steps, progress, record)
+    results = verification.results
     projects = {}
     cleanup = {}
+    session = environment.Session()
+    by_key = {s.key: s for s in steps}
 
     async def teardown():
         for cwd, (index, command) in cleanup.items():
             try:
-                ok = await published.run_in_copy(cwd, command) == "passed"
+                overrides = session.credentials(steps[index])
+                ok = (
+                    await published.run_in_copy(
+                        cwd, command, **({"test_environment": overrides} if overrides else {})
+                    )
+                    == "passed"
+                )
             except (OSError, ValueError, RuntimeError, published.NotRun):
                 ok = False
             if not ok:
@@ -1032,7 +1199,20 @@ async def run(root, sha, steps, current, progress, record, stopped):
                     progress(i, "skipped", step.problem)
                     continue
                 if any(results.get(key) != "passed" for key in step.needs):
-                    progress(i, "skipped", "A prerequisite did not pass.")
+                    parent = next(
+                        (
+                            by_key[k]
+                            for k in step.needs
+                            if k in by_key and results.get(k) != "passed"
+                        ),
+                        None,
+                    )
+                    progress(
+                        i,
+                        "skipped",
+                        "A prerequisite did not pass."
+                        + (" Retry " + parent.title + " first." if parent else ""),
+                    )
                     continue
                 cwd = folder / step.directory
                 if not cwd.is_dir() or cwd.resolve() != cwd or not cwd.is_relative_to(folder):
@@ -1047,11 +1227,6 @@ async def run(root, sha, steps, current, progress, record, stopped):
                     if step.cleanup:
                         cleanup[cwd] = (i, step.cleanup.replace("-SESSION ", f"-{project} ", 1))
                 hint = ""
-
-                def diagnose(output):
-                    nonlocal hint
-                    hint = _diagnosis(output)
-
                 progress(i, "running", "")
                 try:
                     if step.bin_root is not None:
@@ -1060,9 +1235,45 @@ async def run(root, sha, steps, current, progress, record, stopped):
                         hint = "Playwright was not found inside the installed workspace. Check the package dependencies and retry with setup."
                         result = "incomplete"
                     else:
-                        result = await published.run_in_copy(
-                            cwd, command, diagnose=diagnose, copy_root=folder
-                        )
+                        overrides = session.credentials(step)
+                        if step.disposable:
+                            progress(i, "running", "Preparing temporary PostgreSQL…")
+                            try:
+                                # Setup may have changed the launcher or connection settings.
+                                if (
+                                    not step.inputs.module
+                                    or environment.django(folder, cwd) != step.inputs
+                                ):
+                                    raise environment.Unavailable(
+                                        "Django settings changed. Recheck the temporary database configuration."
+                                    )
+                                overrides.update(await session.database(step))
+                            except (OSError, environment.Unavailable) as error:
+                                hint = (
+                                    str(error)
+                                    if isinstance(error, environment.Unavailable)
+                                    else "Could not prepare PostgreSQL. Check Docker and retry."
+                                )
+                            if stopped() or not current():
+                                progress(
+                                    i,
+                                    "skipped",
+                                    "Verification stopped or the selected commit changed.",
+                                )
+                                continue
+                        if hint:
+                            result = "blocked"
+                        else:
+                            result = await verification.dispatch(
+                                i,
+                                published.run_in_copy(
+                                    cwd,
+                                    command,
+                                    inputs=step.inputs,
+                                    copy_root=folder,
+                                    **({"test_environment": overrides} if overrides else {}),
+                                ),
+                            )
                 except published.NotRun:
                     if step.bin_root is None:
                         progress(
@@ -1074,12 +1285,20 @@ async def run(root, sha, steps, current, progress, record, stopped):
                     hint = "Installed Playwright could not start. Check the local executable and retry with setup."
                     result = "incomplete"
                 except asyncio.CancelledError:
-                    await record(step.key, "incomplete")
+                    if step.key not in results:
+                        verification.show(i, "skipped", "Verification stopped before launch.")
                     raise
                 except (ValueError, OSError, RuntimeError):
                     result = "incomplete"
-                result = await record(step.key, result) or result
-                results[step.key] = result
-                progress(i, result, hint or guidance(step, result))
+                await verification.finish(i, result, hint)
         finally:
-            await teardown()
+            try:
+                await teardown()
+            finally:
+                for key, name in await session.close():
+                    index = steps.index(by_key[key])
+                    progress(
+                        index,
+                        results.get(key, "skipped"),
+                        f"Confirm the original local Docker daemon before cleanup. Check docker --host {environment.LOCAL_DOCKER} ps -a --filter name={name} and remove the temporary container and its volumes if present.",
+                    )

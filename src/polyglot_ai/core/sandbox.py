@@ -537,6 +537,7 @@ class Sandbox:
         timeout: int = COMMAND_TIMEOUT,
         *,
         user_approved: bool = False,
+        test_environment: dict[str, str | None] | None = None,
     ) -> tuple[str, int]:
         """Execute a command in the sandbox with timeout.
 
@@ -549,6 +550,8 @@ class Sandbox:
         patterns and shell operators are still enforced.
         Returns (output, returncode).
         """
+        if test_environment and not user_approved:
+            return SandboxBlocked("Test environment requires approval."), 1
         # Enforce policy at execution boundary
         allowed, reason = self.validate_command(command, user_approved=user_approved)
         if not allowed:
@@ -569,6 +572,14 @@ class Sandbox:
         if not args:
             return "Empty command", 1
 
+        child_env = None
+        if test_environment:
+            child_env = os.environ.copy()
+            for key, value in test_environment.items():
+                if value is None:
+                    child_env.pop(key, None)
+                else:
+                    child_env[key] = value
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -576,6 +587,7 @@ class Sandbox:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=cwd,
+                **({"env": child_env} if child_env is not None else {}),
                 **_OWN_GROUP,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)

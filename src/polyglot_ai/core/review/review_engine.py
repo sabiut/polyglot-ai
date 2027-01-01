@@ -113,6 +113,18 @@ class ReviewEngine:
         """
         # Parse diff
         diff_files = parse_diff(diff_text)
+        if diff_text.strip() and (
+            not diff_files
+            or len(diff_files)
+            != sum(
+                line.startswith(("diff ", "* Unmerged path ")) for line in diff_text.splitlines()
+            )
+        ):
+            return ReviewResult(
+                summary="Review incomplete.",
+                status="failed",
+                error="Git returned changes that could not be fully parsed. Check for merge conflicts or unsupported paths and retry.",
+            )
         if not diff_files:
             return ReviewResult(
                 summary="No changes to review.",
@@ -543,46 +555,111 @@ class ReviewEngine:
         )
 
 
-async def get_git_diff(project_root: str, mode: str = "working") -> str:
-    """Get git diff from a project directory.
+class GitDiffError(RuntimeError):
+    """The selected comparison could not be read."""
 
-    Args:
-        project_root: Path to the git repository root.
-        mode: One of "working" (unstaged), "staged", "branch" (vs main/master).
-    """
-    import asyncio
 
-    if mode == "staged":
-        cmd = ["git", "diff", "--cached"]
-    elif mode == "branch":
-        # Try main, then master
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "git",
-                "rev-parse",
-                "--verify",
-                "main",
-                cwd=project_root,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await proc.communicate()
-            base = "main" if proc.returncode == 0 else "master"
-        except Exception:
-            base = "main"
-        cmd = ["git", "diff", f"{base}...HEAD"]
-    else:
-        cmd = ["git", "diff"]
+async def _git_output(root, *args, probe=False):
+    import os
+    import subprocess
+
+    from polyglot_ai.core.async_utils import run_blocking
+
+    def read():
+        # The selected folder owns the comparison, even when the app was
+        # started by another repository's Git process.
+        env = os.environ.copy()
+        for key in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+        ):
+            env.pop(key, None)
+        return subprocess.run(
+            ["git", "-c", "core.quotePath=false", *args],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
 
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=project_root,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        proc = await run_blocking(read)
+    except subprocess.TimeoutExpired:
+        raise GitDiffError("Git timed out. Check the repository and try again.") from None
+    except OSError:
+        raise GitDiffError(
+            "Could not start Git. Check the project folder and Git installation."
+        ) from None
+    if proc.returncode:
+        if probe:
+            return ""
+        raise GitDiffError(
+            "Git could not read this comparison. Check the repository and selected revision."
         )
-        stdout, stderr = await proc.communicate()
-        return stdout.decode("utf-8", errors="replace")
-    except Exception as e:
-        logger.error("Failed to get git diff: %s", e)
-        return ""
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+async def get_git_diff(project_root: str, mode: str = "working", *, revision: str = "") -> str:
+    """Read the requested comparison. Only a successful Git call can yield an empty diff."""
+    args = []
+    if mode == "staged":
+        args = ["--cached"]
+    elif mode == "branch":
+        main = await _git_output(project_root, "rev-parse", "--verify", "main", probe=True)
+        args = ["main...HEAD" if main else "master...HEAD"]
+    elif mode == "revision":
+        if not revision or revision.startswith("-"):
+            raise GitDiffError("Choose a valid Git revision.")
+        args = [revision]
+    elif mode == "head":
+        # The standalone chat fallback includes staged changes, even before the first commit.
+        head = await _git_output(project_root, "rev-parse", "--verify", "HEAD", probe=True)
+        args = ["HEAD"] if head else ["--cached"]
+    return await _git_output(
+        project_root,
+        "diff",
+        "--relative",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        *args,
+        "--",
+        ".",
+    )
+
+
+async def empty_diff_message(project_root, mode):
+    """Explain the actual scope without exposing filenames or claiming an unchecked clean tree."""
+    if mode in ("branch", "revision"):
+        return "No changes in the selected Git comparison."
+    status = await _git_output(
+        project_root, "status", "--porcelain=v1", "--untracked-files=normal", "--", "."
+    )
+    if not status:
+        if (await _git_output(project_root, "rev-parse", "--show-prefix")).strip():
+            return "No changes found in the selected project folder."
+        return "No changes found. Your working tree is clean."
+    rows = status.splitlines()
+    messages = {
+        "staged": "No staged changes to review.",
+        "working": "No unstaged changes to tracked files.",
+        "head": "No tracked changes since the last commit.",
+    }
+    parts = [messages[mode]]
+    if mode == "working" and any(row[0] not in " ?!" for row in rows if row):
+        parts.append("Select Staged Changes to review files in the index.")
+    if mode == "staged" and any(row[1:2] not in (" ", "?", "!") for row in rows):
+        parts.append("Select Working Changes to review unstaged edits.")
+    if any(row.startswith("?? ") for row in rows):
+        parts.append(
+            "Untracked files are excluded. Stage the files you want and select Staged Changes."
+        )
+    return " ".join(parts)

@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import tempfile
 
-from . import env_template, loop_ship as ship, template_references
+from . import env_template, loop_ship as ship, template_references, verification_environment
 
 
 def request_key(url, head):
@@ -337,8 +337,11 @@ OUTCOMES = ("passed", "failed", "blocked", "incomplete")
 class CheckOutcome(str):
     """String-compatible execution result carrying only structured harness verdicts."""
 
-    def __new__(cls, status, failed_goals=(), passed_goals=()):
+    def __new__(cls, status, failed_goals=(), passed_goals=(), *, hint="", isolation=0, blocked=()):
         result = super().__new__(cls, status)
+        result.hint = hint
+        result.isolation = isolation
+        result.blocked = blocked
         result.failed_goals = tuple(failed_goals)
         result.passed_goals = tuple(passed_goals)
         return result
@@ -376,9 +379,31 @@ def saved_assertions(pending, goals):
     return result
 
 
-def reconcile_outcome(outcome, required):
+class RetryPlan(dict):
+    """Prerequisites by command fingerprint, plus the minimum isolation for each retry."""
+
+    def __init__(self, links=(), isolation=None):
+        super().__init__(links)
+        self.isolation = {}
+        if isolation is not None:
+            for key in self:
+                mode = (
+                    isolation.get(key, 0)
+                    if isinstance(isolation, dict)
+                    else verification_environment.INVALID
+                )
+                if type(mode) is not int or mode not in range(4):
+                    mode = verification_environment.INVALID
+                if mode:
+                    self.isolation[key] = mode
+
+
+def reconcile_outcome(outcome, required, isolation=0):
     from .execution_checks import pending_goals
 
+    actual = getattr(outcome, "isolation", 0)
+    if isolation & ~actual:
+        return CheckOutcome("blocked", required, isolation=isolation)
     pending = pending_goals(
         required,
         outcome == "passed",
@@ -387,7 +412,7 @@ def reconcile_outcome(outcome, required):
     )
     if pending and outcome == "passed":
         outcome = "incomplete"
-    return CheckOutcome(outcome, pending)
+    return CheckOutcome(outcome, pending, isolation=actual)
 
 
 def commands(record, outcome):
@@ -415,7 +440,11 @@ def retry_plan(record):
             )
             else []
         )
-    return plan
+    try:
+        isolation = json.loads(record.get("verification_isolation", "{}"))
+    except (TypeError, ValueError, RecursionError):
+        isolation = False
+    return RetryPlan(plan, isolation if isolation is not None else False)
 
 
 def legacy_failure(record):
@@ -430,11 +459,24 @@ def legacy_failure(record):
 
 def record_check(record, sha, command, outcome, *, revalidate=False, prerequisites=()):
     """Only a successful retry of the matching command resolves it."""
+    for dependent, setup, mode in getattr(outcome, "blocked", ()):
+        record_check(
+            record, sha, dependent, CheckOutcome("blocked", isolation=mode), prerequisites=setup
+        )
     if record.get("install_sha") == sha and legacy_failure(record):
         record["unidentified_failure"] = sha
     key = command_key(command)
     goals = retry_goals(record) if record.get("install_sha") == sha else {}
-    outcome = reconcile_outcome(outcome, goals.pop(key, ()))
+    links = retry_plan(record) if record.get("install_sha") == sha else RetryPlan()
+    outcome = reconcile_outcome(outcome, goals.pop(key, ()), links.isolation.get(key, 0))
+    if outcome == "passed":
+        links.isolation.pop(key, None)
+    elif outcome.isolation:
+        links.isolation[key] = outcome.isolation
+    if links.isolation:
+        record["verification_isolation"] = json.dumps(links.isolation, sort_keys=True)
+    else:
+        record.pop("verification_isolation", None)
     if outcome.failed_goals:
         goals[key] = outcome.failed_goals
     if goals:
@@ -443,7 +485,6 @@ def record_check(record, sha, command, outcome, *, revalidate=False, prerequisit
         record.pop("verification_goals", None)
     if revalidate and outcome == "passed" and record.get("unidentified_failure") == sha:
         record.pop("unidentified_failure")
-    links = retry_plan(record) if record.get("install_sha") == sha else {}
     if outcome == "passed":
         links.pop(key, None)
     elif prerequisites:
@@ -715,6 +756,10 @@ async def clean_workspace(root, sha):
         yield folder
 
 
+class CheckInterrupted(asyncio.CancelledError):
+    """A single check was interrupted after workspace preparation and confirmation."""
+
+
 async def clean_check(root, sha, command, current):
     """Single-command compatibility path, including explicit legacy revalidation."""
     validate_revision(sha)
@@ -723,10 +768,22 @@ async def clean_check(root, sha, command, current):
     async with clean_workspace(root, sha) as folder:
         if not current():
             return None
-        return await run_in_copy(folder, command)
+        try:
+            return await run_in_copy(folder, command)
+        except asyncio.CancelledError as error:
+            raise CheckInterrupted from error
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return "incomplete"
 
 
-async def run_in_copy(folder, command, *, diagnose=None, copy_root=None):
+async def run_in_copy(
+    folder,
+    command,
+    *,
+    inputs=verification_environment.Inputs(),
+    copy_root=None,
+    test_environment=None,
+):
     """One approved command, using the same evidence rules for setup and tests."""
     from polyglot_ai.core.ai.tool_results import command_outcome
     from . import execution_checks, verification_adapters as adapters
@@ -737,13 +794,21 @@ async def run_in_copy(folder, command, *, diagnose=None, copy_root=None):
         raise NotRun(problem)
     root = copy_root or folder
     config = execution_checks.npm_config(command, root, folder.relative_to(root).as_posix())
-    output, code = await Sandbox(folder).exec_command(command, timeout=120, user_approved=True)
+    with verification_environment.guarded_settings(inputs, test_environment) as (child, marker):
+        options = {"test_environment": child} if child else {}
+        output, code = await Sandbox(folder).exec_command(
+            command, timeout=120, user_approved=True, **options
+        )
+        verified = marker is None or marker.is_file()
     outcome = command_outcome(output, code)
     if outcome not in ("passed", "failed"):
         raise NotRun(str(output))
-    if outcome == "failed" and diagnose:
-        diagnose(output)
     facts = runner_results(output, folder)
+    hint = ""
+    if outcome == "failed" or not verified:
+        outcome, hint = verification_environment.diagnosis(
+            output, inputs, facts, database_verified=verified
+        )
     if outcome == "passed":
         # Setup commands need not be recognized checks. A known dry run
         # or skipped test command must never fall back to quiet success.
@@ -770,4 +835,4 @@ async def run_in_copy(folder, command, *, diagnose=None, copy_root=None):
             outcome = "failed"
         elif not summary.command_passed:
             outcome = "incomplete"
-    return CheckOutcome(outcome, facts.failed_goals, facts.passed_goals)
+    return CheckOutcome(outcome, facts.failed_goals, facts.passed_goals, hint=hint)

@@ -158,17 +158,19 @@ def _current(panel: "ChatPanel", state: LoopState, conversation) -> bool:
     )
 
 
-async def _save(panel: "ChatPanel", state: LoopState, conversation) -> None:
+async def _save(panel: "ChatPanel", state: LoopState, conversation) -> bool:
     key = published.request_key(state.shipped.get("pr"), state.shipped.get("commit"))
     if key:
         problems = panel.__dict__.setdefault("_publication_problems", {})
         problems[key] = published.blocker(state.shipped)
     if not panel._db or conversation is None or not conversation.id:
-        return
+        return True
     try:
         await panel._db.set_review_loop(conversation.id, state.to_json())
+        return True
     except Exception:
         logger.exception("review loop: could not save what was committed")
+        return False
 
 
 def draft_of(state: LoopState) -> ship.Draft:
@@ -424,14 +426,28 @@ def _verification_actions(panel, state):
         dialog.finished.connect(dialog.deleteLater)
         dialog.open()
 
+    def retry(steps):
+        from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification
+
+        if not current():
+            return False
+        dialog = GuidedVerification(panel, root, sha, state.shipped)
+        dialog.preview_retry(steps)
+        dialog.accepted.connect(
+            lambda: safe_task(run_check(dialog.selection, False), name="retry_commit_checks")
+        )
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
     async def run_check(steps, revalidate):
         if not steps or not current():
             return
         steps = guided.execution_plan(steps)
         links = guided.setup_links(steps)
-        if guided.missing_setup(steps, published.retry_plan(state.shipped)):
+        pending = published.retry_plan(state.shipped)
+        if guided.missing_setup(steps, pending) or guided.isolation_problem(steps, pending):
             panel._add_system_message(
-                "Verification changed. Reopen the checks and include the required setup."
+                "Verification changed. Reopen the checks and confirm the required setup and environment."
             )
             return
         from polyglot_ai.ui.dialogs.commit_verification import VerificationProgress
@@ -448,6 +464,7 @@ def _verification_actions(panel, state):
             if state.shipped is not record or record.get("commit") != sha:
                 return
             if current():
+                previous = record.copy()
                 outcome = published.record_check(
                     record,
                     sha,
@@ -456,7 +473,30 @@ def _verification_actions(panel, state):
                     revalidate=revalidate,
                     prerequisites=links.get(command, ()),
                 )
-                await _save(panel, state, conversation)
+                try:
+                    if await _save(panel, state, conversation) is False:
+                        raise ship.ShipError("Could not save the verification result.")
+                except (ship.ShipError, asyncio.CancelledError):
+                    if (
+                        outcome == "passed"
+                        and state.shipped is record
+                        and record.get("commit") == sha
+                    ):
+                        # An unconfirmed write must not release an existing
+                        # publication blocker or discard its isolation rules.
+                        record.clear()
+                        record.update(previous)
+                        published.record_check(
+                            record,
+                            sha,
+                            command,
+                            published.CheckOutcome("incomplete", isolation=outcome.isolation),
+                            prerequisites=links.get(command, ()),
+                        )
+                        key = published.request_key(record.get("pr"), sha)
+                        if key:
+                            panel._publication_problems[key] = published.blocker(record)
+                    raise
             elif db and conv_id:
                 raw = await db.get_review_loop(conv_id)
                 if raw:
@@ -480,8 +520,8 @@ def _verification_actions(panel, state):
         detail = ""
         single = len(steps) == 1 and steps[0].custom
         try:
-            if not single:
-                progress = VerificationProgress(panel, sha, steps)
+            if not revalidate:
+                progress = VerificationProgress(panel, sha, steps, retry=retry)
                 progress.open()
             result = await check_snapshot()
             if not current():
@@ -499,12 +539,17 @@ def _verification_actions(panel, state):
                 return
             panel._add_system_message(f"Checking a clean copy of `{sha[:12]}`…")
             if single:
-                command = steps[0].command
-                outcome = await published.clean_check(root, sha, command, current)
-                if outcome:
-                    outcome = await save_attempt(command, outcome)
-                if outcome in ("failed", "incomplete") and current():
-                    panel._add_system_message(guided.guidance(steps[0], outcome))
+                note = await guided.run_single(
+                    root,
+                    sha,
+                    steps[0],
+                    current,
+                    progress.update_step if progress else None,
+                    save_attempt,
+                    lambda: bool(progress and progress.stopping),
+                )
+                if note:
+                    panel._add_system_message(note)
             else:
                 await guided.run(
                     root,
@@ -530,8 +575,6 @@ def _verification_actions(panel, state):
             ship.ShipError,
             subprocess.SubprocessError,
         ):
-            if single:
-                await save_attempt(steps[0].key, "incomplete")
             detail = "Verification did not finish. Check the repository and retry."
             if current():
                 panel._add_system_message(detail)

@@ -52,6 +52,7 @@ from polyglot_ai.ui.panels import chat_conversation_list as conv_list_actions
 from polyglot_ai.ui.panels.chat_attachments import AttachmentManager
 from polyglot_ai.ui.panels.chat_commands import SLASH_COMMANDS, handle_slash_command
 from polyglot_ai.ui.panels.chat_input import ChatInput
+from polyglot_ai.ui.panels.chat_welcome import ChatWelcome
 from polyglot_ai.core.review.loop_verification import compact_request, request_metrics
 from polyglot_ai.ui.panels.chat_message import TEXT_LEFT, ChatMessage
 from polyglot_ai.ui.panels.chat_markdown import project_path
@@ -749,9 +750,10 @@ class ChatPanel(QWidget):
         self._message_layout.setSpacing(0)
         self._message_layout.setContentsMargins(12, 12, 12, 0)
 
-        self._welcome = QLabel()
-        self._welcome.setTextFormat(Qt.TextFormat.RichText)
-        self._welcome.setWordWrap(True)
+        self._welcome = ChatWelcome()
+        self._welcome.open_project.clicked.connect(self._open_project_from_menu)
+        self._welcome.settings.clicked.connect(self._open_settings_from_menu)
+        self._welcome.draft.connect(self._draft_welcome_command)
         self._message_layout.addWidget(self._welcome)
 
         # The messages and, under the last of them, the line that says
@@ -801,6 +803,8 @@ class ChatPanel(QWidget):
 
         self._input = ChatInput()
         self._input.set_commands(SLASH_COMMANDS)
+        self._input.textChanged.connect(self._welcome_draft_changed)
+        self._attach_bar.installEventFilter(self)
         self._input.setPlaceholderText(_PLACEHOLDER)
         self._input.setMinimumHeight(36)
         self._input.setMaximumHeight(100)
@@ -1012,6 +1016,28 @@ class ChatPanel(QWidget):
             f"QPushButton:pressed, QPushButton:checked {{ background: {tc.get('bg_hover')}; }}"
         )
 
+    def _refresh_welcome(self):
+        root = self._get_project_root()
+        configured = bool(
+            self._provider_manager and getattr(self._provider_manager, "has_providers", False)
+        )
+        self._welcome.refresh(
+            (Path(root).name or Path(root).anchor) if root else "",
+            configured,
+            not self._input.document().isEmpty() or self._attachments.has_pending(),
+        )
+
+    def _welcome_draft_changed(self):
+        if not self._welcome.isHidden():
+            self._refresh_welcome()
+
+    def _draft_welcome_command(self, name):
+        if not self._input.document().isEmpty() or self._attachments.has_pending():
+            self._input.setFocus()
+            return
+        command = next((item for item in SLASH_COMMANDS if item.name == name), None)
+        self._input._choose_command(command, run=False)
+
     def _apply_theme_styles(self) -> None:
         """(Re)apply token-based chrome styles; connected to theme changes."""
         self._header_label.setStyleSheet(
@@ -1071,46 +1097,8 @@ class ChatPanel(QWidget):
                 background: {tc.get("bg_hover_subtle")};
             }}
         """)
-        q = f"<span style='color:{tc.get('accent_info')};'>&#x275D;</span>"
-        sep = f"border-bottom:1px solid {tc.get('border_secondary')};"
-        row = f"color:{tc.get('text_primary')}; font-size:{tc.FONT_BASE}px; padding:6px 0;"
-        self._welcome.setText(
-            f"<div style='text-align:center; padding:24px;'>"
-            f"<div style='font-size:18px; font-weight:600; color:{tc.get('text_heading')}; "
-            f"margin-bottom:16px;'>Polyglot AI</div>"
-            # Two columns
-            f"<table width='100%' cellpadding='0' cellspacing='12'><tr>"
-            # Left: coding
-            f"<td valign='top' style='background:{tc.get('bg_surface')}; "
-            f"border-radius:8px; padding:16px; width:48%;'>"
-            f"<div style='font-size:{tc.FONT_MD}px; font-weight:600; color:{tc.get('accent_success')}; "
-            f"margin-bottom:10px;'>CODE WITH AI</div>"
-            f"<div style='{row} {sep}'>{q} Review this file for bugs</div>"
-            f"<div style='{row} {sep}'>{q} Write tests for main.py</div>"
-            f"<div style='{row}'>{q} Refactor for readability</div>"
-            f"<div style='font-size:{tc.FONT_XS}px; color:{tc.get('text_muted')}; margin-top:8px;'>"
-            f"Open a project first (Ctrl+Shift+O)</div>"
-            f"</td>"
-            # Right: general chat
-            f"<td valign='top' style='background:{tc.get('bg_surface')}; "
-            f"border-radius:8px; padding:16px; width:48%;'>"
-            f"<div style='font-size:{tc.FONT_MD}px; font-weight:600; color:{tc.get('accent_info')}; "
-            f"margin-bottom:10px;'>JUST CHAT</div>"
-            f"<div style='{row} {sep}'>{q} Explain a concept to me</div>"
-            f"<div style='{row} {sep}'>{q} Help me draft an email</div>"
-            f"<div style='{row}'>{q} Search for the latest docs</div>"
-            f"<div style='font-size:{tc.FONT_XS}px; color:{tc.get('text_muted')}; margin-top:8px;'>"
-            f"No project needed — just start typing</div>"
-            f"</td>"
-            f"</tr></table>"
-            f"<div style='font-size:{tc.FONT_SM}px; color:{tc.get('text_muted')}; margin-top:12px;'>"
-            f"Add an API key in Settings (Ctrl+,) to get started</div>"
-            f"</div>"
-        )
-        self._welcome.setStyleSheet(
-            f"color: {tc.get('text_secondary')}; padding: 20px; "
-            f"background-color: {tc.get('bg_surface_raised')}; border-radius: {tc.RADIUS_MD}px;"
-        )
+        self._welcome.apply_theme()
+        self._refresh_welcome()
         self._attach_bar.setStyleSheet(
             f"background: {tc.get('bg_surface_overlay')}; border-top: 1px solid {tc.get('border_primary')};"
         )
@@ -1407,7 +1395,9 @@ class ChatPanel(QWidget):
             button.setToolTip(tip if can_use_tools else self._tool_restriction)
 
     def eventFilter(self, watched, event) -> bool:
-        """Explain tool restrictions on release, after Qt dismisses any hover tip."""
+        """Keep welcome actions in sync and explain tool restrictions on release."""
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Hide) and watched is self._attach_bar:
+            self._welcome_draft_changed()
         if (
             event.type() == QEvent.Type.MouseButtonRelease
             and event.button() == Qt.MouseButton.LeftButton
@@ -2480,9 +2470,9 @@ class ChatPanel(QWidget):
         # Switch to the Review tab and trigger its Run Review
         window = self.window()
         if hasattr(window, "_right_tabs") and hasattr(window, "_review_panel"):
-            # Set the review mode based on branch arg
-            if branch:
-                window._review_panel._mode_combo.setCurrentIndex(2)  # Branch vs Main
+            # A chat review always targets Git changes, regardless of the
+            # last audit selected in the Review tab.
+            window._review_panel._mode_combo.setCurrentIndex(2 if branch else 0)
             # Switch to review tab
             idx = window._right_tabs.indexOf(window._review_panel)
             if idx != -1:
@@ -2499,45 +2489,32 @@ class ChatPanel(QWidget):
         # Qt event loop (git diff can take seconds on large repos).
         from polyglot_ai.core.async_utils import safe_task
 
-        safe_task(self._run_code_review_fallback(project_root, branch), name="code_review_fallback")
+        owner = _ConversationOwner(self._current_conversation, project_root)
+        safe_task(
+            self._run_code_review_fallback(owner, branch, self._history_generation),
+            name="code_review_fallback",
+        )
 
-    async def _run_code_review_fallback(self, project_root: str, branch: str) -> None:
-        """Run git diff in a thread and feed it to the AI as a review prompt."""
-        import subprocess
+    async def _run_code_review_fallback(self, owner, branch, generation) -> None:
+        """Feed a comparison only to the conversation that requested it."""
+        from polyglot_ai.core.review.review_engine import (
+            GitDiffError,
+            empty_diff_message,
+            get_git_diff,
+        )
 
-        from polyglot_ai.core.async_utils import run_blocking
+        def current():
+            return owner.matches(self) and self._history_generation == generation
 
-        def _get_diff() -> str:
-            if branch:
-                r = subprocess.run(
-                    ["git", "diff", branch],
-                    capture_output=True,
-                    text=True,
-                    cwd=project_root,
-                    timeout=15,
-                )
-            else:
-                r = subprocess.run(
-                    ["git", "diff", "HEAD"],
-                    capture_output=True,
-                    text=True,
-                    cwd=project_root,
-                    timeout=15,
-                )
-                if not r.stdout.strip():
-                    r = subprocess.run(
-                        ["git", "diff"],
-                        capture_output=True,
-                        text=True,
-                        cwd=project_root,
-                        timeout=15,
-                    )
-            return r.stdout.strip()
-
+        mode = "revision" if branch else "head"
         try:
-            diff = await run_blocking(_get_diff)
-            if not diff:
-                self._add_system_message("No changes found to review.")
+            diff = await get_git_diff(owner.root, mode, revision=branch)
+            if not current():
+                return
+            if not diff.strip():
+                message = await empty_diff_message(owner.root, mode)
+                if current():
+                    self._add_system_message(message)
                 return
 
             if len(diff) > 15000:
@@ -2554,10 +2531,9 @@ class ChatPanel(QWidget):
             self._input.setPlainText(review_prompt)
             self._on_send()
 
-        except FileNotFoundError:
-            self._add_system_message("Git is not installed or this is not a git repository.")
-        except subprocess.TimeoutExpired:
-            self._add_system_message("Git diff timed out.")
+        except GitDiffError as error:
+            if current():
+                self._add_system_message(str(error))
 
     # ─── Send / Stream ──────────────────────────────────────────────
 
@@ -2714,7 +2690,9 @@ class ChatPanel(QWidget):
             return
 
         if not self._provider_manager or not self._provider_manager.has_providers:
-            self._add_system_message("Please sign in with ChatGPT or add an API key in Settings.")
+            self._add_system_message(
+                "Please sign in with ChatGPT, Claude or Gemini, or add an API key in Settings."
+            )
             return
 
         if loop and intent != Route.INSPECT:
@@ -4902,6 +4880,7 @@ class ChatPanel(QWidget):
         self._persisted_message_count = 0
         self._clear_messages(preserve_selection=preserve_selection)
         try:
+            self._refresh_welcome()
             self._welcome.show()
         except RuntimeError:
             pass
@@ -5913,6 +5892,7 @@ class ChatPanel(QWidget):
         at all the list is emptied and nothing is selected.
         """
         self._load_agent_pref()
+        self._refresh_welcome()
         if not self._provider_manager:
             return
         self._model_refresh += 1
@@ -5956,6 +5936,7 @@ class ChatPanel(QWidget):
 
     def set_provider_manager(self, pm: ProviderManager) -> None:
         self._provider_manager = pm
+        self._refresh_welcome()
 
     def set_database(self, db: Database) -> None:
         self._db = db
@@ -6370,6 +6351,7 @@ class ChatPanel(QWidget):
         """Scan project for files and feed to @mention popup (non-blocking)."""
         project_root = self._get_project_root()
         self._update_file_count()
+        self._refresh_welcome()
         if project_root == self._files_root:
             return
         self._files_root = project_root
