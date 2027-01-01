@@ -8372,6 +8372,7 @@ async def test_publish_local_commit_after_reopening(qtbot, project, monkeypatch,
 @pytest.mark.asyncio
 async def test_fork_publishes_only_to_origin_and_requests_upstream(qtbot, project, monkeypatch):
     from dataclasses import replace
+    from polyglot_ai.core import async_utils
     from polyglot_ai.ui.panels import chat_loop_ship as ui
 
     panel, state, seen = await _ready_to_ship(qtbot, project, monkeypatch, remote=True)
@@ -8412,8 +8413,25 @@ async def test_fork_publishes_only_to_origin_and_requests_upstream(qtbot, projec
     monkeypatch.setattr(ui.publication, "verify_fork", lambda *_: ui.publication.Fork("me", 1, 2))
     ui.set_project_mode(panel, ui.ship.FORK)
     await ui.show_card(panel, state)
+
+    # This route launches two tasks and many real Git processes. Await both
+    # so a slow Windows checkout cannot exhaust the short UI polling budget.
+    tasks = {}
+    schedule = async_utils.safe_task
+
+    def track(*args, **kwargs):
+        task = schedule(*args, **kwargs)
+        if task.get_name() in {"publication_preflight", "review_loop_ship"}:
+            tasks[task.get_name()] = task
+        return task
+
+    monkeypatch.setattr(async_utils, "safe_task", track)
     _buttons(panel)["New branch and PR"].click()
-    await _until(lambda: not panel._shipping)
+    async with asyncio.timeout(45):
+        await tasks["publication_preflight"]
+        assert "review_loop_ship" in tasks, _texts(panel)[-2:]
+        await tasks["review_loop_ship"]
+    assert not panel._shipping and not panel._workflow_running
     assert state.shipped.get("pushed") and state.shipped["pr"].endswith("/7")
     assert state.shipped["review_base"] == initial and state.shipped["earlier_commits"] == 0
     branch = state.shipped["branch"]

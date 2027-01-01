@@ -2851,7 +2851,13 @@ def test_native_bun_build_cannot_settle_package_build_after_resume(args):
 # message for a failing script and exits zero. --scr, --script and
 # --script-s abbreviate it. An empty value or a real shell runs the script.
 _FAKE_SHELLS = ["/bin/true", "./sh", "tools/bash", "node", "/usr/bin/env"]
-_REAL_SHELLS = ["bash", "sh", "/bin/bash", "/usr/bin/zsh", "C:\\Program Files\\Git\\bin\\bash.exe"]
+_REAL_SHELLS = ["bash", "sh", r"C:\Program Files\Git\bin\bash.exe", r"C:\Windows\System32\cmd.exe"]
+# A slash-rooted path without a drive is not an absolute shell path on
+# Windows. Exercise those paths as unverified there, including quiet exits.
+if os.name == "nt":
+    _FAKE_SHELLS.extend(["/bin/bash", "/usr/bin/zsh"])
+else:
+    _REAL_SHELLS.extend(["/bin/bash", "/usr/bin/zsh"])
 _TEST_LAUNCHED = "\n> demo@1.0.0 test\n> node test.js\n"
 
 
@@ -3783,8 +3789,12 @@ def _two_apps(root, pattern, *, shadow=True):
 @pytest.mark.parametrize("selector", ["apps//", "apps", "./apps/", "apps/", "./apps//"])
 def test_a_folder_selector_reaches_every_package_below_it(tmp_path, pattern, selector):
     _two_apps(tmp_path, pattern)
+    # The fixture shadows sh. Select it explicitly even on hosts where
+    # npm's default shell would never look for this executable.
+    (tmp_path / ".npmrc").write_text("script-shell=sh\n")
     command = f"npm -w {selector} test"
-    assert checks.npm_config(command, tmp_path).multiple_packages
+    config = checks.npm_config(command, tmp_path)
+    assert config.multiple_packages and config.unproven_shell
     step = _prose_step("Add feature")
     # One package's summary cannot vouch for the other.
     record = _observe(step, command, ToolContent(_JEST), root=tmp_path)
@@ -3821,6 +3831,26 @@ def test_workspace_declarations_that_cannot_be_listed_may_hide_packages(tmp_path
     assert not checks.npm_config("npm -w nothing test", tmp_path).multiple_packages
     # No selection, no workspace question.
     assert not checks.npm_config("npm test", tmp_path).multiple_packages
+
+
+def test_unreadable_workspace_blocks_aggregate_results_even_with_an_absolute_shell(tmp_path):
+    _two_apps(tmp_path, "apps/*", shadow=False)
+    (tmp_path / ".npmrc").write_text("script-shell=C:/Windows/System32/cmd.exe\n")
+    manifest = tmp_path / "package.json"
+    original = manifest.read_text()
+    command = "npm -w apps test"
+    step = _prose_step("Run tests")
+    manifest.write_text('{"workspaces":')
+    config = checks.npm_config(command, tmp_path)
+    assert config.multiple_packages and config.unproven_shell
+    attempt = _observe(step, command, ToolContent(_JEST), root=tmp_path)
+    assert attempt["summary_missing"] and not attempt["passed"]
+    assert plan_verification.outstanding(step)
+    manifest.write_text(original)
+    config = checks.npm_config(command, tmp_path)
+    assert config.multiple_packages and not config.unproven_shell
+    retry = _observe(step, command, ToolContent(_JEST), root=tmp_path, call_id="retry")
+    assert retry["passed"] and not plan_verification.outstanding(step)
 
 
 def test_brace_lists_are_spelled_out_and_bounded():

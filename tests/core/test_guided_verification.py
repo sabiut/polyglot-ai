@@ -277,6 +277,34 @@ def test_ambiguous_or_shared_compose_is_config_only(tmp_path, extra):
     assert not any(c.cleanup for c in checks)
 
 
+@pytest.fixture
+def simulated_docker(monkeypatch):
+    """The simulated Compose runner needs a matching discovery result on every OS."""
+    which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, *a, **kw: "docker" if name == "docker" else which(name, *a, **kw),
+    )
+
+
+async def test_missing_docker_disables_compose_and_does_not_dispatch(tmp_path, monkeypatch):
+    sha = commit(tmp_path, compose())
+    which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *a, **kw: None if name == "docker" else which(name, *a, **kw)
+    )
+    checks = [s for s in g.discover(tmp_path).checks if s.command.startswith("docker compose")]
+    assert len(checks) == 2 and all("docker" in s.problem for s in checks)
+    monkeypatch.setattr(
+        published, "run_in_copy", lambda *a, **kw: pytest.fail("Docker unavailable")
+    )
+    events, record = await execute(tmp_path, sha, checks)
+    assert [status for _, status, _ in events] == ["skipped", "skipped"]
+    assert record == {"commit": sha}
+
+
+@pytest.mark.usefixtures("simulated_docker")
 @pytest.mark.parametrize("outcome", ["passed", "failed", "cancel"])
 async def test_isolated_compose_and_cleanup_on_all_paths(tmp_path, monkeypatch, outcome):
     sha = commit(tmp_path, compose())
@@ -377,6 +405,7 @@ def test_compose_uses_only_recognized_template_and_never_replays_an_exec(tmp_pat
     assert "--env-file" not in plan.checks[0].command and "private_value" not in repr(plan)
 
 
+@pytest.mark.usefixtures("simulated_docker")
 async def test_compose_cleanup_precedes_host_setup_and_reports_a_failure(tmp_path, monkeypatch):
     sha = commit(tmp_path, compose())
     checks = [
@@ -579,6 +608,7 @@ async def test_compose_retry_requires_test_execution(tmp_path, monkeypatch, test
     assert bool(published.outstanding(record)) == (expected != "passed")
 
 
+@pytest.mark.usefixtures("simulated_docker")
 async def test_runner_enforces_phases_and_setup_even_for_unordered_input(tmp_path, monkeypatch):
     sha = commit(tmp_path, compose())
     config, test = [s for s in g.discover(tmp_path).checks if s.command.startswith("docker ")]
@@ -681,15 +711,14 @@ def test_unittest_skips_use_executed_count_across_consumers(count, expected, cli
         assert facts.confirms_compose_test(tool, result) == bool(expected)
 
 
-@pytest.mark.parametrize(
-    "manifest",
-    [
-        '{"workspaces": ["apps/*"],',
-        json.dumps({"workspaces": ["apps/*"], "description": "x" * 524288}),
-        "[]",
-    ],
-)
-def test_unreadable_owner_is_not_an_independent_npm_project(tmp_path, manifest):
+@pytest.mark.parametrize("case", ["malformed", "oversized", "non-object"])
+def test_unreadable_owner_is_not_an_independent_npm_project(tmp_path, case):
+    # pytest exports the test ID in PYTEST_CURRENT_TEST. Keep the large
+    # payload out of collection and the Windows process environment.
+    if case == "oversized":
+        manifest = json.dumps({"workspaces": ["apps/*"], "description": "x" * 524288})
+    else:
+        manifest = '{"workspaces": ["apps/*"],' if case == "malformed" else "[]"
     child = '{"scripts":{"test":"jest"}}'
     files(
         tmp_path,

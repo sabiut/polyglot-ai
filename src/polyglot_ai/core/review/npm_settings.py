@@ -661,10 +661,12 @@ def _workspace_launch(shell, project, package, values):
                 packages.add(path)
                 found.update(matches)
     except (OSError, RuntimeError, ValueError, TypeError):
-        # Declared workspaces that cannot be listed (a brace pattern, too many
-        # folders) may put any number of packages behind one selector.
-        # So may a manifest too large to read or with too many declarations.
-        return trusted and not check_bins, possibly_many or bool(packages) or declared
+        # An unreadable declaration can hide additional script targets. Even
+        # a trusted absolute shell cannot prove which of them actually ran.
+        # A missing manifest is different: there is no workspace to select.
+        if declared or packages:
+            return False, True
+        return trusted and not check_bins, possibly_many
     if include_root:
         packages.add(project)
     if check_bins:
