@@ -29,6 +29,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.68" date="2027-01-01">
+      <description>
+        <p>Guided commit verification can now prepare a test
+        environment. Missing tools and settings are listed before
+        anything runs, and settings you choose to supply are used only
+        for that check and are not saved into the project.</p>
+        <p>When a check is blocked, retrying runs only the checks you
+        confirm, against the same commit as before.</p>
+        <p>An empty chat now offers starting points suited to the open
+        project.</p>
+      </description>
+    </release>
     <release version="0.18.67" date="2027-01-01">
       <description>
         <p>Guided commit verification: after committing or pushing,
