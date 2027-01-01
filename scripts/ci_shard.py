@@ -1,6 +1,6 @@
-"""Print the test files for one part of a split test run.
+"""List or run the test files for one part of a split test run.
 
-    python scripts/ci_shard.py INDEX TOTAL
+    python scripts/ci_shard.py INDEX TOTAL [--run]
 
 The suite takes longer than one job's time limit on the slower hosted
 runners, so CI runs it in parts. Every test file lands in exactly one
@@ -11,6 +11,7 @@ depends only on the files themselves.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -36,12 +37,22 @@ def shards(total: int, root: Path = ROOT) -> list[list[str]]:
 def main(argv: list[str]) -> int:
     try:
         index, total = int(argv[1]), int(argv[2])
-        if not 1 <= index <= total:
+        if not 1 <= index <= total or argv[3:] not in ([], ["--run"]):
             raise ValueError
     except (IndexError, ValueError):
-        print("usage: ci_shard.py INDEX TOTAL  (1 <= INDEX <= TOTAL)", file=sys.stderr)
+        print("usage: ci_shard.py INDEX TOTAL [--run]  (1 <= INDEX <= TOTAL)", file=sys.stderr)
         return 2
-    print("\n".join(shards(total)[index - 1]))
+    files = shards(total)[index - 1]
+    if argv[3:]:
+        if not files:
+            print("Empty test shard", file=sys.stderr)
+            return 2
+        # Keep paths as arguments. Bash word splitting retains Windows CRs
+        # and breaks paths containing spaces.
+        return subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *files], cwd=ROOT
+        ).returncode
+    print("\n".join(files))
     return 0
 
 

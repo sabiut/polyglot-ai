@@ -21,7 +21,7 @@ from polyglot_ai.core.review.loop import (
     patch_status,
     valid_manifest,
 )
-from polyglot_ai.core.review import published
+from polyglot_ai.core.review import guided_verification as guided, published
 
 from . import chat_loop_ship as shipping
 from .chat_review_loop import _add_actions
@@ -248,7 +248,11 @@ class Card(QWidget):
                     and getattr(self, "project", None)
                 ):
                     self.recoverable = await db.orphan_checks(
-                        self.url, self.head, self.panel._context_key(self.project), status
+                        self.url,
+                        self.head,
+                        self.panel._context_key(self.project),
+                        status,
+                        include_setup=True,
                     )
             except Exception:
                 self.publication_problem = (
@@ -263,20 +267,36 @@ class Card(QWidget):
             or self.snapshot.head != self.head
         ):
             return
-        dialog = ReviewInput(
+        from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification
+
+        project, head, snapshot = Path(self.project), self.head, self.snapshot
+        pending = set(self.recoverable)
+        dialog = GuidedVerification(
             self,
-            "Retry verification · " + self.head[:12],
-            "Enter the original trusted command for this commit. Only a matching command can run. "
-            "The temporary copy runs with your account and network access and can affect external services. "
-            "Do not enter secrets. Timeout 120 seconds.",
-            "Run command",
-            "Original verification command",
+            project,
+            head,
+            {"failed_commands": " ".join(pending)},
+            recovery=True,
+            retry_plan=self.recoverable if isinstance(self.recoverable, dict) else None,
         )
+
+        def ready():
+            return (
+                not sip.isdeleted(self)
+                and self.current()
+                and self.snapshot is snapshot
+                and self.head == head
+                and Path(self.project) == project
+            )
+
+        def submit():
+            if ready():
+                safe_task(self.retry_orphan(dialog.selection), name="retry_orphan_check")
+
         dialog.finished.connect(dialog.deleteLater)
-        dialog.textValueSelected.connect(
-            lambda text: safe_task(self.retry_orphan(text), name="retry_orphan_check")
-        )
+        dialog.accepted.connect(submit)
         dialog.open()
+        safe_task(dialog.prepare(ready), name="suggest_outstanding_checks")
 
     async def retry_orphan(self, command):
         panel = self.panel
@@ -294,7 +314,7 @@ class Card(QWidget):
             return
         db = panel._db
         project = panel._context_key(self.project)
-        key = published.command_key(command)
+        steps = (guided.Check.manual(command),) if isinstance(command, str) else command
         self.busy = panel._workflow_running = panel._shipping = True
         self.controls()
 
@@ -306,25 +326,76 @@ class Card(QWidget):
             )
 
         try:
-            rows = await db.orphan_checks(self.url, self.head, project, snapshot)
+            rows = await db.orphan_checks(
+                self.url, self.head, project, snapshot, include_setup=True
+            )
             if not current():
                 return
-            if key not in rows:
+            steps = guided.execution_plan(steps)
+            if not steps or guided.matching_steps(steps, rows) != steps:
                 panel._add_system_message(
                     "No matching outstanding command for this project and commit. Nothing ran."
                 )
                 return
-            outcome = await published.clean_check(Path(self.project), self.head, command, current)
-            if not current():
-                return
-            if outcome == "passed":
-                await db.resolve_orphan_check(self.url, self.head, project, key, snapshot)
-                getattr(panel, "_publication_problems", {}).pop(
-                    published.request_key(self.url, self.head), None
+            outstanding = {published.command_key(step.key) for step in steps} & set(rows)
+
+            async def record(command, outcome):
+                key = published.command_key(command)
+                if current() and outcome and key in outstanding:
+                    outcome = await db.resolve_orphan_check(
+                        self.url,
+                        self.head,
+                        project,
+                        key,
+                        snapshot,
+                        outcome=outcome,
+                        prerequisites=rows[key],
+                    )
+                    if outcome != "passed":
+                        return outcome
+                    outstanding.remove(key)
+                    getattr(panel, "_publication_problems", {}).pop(
+                        published.request_key(self.url, self.head), None
+                    )
+                return outcome
+
+            if len(steps) == 1 and steps[0].custom:
+                outcome = await published.clean_check(
+                    Path(self.project), self.head, steps[0].command, current
                 )
-                panel._add_system_message("Retry passed. Refreshing publication readiness.")
+                outcome = await record(steps[0].key, outcome)
+                if current() and getattr(outcome, "failed_goals", ()):
+                    panel._add_system_message(guided.guidance(steps[0], outcome))
             else:
-                panel._add_system_message("Retry did not pass. Verification remains outstanding.")
+                from polyglot_ai.ui.dialogs.commit_verification import VerificationProgress
+
+                progress = VerificationProgress(self, self.head, steps)
+                progress.open()
+                try:
+                    await guided.run(
+                        Path(self.project),
+                        self.head,
+                        steps,
+                        current,
+                        progress.update_step,
+                        record,
+                        lambda: progress.stopping,
+                    )
+                finally:
+                    if not sip.isdeleted(progress):
+                        progress.finish_checks()
+            if current():
+                if outstanding:
+                    message = "Retry did not pass. Verification remains outstanding."
+                else:
+                    pending = await db.orphan_checks(self.url, self.head, project, snapshot)
+                    if not current():
+                        return
+                    if pending:
+                        message = "Selected checks passed. Reopen verification to retry the remaining checks with their saved setup."
+                    else:
+                        message = "Retry passed. Refreshing publication readiness."
+                panel._add_system_message(message)
         except published.NotRun as error:
             if self.current():
                 panel._add_system_message(f"Nothing ran. {error}")

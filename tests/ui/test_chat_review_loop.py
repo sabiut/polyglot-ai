@@ -13606,3 +13606,539 @@ async def test_routing_real_pytest_integration(qtbot, project, monkeypatch, tmp_
     assert [(c["passed"], c["exit"]) for c in state.checks] == [(passes, 0 if passes else 1)]
     assert LoopState.from_json(state.to_json()).checks_ok() == passes
     assert before == _git(project, "status", "--porcelain")
+
+
+def test_guided_verification_presets_dependencies_and_custom_commands(qtbot, project):
+    from polyglot_ai.core.review import guided_verification as g, published
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification
+
+    dialog = GuidedVerification(
+        None, project, "a" * 40, {"failed_commands": published.command_key("npm test")}
+    )
+    qtbot.addWidget(dialog)
+    dialog.open()
+    steps = (
+        g.Check("Validate", "go mod verify", level=g.Level.QUICK),
+        g.Check("Install", "npm ci", setup=True),
+        g.Check("Test", "npm test", needs=("npm ci",)),
+        g.Check("Build", "npm run build", level=g.Level.FULL, needs=("npm ci",)),
+        g.Check("Browser", "npm run test:e2e", level=g.Level.FULL, problem="Missing tool"),
+    )
+    dialog.populate(g.Plan(("Node.js",), steps, ()))
+    assert dialog.selection == steps[:3] and dialog.action.isEnabled()
+    assert "Retry needed" in dialog.items[2][1].text()
+    dialog.level.setCurrentIndex(g.Level.QUICK)
+    assert dialog.selection == steps[:1]
+    dialog.level.setCurrentIndex(g.Level.FULL)
+    assert dialog.selection == steps[:4]
+    dialog.items[1][1].click()
+    assert dialog.selection == steps[:1]
+    dialog.items[2][1].click()
+    assert dialog.selection == steps[:3]
+    dialog.setTextValue("npm ci && npm test")
+    assert not dialog.action.isEnabled() and not dialog.add.isEnabled()
+    dialog.setTextValue("python check.py")
+    dialog.add.click()
+    assert dialog.selection[-1].command == "python check.py" and not dialog.textValue()
+    assert not dialog.items[4][1].isEnabled()
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+async def test_guided_verification_end_to_end_runs_real_tests_on_commit(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.core.review import published
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification, VerificationProgress
+
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    test = project / "test_committed.py"
+    test.write_text("def test_committed(): assert True\n")
+    _git(project, "add", ".")
+    _git(project, "commit", "-qm", "add tests")
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    test.write_text("def test_committed(): assert False\n")
+    _buttons(panel)["Verify local commit…"].click()
+    dialog = panel.findChild(GuidedVerification)
+    await _until(lambda: len(dialog.selection) == 2)
+    assert "install_sha" not in state.shipped
+    assert any("pytest" in s.command for s in dialog.selection)
+    dialog.action.click()
+    await _until(lambda: "install_sha" in state.shipped and not panel._shipping, timeout=20)
+    progress = panel.findChild(VerificationProgress)
+    assert progress.done_running and progress.results == ["passed", "passed"]
+    assert len(published.commands(state.shipped, "passed")) == 2
+    assert not published.outstanding(state.shipped)
+    assert "assert False" in test.read_text()
+    progress.reject()
+
+
+@pytest.mark.asyncio
+async def test_guided_verification_cancel_before_detection_does_not_execute(
+    qtbot, project, monkeypatch
+):
+    from polyglot_ai.core.review import guided_verification as g
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification
+
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    finished = asyncio.Event()
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(0.03)
+        finished.set()
+        return g.Plan(("Python",), (g.Check("Test", "pytest"),), ())
+
+    monkeypatch.setattr(g, "suggest", slow)
+    _buttons(panel)["Verify local commit…"].click()
+    dialog = panel.findChild(GuidedVerification)
+    dialog.reject()
+    await asyncio.wait_for(finished.wait(), 3)
+    assert "install_sha" not in state.shipped and not panel._shipping
+
+
+@pytest.mark.asyncio
+async def test_guided_verification_orphan_nested_check_requires_exact_setup_and_folder(
+    db, qtbot, monkeypatch, project
+):
+    from types import SimpleNamespace as NS
+    from PyQt6.QtWidgets import QWidget
+    from polyglot_ai.core.review import guided_verification as g, published
+    from polyglot_ai.core.review.loop import LoopConfig
+    from polyglot_ai.ui.panels.chat_merge import Card
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification, VerificationProgress
+
+    for folder in ("web", "mobile"):
+        (project / folder).mkdir()
+        (project / folder / "package.json").write_text(
+            '{"scripts":{"test":"jest","build":"vite build"}}'
+        )
+        (project / folder / "package-lock.json").write_text("{}")
+    _git(project, "add", ".")
+    _git(project, "commit", "-qm", "two packages")
+    head = _git(project, "rev-parse", "HEAD").strip()
+    url = "https://github.com/acme/app/pull/9"
+    state = LoopState(LoopConfig(), "task", project_key="project")
+    state.shipped = dict(
+        pr=url,
+        commit=head,
+        snapshot_sha=head,
+        setup_check="checked",
+        setup_scan=published.SETUP_SCAN,
+    )
+    target = g.Check("Test", "npm run test", "web")
+    published.record_check(state.shipped, head, target.key, "failed")
+    conv = await db.create_conversation("old", "m")
+    await db.set_review_loop(conv, state.to_json())
+    await db.delete_conversation(conv)
+    calls = []
+
+    async def run(folder, command, **kwargs):
+        calls.append((folder.name, command))
+        return "passed"
+
+    monkeypatch.setattr(published, "run_in_copy", run)
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda program, *args, **kw: (
+            "npm" if program == "npm" else real_which(program, *args, **kw)
+        ),
+    )
+    card = QWidget()
+    qtbot.addWidget(card)
+    card.panel = NS(
+        _db=db,
+        _context_key=lambda root: "project",
+        _shipping=False,
+        _workflow_running=False,
+        _streaming=False,
+        _add_system_message=lambda msg: None,
+    )
+    card.project, card.url, card.head = project, url, head
+    card.snapshot = NS(head=head)
+    card.current = lambda: True
+    card.busy = False
+    card.controls = card.reload = lambda: None
+    card.retry_orphan = lambda steps: Card.retry_orphan(card, steps)
+    card.recoverable = await db.orphan_checks(url, head, "project")
+    await card.retry_orphan((g.Check("Test", "npm run test", "mobile"),))
+    assert not calls
+    Card.retry_check(card)
+    dialog = card.findChild(GuidedVerification)
+    await _until(lambda: len(dialog.items) > 0)
+    assert [(s.directory, s.command) for s in dialog.selection] == [
+        ("web", "npm ci"),
+        ("web", "npm run test"),
+    ]
+    dialog.action.click()
+    await _until(lambda: len(calls) == 2 and not card.busy)
+    assert calls == [("web", "npm ci"), ("web", "npm run test")]
+    assert not await db.orphan_checks(url, head, "project")
+    card.findChild(VerificationProgress).reject()
+
+
+def test_guided_verification_custom_typed_during_discovery_runs_last(qtbot, project):
+    from polyglot_ai.core.review import guided_verification as g
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification
+
+    dialog = GuidedVerification(None, project, "a" * 40, {})
+    qtbot.addWidget(dialog)
+    dialog.open()
+    dialog.setTextValue("python setup.py")
+    dialog.add.click()
+    assert not dialog.add.isEnabled() and not dialog.items
+    assert dialog.textValue() == "python setup.py"
+    host = g.Check("Setup", "npm ci", setup=True)
+    config = g.Check("Compose", "docker compose config --quiet")
+    dialog.populate(g.Plan(("npm", "Docker Compose"), (host, config), ()))
+    assert dialog.add.isEnabled()
+    dialog.add.click()
+    for _, box in dialog.items:
+        box.setChecked(True)
+    assert dialog.selection == (config, host, g.Check.manual("python setup.py"))
+    assert [s for s, _ in dialog.items] == list(dialog.selection)
+    dialog.reject()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "generated,command",
+    [
+        (True, "npm test"),
+        (True, "npm run test:ci"),
+        (False, "npm run test:ci"),
+        (False, "node scripts/check.js"),
+        (True, "env CI=true npm test"),
+        (False, "env CI=true node check.js"),
+        (True, "node_modules/.bin/vitest run"),
+        (True, "npx --no-install playwright test"),
+    ],
+)
+async def test_guided_verification_deleted_chat_recovers_custom_with_its_install(
+    db, qtbot, monkeypatch, project, generated, command
+):
+    from types import SimpleNamespace as NS
+    from PyQt6.QtWidgets import QWidget
+    from polyglot_ai.core.review import guided_verification as g, published
+    from polyglot_ai.ui.panels.chat_merge import Card
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification, VerificationProgress
+
+    scripts = {"test:ci": "jest --ci"}
+    if generated:
+        scripts["test"] = "jest"
+    (project / "package.json").write_text(json.dumps({"scripts": scripts}))
+    (project / "package-lock.json").write_text("{}")
+    _git(project, "add", ".")
+    _git(project, "commit", "-qm", "package")
+    panel, state, _ = await _ready_to_ship(qtbot, project, monkeypatch)
+    _buttons(panel)["Commit"].click()
+    await _until(lambda: not panel._shipping and "Verify local commit…" in _buttons(panel))
+    head = state.shipped["commit"]
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, *a, **kw: "npm" if name == "npm" else real_which(name, *a, **kw),
+    )
+    seen = []
+
+    async def run(folder, cmd, **kw):
+        seen.append((folder, cmd))
+        return "failed" if len(seen) == 2 else "passed"
+
+    monkeypatch.setattr(published, "run_in_copy", run)
+    _buttons(panel)["Verify local commit…"].click()
+    original = panel.findChild(GuidedVerification)
+    await _until(lambda: original.loaded)
+    original.clear_checks()
+    if generated:
+        next(box for s, box in original.items if s.command == "npm ci").click()
+    else:
+        original.setTextValue("npm ci")
+        original.add.click()
+    if command == "npm test":
+        next(box for s, box in original.items if s.command == command).click()
+    else:
+        original.setTextValue(command)
+    original.action.click()
+    await _until(lambda: len(seen) == 2 and not panel._shipping)
+    panel.findChild(VerificationProgress).reject()
+    key = published.command_key(command)
+    links = {key: [published.command_key("npm ci")]}
+    assert published.retry_plan(state.shipped) == links
+    assert "test:ci" not in json.dumps(state.shipped) and "npm ci" not in json.dumps(state.shipped)
+    # Retyping an automatic check and adding setup afterwards cannot clear it.
+    retry = GuidedVerification(None, project, head, state.shipped)
+    qtbot.addWidget(retry)
+    retry.populate(g.discover(project))
+    retry.clear_checks()
+    retry.setTextValue(command)
+    assert not retry.action.isEnabled()
+    retry.add.click()
+    retry.setTextValue("npm ci")
+    assert not retry.action.isEnabled()
+    retry.reject()
+    state.project_key = "same-project"
+    url = "https://github.com/example/app/pull/125"
+    state.shipped["pr"] = url
+    conv = await db.create_conversation("old", "m")
+    await db.set_review_loop(conv, LoopState.from_json(state.to_json()).to_json())
+    await db.delete_conversation(conv)
+    card = QWidget()
+    qtbot.addWidget(card)
+    card.panel = NS(
+        _db=db,
+        _context_key=lambda path: "same-project",
+        _shipping=False,
+        _workflow_running=False,
+        _streaming=False,
+        _add_system_message=lambda msg: None,
+    )
+    card.project, card.head, card.url = project, head, url
+    card.snapshot = NS(head=head)
+    card.busy = False
+    card.current = lambda: True
+    card.controls = card.reload = lambda: None
+    card.retry_orphan = lambda steps: Card.retry_orphan(card, steps)
+    card.recoverable = await db.orphan_checks(url, head, "same-project", include_setup=True)
+    assert card.recoverable == links
+    assert not await db.orphan_checks(url, head, "different-project", include_setup=True)
+    await card.retry_orphan(command)
+    await card.retry_orphan((g.Check.manual(command), g.Check.manual("npm ci")))
+    await card.retry_orphan((g.Check.manual("npm install"), g.Check.manual(command)))
+    assert len(seen) == 2
+    Card.retry_check(card)
+    dialog = card.findChild(GuidedVerification)
+    await _until(lambda: dialog.loaded)
+    if command == "npm test":
+        assert [s.command for s in dialog.selection] == ["npm ci", "npm test"]
+        assert dialog.action.isEnabled()
+        dialog.items[1][1].click()
+    assert [s.command for s in dialog.selection] == ["npm ci"]
+    assert not dialog.action.isEnabled()
+    dialog.setTextValue("npm run deploy")
+    assert not dialog.action.isEnabled()
+    dialog.setTextValue(command)
+    assert dialog.action.isEnabled()
+    dialog.items[0][1].click()
+    assert not dialog.action.isEnabled()
+    dialog.items[0][1].click()
+    dialog.action.click()
+    await _until(lambda: len(seen) == 4 and not card.busy)
+    assert [c for _, c in seen] == ["npm ci", command] * 2
+    assert seen[0][0] != seen[2][0] == seen[3][0]
+    assert not await db.publication_problem(url, head)
+    card.findChild(VerificationProgress).reject()
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        ("npm install", "npm ci"),
+        ("npm ci", "npm install"),
+        ("env CI=true npm ci",),
+        ("env CI=true npm install", "npm ci"),
+    ],
+)
+async def test_guided_verification_restores_saved_install_order(qtbot, project, monkeypatch, setup):
+    from polyglot_ai.core.review import guided_verification as g, published
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification
+
+    (project / "package.json").write_text('{"scripts":{"test:ci":"node check.js"}}')
+    _git(project, "add", ".")
+    _git(project, "commit", "-qm", "custom scripts")
+    head = _git(project, "rev-parse", "HEAD").strip()
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, *a, **kw: "npm" if name == "npm" else real_which(name, *a, **kw),
+    )
+    cmd = "env CI=true npm run test:ci"
+    steps = g.execution_plan([g.Check.manual(x) for x in (*setup, cmd)])
+    assert g.setup_links(steps)[cmd] == setup
+    record = {"commit": head}
+    published.record_check(record, head, cmd, "failed", prerequisites=setup)
+    assert "CI=true" not in json.dumps(record)
+    pending = published.retry_plan(record)
+    dialog = GuidedVerification(None, project, head, record, recovery=True)
+    qtbot.addWidget(dialog)
+    dialog.populate(await g.suggest(project, head, recovery=pending))
+    if setup[0].startswith("env"):
+        dialog.setTextValue("env CI=false npm ci")
+        assert not dialog.add.isEnabled()
+        dialog.setTextValue(setup[0])
+        assert dialog.add.isEnabled()
+        dialog.add.click()
+    assert not dialog.action.isEnabled()
+    dialog.setTextValue(cmd)
+    assert dialog.action.isEnabled()
+    assert tuple(s.command for s in dialog.selection) == (*setup, cmd)
+    assert g.matching_steps(dialog.selection, pending) == dialog.selection
+    if len(setup) > 1:
+        reversed_steps = g.execution_plan([g.Check.manual(x) for x in (*reversed(setup), cmd)])
+        assert not g.matching_steps(reversed_steps, pending)
+    dialog.reject()
+
+
+async def test_guided_verification_orphan_preserves_partial_smoke_failure(
+    db, monkeypatch, tmp_path
+):
+    from types import SimpleNamespace as NS
+    from polyglot_ai.ui.panels.chat_merge import Card, published
+    from polyglot_ai.core.review.loop import LoopState, LoopConfig
+    from polyglot_ai.core.sandbox import Sandbox
+
+    url = "https://github.com/acme/app/pull/44"
+    head = "c" * 40
+    command = "docker compose run --rm api python scripts/smoke_test.py --persistence"
+    state = LoopState(LoopConfig(), "task", project_key="project")
+    state.shipped = dict(
+        pr=url,
+        commit=head,
+        snapshot_sha=head,
+        setup_check="checked",
+        setup_scan=published.SETUP_SCAN,
+    )
+    replies = iter(
+        [
+            ("FAIL persistence", 1),
+            ("PASS functional", 0),
+            ("FAIL browser", 0),
+            ("PASS persistence\nPASS functional", 0),
+            ("PASS functional\nPASS browser\nPASS persistence", 0),
+        ]
+    )
+
+    async def run(*a, **kw):
+        return next(replies)
+
+    monkeypatch.setattr(Sandbox, "exec_command", run)
+    monkeypatch.setattr(published, "_program_problem", lambda *a: "")
+
+    async def check(root, sha, cmd, current):
+        return await published.run_in_copy(root, cmd)
+
+    monkeypatch.setattr(published, "clean_check", check)
+    first = await published.run_in_copy(tmp_path, command)
+    published.record_check(state.shipped, head, command, first)
+    conv = await db.create_conversation("Original", "m")
+    await db.set_review_loop(conv, state.to_json())
+    await db.delete_conversation(conv)
+    messages = []
+    panel = NS(
+        _db=db,
+        _context_key=lambda root: "project",
+        _shipping=False,
+        _workflow_running=False,
+        _streaming=False,
+        _add_system_message=messages.append,
+    )
+    card = NS(
+        panel=panel,
+        project=tmp_path,
+        url=url,
+        head=head,
+        snapshot=NS(head=head),
+        busy=False,
+        current=lambda: True,
+        controls=lambda: None,
+        reload=lambda: None,
+    )
+    for goal in ["persistence", "browser", "browser"]:
+        messages.clear()
+        await Card.retry_orphan(card, command)
+        assert await db.publication_problem(url, head)
+        assert any(goal in m for m in messages)
+        assert not any("Retry passed" in m for m in messages)
+    await Card.retry_orphan(card, command)
+    assert not await db.publication_problem(url, head)
+    assert "Retry passed" in messages[-1]
+
+
+async def test_guided_verification_retry_separates_saved_setups(db, qtbot, project, monkeypatch):
+    from types import SimpleNamespace as NS
+    from PyQt6.QtWidgets import QWidget
+    from polyglot_ai.ui.panels.chat_merge import Card, published
+    from polyglot_ai.core.review import guided_verification as g
+    from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification
+
+    (project / "package.json").write_text('{"scripts":{"test:ci":"node check.js"}}')
+    _git(project, "add", ".")
+    _git(project, "commit", "-qm", "custom scripts")
+    head = _git(project, "rev-parse", "HEAD").strip()
+    url = "https://github.com/acme/app/pull/50"
+    cmd = "npm run test:ci"
+    orders = [("npm ci --offline", "npm install"), ("npm install", "npm ci --offline")]
+    for order in orders:
+        record = dict(
+            pr=url,
+            commit=head,
+            snapshot_sha=head,
+            setup_check="checked",
+            setup_scan=published.SETUP_SCAN,
+        )
+        published.record_check(record, head, cmd, "failed", prerequisites=order)
+        origin = await db.create_conversation("original", "model")
+        await db.set_review_loop(origin, json.dumps({"project_key": "project", "shipped": record}))
+        await db.delete_conversation(origin)
+    calls, messages = [], []
+
+    async def run(folder, command, **kwargs):
+        calls.append(command)
+        return "passed"
+
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, *a, **kw: "npm" if name == "npm" else real_which(name, *a, **kw),
+    )
+    monkeypatch.setattr(published, "run_in_copy", run)
+    card = QWidget()
+    qtbot.addWidget(card)
+    card.panel = NS(
+        _db=db,
+        _context_key=lambda path: "project",
+        _shipping=False,
+        _workflow_running=False,
+        _streaming=False,
+        _add_system_message=messages.append,
+    )
+    card.project, card.url, card.head = project, url, head
+    card.snapshot = NS(head=head)
+    card.current = lambda: True
+    card.busy = False
+    card.controls = card.reload = lambda: None
+    for index, order in enumerate(orders):
+        plan = await db.orphan_checks(url, head, "project", include_setup=True)
+        dialog = GuidedVerification(
+            None,
+            project,
+            head,
+            {"failed_commands": published.command_key(cmd)},
+            recovery=True,
+            retry_plan=plan,
+        )
+        qtbot.addWidget(dialog)
+        dialog.populate(await g.suggest(project, head, recovery=plan))
+        dialog.setTextValue(cmd)
+        assert not dialog.action.isEnabled()
+        dialog.setTextValue("npm ci")
+        assert not dialog.add.isEnabled()
+        dialog.setTextValue("npm ci --offline")
+        assert dialog.add.isEnabled()
+        dialog.add.click()
+        dialog.setTextValue(cmd)
+        assert dialog.action.isEnabled()
+        assert [s.command for s in dialog.selection] == [*order, cmd]
+        await Card.retry_orphan(card, dialog.selection)
+        assert calls[-3:] == [*order, cmd]
+        assert bool(await db.publication_problem(url, head)) == (index == 0)
+        assert ("remaining checks" in messages[-1]) == (index == 0)
+        dialog.reject()

@@ -65,4 +65,24 @@ def test_the_workflow_runs_every_part_it_declares():
         totals = {total for _, total in rows}
         assert len(totals) == 1, os_name
         assert sorted(shard for shard, _ in rows) == list(range(1, totals.pop() + 1)), os_name
-    assert "scripts/ci_shard.py ${{ matrix.shard }} ${{ matrix.shards }}" in workflow
+    assert "scripts/ci_shard.py ${{ matrix.shard }} ${{ matrix.shards }} --run" in workflow
+    assert "pytest $files" not in workflow
+
+
+def test_run_passes_each_path_directly_and_propagates_pytest_exit(monkeypatch):
+    module = _module()
+    files = ["tests/core/test_agent_policy.py", "tests/with spaces/test_other.py"]
+    monkeypatch.setattr(module, "shards", lambda total: [files, ["tests/test_unused.py"], []])
+    calls = []
+
+    def run(args, *, cwd):
+        calls.append((args, cwd))
+        return subprocess.CompletedProcess(args, 1)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    assert module.main(["ci_shard.py", "1", "3", "--run"]) == 1
+    assert module.main(["ci_shard.py", "3", "3", "--run"]) == 2
+    assert module.main(["ci_shard.py", "1", "3", "--typo"]) == 2
+    assert calls == [
+        ([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *files], ROOT)
+    ]

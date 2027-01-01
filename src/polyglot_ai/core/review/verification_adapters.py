@@ -356,7 +356,9 @@ def _filtered_package(folder, root, selector):
             data = yaml.safe_load(workspace.read_text(encoding="utf-8-sig"))
             if not isinstance(data, dict):
                 return {}
-            patterns = npm_settings.workspace_patterns({"workspaces": data.get("packages", [])})
+            patterns = npm_settings.workspace_patterns(
+                {"workspaces": data.get("packages", [])}, manager="pnpm"
+            )
             break
         if project == root:
             project = folder
@@ -920,6 +922,55 @@ def _dotnet_rows(lines):
 
 
 _BUN_COUNT = re.compile(r"(\d{1,9}) (pass|skip|todo|fail)")
+
+
+def _playwright_summary(report):
+    if not isinstance(report, dict) or not isinstance(report.get("suites"), list):
+        return None
+    stats = report.get("stats")
+    if not isinstance(stats, dict) or not {"expected", "unexpected"}.intersection(stats):
+        return None
+    errors = report.get("errors", [])
+    if not isinstance(errors, list):
+        return Summary(Result.INCOMPLETE)
+    if errors:
+        return Summary(Result.FAILED)
+    counts = [stats.get(k) for k in ("expected", "flaky", "unexpected", "skipped")]
+    if any(type(n) is not int or not 0 <= n < 10**9 for n in counts):
+        return Summary(Result.INCOMPLETE)
+    expected, flaky, unexpected, skipped = counts
+    return _counts(expected + flaky, unexpected, skipped)
+
+
+def extract_playwright(text):
+    """Separate complete reporter objects from surrounding npm hooks and harness output."""
+    if '"stats"' not in text or '"suites"' not in text:
+        return None, text
+    decoder = json.JSONDecoder()
+    results, surrounding = [], []
+    cursor = kept = bad = 0
+    for match in re.finditer(r"(?m)^[ \t]*(\{)", text):
+        start = match.start(1)
+        if start < cursor:
+            continue
+        try:
+            report, cursor = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            # Bound work on malformed or deeply nested output.
+            bad += 1
+            if bad >= 8:
+                results.append(Summary(Result.INCOMPLETE))
+                break
+            continue
+        summary = _playwright_summary(report)
+        if summary is not None:
+            results.append(summary)
+            surrounding.append(text[kept:start])
+            kept = cursor
+    if not results:
+        return None, text
+    surrounding.append(text[kept:])
+    return _aggregate(results), "\n".join(surrounding)
 
 
 def _node_rows(lines):

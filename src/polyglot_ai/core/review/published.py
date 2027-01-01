@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 import hashlib
 import json
 import os
@@ -334,12 +334,88 @@ def command_key(command):
 OUTCOMES = ("passed", "failed", "blocked", "incomplete")
 
 
+class CheckOutcome(str):
+    """String-compatible execution result carrying only structured harness verdicts."""
+
+    def __new__(cls, status, failed_goals=(), passed_goals=()):
+        result = super().__new__(cls, status)
+        result.failed_goals = tuple(failed_goals)
+        result.passed_goals = tuple(passed_goals)
+        return result
+
+
+UNKNOWN_ASSERTION = "unreadable"
+UNREADABLE_EVIDENCE = "Saved assertion evidence is unreadable. Verify a new revision."
+
+
+def retry_goals(record):
+    """Read per-command obligations, scoped to the current revision."""
+    if record.get("install_sha") != record.get("commit"):
+        return {}
+    pending = outstanding(record)
+    try:
+        goals = json.loads(record.get("verification_goals", "{}"))
+    except (TypeError, ValueError, RecursionError):
+        goals = None
+    return saved_assertions(pending, goals)
+
+
+def saved_assertions(pending, goals):
+    """Never invent verdicts or display arbitrary text from damaged recovery data."""
+    known = ("functional", "browser", "runtime", "persistence")
+    if not isinstance(goals, dict):
+        return {key: [UNKNOWN_ASSERTION] for key in pending}
+    result = {}
+    for key in pending:
+        if key in goals:
+            items = goals[key]
+            if not isinstance(items, list) or not items or any(goal not in known for goal in items):
+                result[key] = [UNKNOWN_ASSERTION]
+            else:
+                result[key] = sorted(set(items))
+    return result
+
+
+def reconcile_outcome(outcome, required):
+    from .execution_checks import pending_goals
+
+    pending = pending_goals(
+        required,
+        outcome == "passed",
+        getattr(outcome, "failed_goals", ()),
+        getattr(outcome, "passed_goals", ()),
+    )
+    if pending and outcome == "passed":
+        outcome = "incomplete"
+    return CheckOutcome(outcome, pending)
+
+
 def commands(record, outcome):
     return set(str(record.get(outcome + "_commands") or "").split())
 
 
 def outstanding(record):
     return set().union(*(commands(record, status) for status in OUTCOMES[1:]))
+
+
+def retry_plan(record):
+    """Only unresolved fingerprints can authorize their saved setup links."""
+    try:
+        links = json.loads(record.get("setup_links", "{}"))
+    except (ValueError, TypeError, RecursionError):
+        links = {}
+    plan = {}
+    for key in outstanding(record):
+        group = links.get(key) if isinstance(links, dict) else None
+        plan[key] = (
+            group
+            if isinstance(group, list)
+            and all(
+                isinstance(entry, str) and re.fullmatch("[a-f0-9]{64}", entry) for entry in group
+            )
+            else []
+        )
+    return plan
 
 
 def legacy_failure(record):
@@ -352,13 +428,31 @@ def legacy_failure(record):
     )
 
 
-def record_check(record, sha, command, outcome, *, revalidate=False):
+def record_check(record, sha, command, outcome, *, revalidate=False, prerequisites=()):
     """Only a successful retry of the matching command resolves it."""
     if record.get("install_sha") == sha and legacy_failure(record):
         record["unidentified_failure"] = sha
+    key = command_key(command)
+    goals = retry_goals(record) if record.get("install_sha") == sha else {}
+    outcome = reconcile_outcome(outcome, goals.pop(key, ()))
+    if outcome.failed_goals:
+        goals[key] = outcome.failed_goals
+    if goals:
+        record["verification_goals"] = json.dumps(goals, sort_keys=True)
+    else:
+        record.pop("verification_goals", None)
     if revalidate and outcome == "passed" and record.get("unidentified_failure") == sha:
         record.pop("unidentified_failure")
-    key = command_key(command)
+    links = retry_plan(record) if record.get("install_sha") == sha else {}
+    if outcome == "passed":
+        links.pop(key, None)
+    elif prerequisites:
+        links[key] = [command_key(item) for item in prerequisites]
+    links = {k: v for k, v in links.items() if v}
+    if links:
+        record["setup_links"] = json.dumps(links, sort_keys=True)
+    else:
+        record.pop("setup_links", None)
     if outcome not in OUTCOMES:
         outcome = "incomplete"
     for status in OUTCOMES:
@@ -367,7 +461,8 @@ def record_check(record, sha, command, outcome, *, revalidate=False):
         if status == outcome:
             keys.add(key)
         record[status + "_commands"] = " ".join(sorted(keys))
-    record.update(install_sha=sha, install_result=outcome)
+    record.update(install_sha=sha, install_result=str(outcome))
+    return outcome
 
 
 def evidence_key(state):
@@ -518,6 +613,12 @@ def summary(record):
                 f"Clean-copy verification · {status} · {passed + failed} distinct {unit} · {passed} passed · {failed} outstanding"
             )
             lines.append(f"Latest attempt · {check}")
+            if goals := retry_goals(record):
+                required = set().union(*goals.values())
+                if UNKNOWN_ASSERTION in required:
+                    lines.append(UNREADABLE_EVIDENCE)
+                else:
+                    lines.append("Assertions still required · " + ", ".join(sorted(required)))
         else:
             lines.append(f"Clean-copy command · {check}")
     else:
@@ -594,20 +695,10 @@ def _program_problem(folder, command):
     return "" if found else f"Program not found: {program}"
 
 
-async def clean_check(root, sha, command, current):
-    """Only called after explicit user confirmation. A temporary copy is not OS isolation.
-
-    Raises NotRun when nothing started: a refused command, a project that
-    cannot be copied or a missing program. Only a real run has an outcome.
-    """
-    from polyglot_ai.core.ai.tool_results import command_outcome
-    from . import execution_checks, verification_adapters as adapters
-    from .loop_verification import runner_results
-    from polyglot_ai.core.sandbox import Sandbox
-
+@asynccontextmanager
+async def clean_workspace(root, sha):
+    """Export once per confirmed session. Setup and tests share only this copy."""
     validate_revision(sha)
-    if problem := command_problem(root, command):
-        raise NotRun(problem)
     with ExitStack() as stack:
         try:
             tmp = stack.enter_context(
@@ -615,40 +706,68 @@ async def clean_check(root, sha, command, current):
             )
             folder = Path(tmp)
             await asyncio.to_thread(_export, root, sha, folder)
-            if not current():
-                return None
-            problem = _program_problem(folder, command)
         except ship.ShipError as error:
             raise NotRun(str(error)) from None
         except (OSError, subprocess.SubprocessError):
             raise NotRun(
                 "Could not prepare a temporary copy. Check disk space and permissions."
             ) from None
-        if problem:
-            raise NotRun(problem)
-        config = execution_checks.npm_config(command, folder)
-        output, code = await Sandbox(folder).exec_command(command, timeout=120, user_approved=True)
-        outcome = command_outcome(output, code)
-        if outcome not in ("passed", "failed"):
-            raise NotRun(str(output))
-        if outcome == "passed":
-            # Setup commands need not be recognized checks. A known dry run
-            # or skipped test command must never fall back to quiet success.
-            if execution_checks.non_execution(command):
-                return "incomplete"
-            facts = runner_results(output, folder)
-            tool = ""
-            if execution_checks.is_check(command):
-                runner, kind, _, _ = execution_checks._describe_check(command)
-                if kind == "test" or runner == "pint":
-                    tool = runner
-            summary = facts.for_command(
-                execution_checks._runner_argv(command),
-                tool,
-                config=config,
-            )
-            if summary.result == adapters.Result.FAILED:
-                return "failed"
-            if not summary.command_passed:
-                return "incomplete"
-        return outcome
+        yield folder
+
+
+async def clean_check(root, sha, command, current):
+    """Single-command compatibility path, including explicit legacy revalidation."""
+    validate_revision(sha)
+    if problem := command_problem(root, command):
+        raise NotRun(problem)
+    async with clean_workspace(root, sha) as folder:
+        if not current():
+            return None
+        return await run_in_copy(folder, command)
+
+
+async def run_in_copy(folder, command, *, diagnose=None, copy_root=None):
+    """One approved command, using the same evidence rules for setup and tests."""
+    from polyglot_ai.core.ai.tool_results import command_outcome
+    from . import execution_checks, verification_adapters as adapters
+    from .loop_verification import runner, runner_results
+    from polyglot_ai.core.sandbox import Sandbox
+
+    if problem := command_problem(folder, command) or _program_problem(folder, command):
+        raise NotRun(problem)
+    root = copy_root or folder
+    config = execution_checks.npm_config(command, root, folder.relative_to(root).as_posix())
+    output, code = await Sandbox(folder).exec_command(command, timeout=120, user_approved=True)
+    outcome = command_outcome(output, code)
+    if outcome not in ("passed", "failed"):
+        raise NotRun(str(output))
+    if outcome == "failed" and diagnose:
+        diagnose(output)
+    facts = runner_results(output, folder)
+    if outcome == "passed":
+        # Setup commands need not be recognized checks. A known dry run
+        # or skipped test command must never fall back to quiet success.
+        if execution_checks.non_execution(command):
+            return "incomplete"
+        tool = ""
+        if execution_checks.is_check(command):
+            name, kind, _, _ = execution_checks._describe_check(command)
+            if kind == "test" or name == "pint":
+                tool = name
+        argv = execution_checks._runner_argv(command)
+        mode = runner(argv)
+        summary = facts.for_command(
+            argv,
+            tool,
+            config=config,
+            mode=mode,
+            compose=bool(
+                (tool or mode in ("browser", "functional"))
+                and execution_checks._launch_selection(command)[2]
+            ),
+        )
+        if summary.result == adapters.Result.FAILED:
+            outcome = "failed"
+        elif not summary.command_passed:
+            outcome = "incomplete"
+    return CheckOutcome(outcome, facts.failed_goals, facts.passed_goals)

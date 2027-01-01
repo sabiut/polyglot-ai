@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
-import os
+import posixpath
 import re
 import shlex
 
@@ -117,9 +117,20 @@ def _attempt_trees(item):
     return trees if len(trees) == len(attempts) else [""] * len(attempts)
 
 
+def pending_goals(required, successful, failed_goals, passed_goals):
+    """One successful execution must prove every outstanding assertion together."""
+    required = set(required)
+    if successful and not failed_goals and required.issubset(passed_goals):
+        return []
+    return sorted(required.union(failed_goals))
+
+
 def _proves_goals(previous, check):
-    return check.get("passed") and set(previous.get("failed_goals", ())).issubset(
-        check.get("passed_goals", ())
+    return check.get("passed") and not pending_goals(
+        previous.get("failed_goals", ()),
+        True,
+        check.get("failed_goals", ()),
+        check.get("passed_goals", ()),
     )
 
 
@@ -475,6 +486,56 @@ def _without_variables(argv: list[str], *, on_environment=None) -> list[str] | N
     return env_command(argv, reject_assignment=_steers_check, on_environment=on_environment) or None
 
 
+def _relative_folder(directory, path):
+    """Resolve a project-relative selector without consulting the live checkout."""
+    if not path or path.startswith(("/", "~")) or "\\" in path or ":" in path:
+        return None
+    folder = posixpath.normpath(posixpath.join(directory or ".", path))
+    return None if folder == ".." or folder.startswith("../") else folder
+
+
+@dataclass(frozen=True)
+class LocalExecution:
+    """Separate the launch cwd from the package selected by npm's own options."""
+
+    argv: tuple[str, ...] = ()
+    directory: str | None = None
+    package: str | None = None
+    npm: npm_settings.Invocation | None = None
+
+
+def local_execution(command, directory="."):
+    """Resolve local dependencies and settings without changing the command fingerprint."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return LocalExecution()  # Incomplete input while typing.
+    changes = []
+    argv = env_command(
+        words,
+        reject_assignment=lambda word: not re.fullmatch(r"[A-Za-z_]\w*", word.partition("=")[0]),
+        on_directory=changes.append,
+    )
+    if not argv:
+        return LocalExecution()
+    for change in changes:
+        directory = _relative_folder(directory, change)
+        if directory is None:
+            return LocalExecution(tuple(argv))
+    package = directory
+    invocation = None
+    if argv[0] == "npm":
+        owned = argv[1 : argv.index("--")] if "--" in argv else argv[1:]
+        invocation = npm_settings.parse(owned)
+        if "prefix" in invocation.options:
+            package = (
+                None
+                if invocation.uncertain
+                else _relative_folder(directory, invocation.options["prefix"])
+            )
+    return LocalExecution(tuple(argv), directory, package, invocation)
+
+
 def _is_check_script(path: str) -> bool:
     """Whether ``path`` is one of the project's own scripts, named only for checking."""
     from pathlib import PurePosixPath
@@ -588,9 +649,13 @@ def npm_config(command: str, root=None, directory=None):
     # A host manifest cannot establish what a wrapped command (in
     # particular a container) will find in its working directory.
     if base and (not local_manifest or argv == shlex.split(command)):
-        folder = (base / (directory or ".")).resolve()
-        if not folder.is_relative_to(base):
-            folder = None if local_manifest else base
+        launch = local_execution(command, directory or ".")
+        # Only unwrap local directory changes. A container's working directory
+        # is not a path in the host snapshot. npm resolves --prefix once below.
+        cwd = launch.directory if launch.argv == tuple(argv) else directory or "."
+        folder = (base / cwd).resolve() if cwd else None
+        if folder is None or not folder.is_relative_to(base):
+            return npm_settings.Settings(require_result=True, unproven_shell=True)
     return adapters.npm_config(argv, folder=folder, root=base, environment=environment)
 
 
@@ -982,10 +1047,8 @@ def _package_folder_run(command, directory, config):
     ):
         return None
     prefix = first.split("=", 1)[1]
-    if not prefix or prefix.startswith(("/", "~")) or "\\" in prefix or ":" in prefix:
-        return None
-    folder = os.path.normpath(str(PurePosixPath(directory or ".") / prefix))
-    if folder == ".." or folder.startswith("../"):
+    folder = _relative_folder(directory, prefix)
+    if folder is None:
         return None
     plain = adapters.PackageScript(script.name, rest).canonical(argv[0])
     return shlex.join(plain), folder
@@ -1837,7 +1900,14 @@ def checks_run(messages, trees=None, root=None, *, resolved=None, settling=False
             # or an incomplete attempt for another workspace.
             targets = [[_scope_hash([targets, config.selection])]]
         if kind == "test" or tool == "pint" or config.needs_proof:
-            summary = facts.for_command(argv, tool, failed=failed, config=config)
+            summary = facts.for_command(
+                argv,
+                tool,
+                failed=failed,
+                config=config,
+                mode=mode,
+                compose=mode in ("browser", "functional") and bool(_launch_selection(effective)[2]),
+            )
             passed = summary.command_passed
             empty_suite = summary.no_tests
             if (kind == "test" or tool == "pint") and outcome in ("passed", "failed"):

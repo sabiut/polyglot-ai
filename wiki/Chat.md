@@ -1882,11 +1882,140 @@ A clean-copy check is optional. Once you start one, an outstanding result blocks
 
 #### Checking a clean copy
 
-1. Choose **Verify local commit…** after committing or **Verify published commit…** after pushing. Check the commit ID in the dialog against the revision you want to test.
-2. Type one setup or test command you trust, such as `python3 scripts/create_env.py`, then select **Run command**. Project code runs with your account, environment and network access. It can modify external files and services. Use a disposable environment for unfamiliar code. Never enter credentials.
-3. Check **Clean-copy verification** and **Latest attempt** in the report. The app reads the saved commit from the local Git object database and creates a temporary copy of its tracked project files. Local edits, untracked files, Git metadata and dependencies installed only in the working directory are absent. The command has 120 seconds. The copy is deleted afterwards. Symlinks, submodules, projects over 20,000 files and projects larger than 128 MiB are unsupported.
-4. A successful exit verifies that command only. The report keeps local functional verification, clean-copy results and remote CI separate. The report counts distinct commands and shows the latest attempt separately. Failed and incomplete commands remain outstanding separately. A command that never starts leaves no record: one the command runner refuses (for example `&&`, `;`, `|`, `>` or `python -c`), a program that can't be found, or a project that can't be copied. An unsuccessful start leaves earlier results intact. If commit inspection fails, publication stays blocked until inspection succeeds. The check you entered does not become an outstanding command. The app explains why and you can enter another command. A program that starts and exits with an error has failed, even if it prints a startup error. A pytest failure summary such as `1 failed in 0.08s` fails verification even if a wrapper exits successfully. An explicit zero-test summary leaves verification incomplete even when the program exits successfully. Quiet successful checks still count. If setup fails and lint passes, setup remains outstanding. Run the same setup command successfully in the original loop or fix the project and verify the new commit. The report stores outcomes and command fingerprints. Command output and the command text stay out of the saved report.
-5. For an older failure saved without a command fingerprint, choose **Revalidate earlier failure…** in the original conversation. Enter a trusted command that verifies the missing check. Only an explicit successful revalidation resolves that unknown failure. Known failures still need their own matching retries.
+Choose **Verify local commit…** after committing or **Verify published commit…**
+after pushing. Check the commit ID. Start with **Recommended** if you are
+unsure what to run. The app looks at the committed files and shows suggested
+commands before anything runs.
+
+| Level | What it selects when available |
+|---|---|
+| **Quick** | Lightweight checks such as Python syntax, Composer validation, Go module verification or Compose configuration. |
+| **Recommended** | Quick checks plus dependency setup, linting and standard tests. |
+| **Full** | Recommended checks plus supported builds, integration and browser tests, smoke tests and isolated Compose service tests. |
+
+1. Review the detected projects, commands and folders. For example, a web app
+   might show `[frontend] npm ci` followed by `[frontend] npm test`. The folder
+   in brackets is where the command runs. **Passed in review** means the same
+   command and folder matched earlier successful evidence. The command still
+   needs to run on the commit.
+2. Select the checks you want. Selecting a test also selects its required
+   setup. Clearing setup clears dependent tests. A disabled row explains
+   what is missing. If a level offers no checks, try a broader level or
+   consult the project's README or CI workflow.
+3. For a custom command, enter one plain command at the project root.
+   Once discovery finishes, **Add command** appends it to the list so you can enter another. A
+   command left in the field also runs when you confirm. Choose **Clear
+   checks** first to run a custom sequence alone. Shell chains such as
+   `npm ci && npm test` are refused. Add the two commands separately.
+4. Select **Run selected checks**. In one temporary copy the app runs
+   suggested Compose checks and cleanup first, followed by other suggested
+   checks, then your custom commands in the order you entered them.
+   Setup files remain available to subsequent steps. A failed
+   prerequisite skips its dependent tests. Independent checks can continue.
+   **Stop after current check** lets the current command finish, skips
+   pending work and runs cleanup.
+5. Review the progress list and guidance, then check **Clean-copy verification**
+   and **Latest attempt** in the report. Resolve problems and rerun the
+   matching check in its original folder. A different successful command
+   leaves the failure outstanding.
+
+**Run trusted projects only.** Project code, package installations and tests
+run with your account, environment and network access. They can affect
+other files and services. Use disposable data. Never enter credentials.
+The app exports ordinary tracked files from Git, excluding working-copy
+edits, untracked files, local-only dependencies and Git metadata. A file
+already tracked by Git is part of the snapshot. Each command has 120 seconds.
+The temporary copy is removed at the end. Symlinks, submodules, projects over
+20,000 files and exports larger than 128 MiB are unsupported.
+
+**What the app can detect.** Suggestions cover Python and Django, Node.js
+with npm, pnpm, Yarn or Bun, PHP and Laravel, Maven and Gradle, Go, .NET
+and Docker Compose. Discovery checks the root and up to four directory
+levels. Complex workspaces and nonstandard layouts may need custom
+commands. Browser tests can need installed browsers and a separate test
+server. Service access and package downloads can only be confirmed at run time.
+
+**Workspaces and mixed projects.** In a declared Node.js workspace, look
+for one dependency install at the workspace root and separate checks in
+each selected package. For example, a pnpm workspace with a root lockfile
+can show `pnpm install --frozen-lockfile` followed by
+`[packages/web] pnpm test`. Scoped directories such as `packages/@acme/web`
+are included when they match a workspace declaration. In npm, declaring
+`!packages/tool` before `packages/*` keeps the tool independent. Listing
+`packages/tool` explicitly afterward adds it back. An empty npm workspace
+list at the root allows separate checks for the root and independent
+packages. If the root already includes `apps/web`, an empty list in
+`apps/web/package.json` still lets that member use the root install.
+Check the notes if package managers disagree.
+If a `package.json` is unreadable, invalid or larger than 512 KiB, the
+app leaves out automatic Node.js suggestions under that folder. Check the
+committed manifest before choosing a custom command. Other projects
+remain available.
+
+For a suggested Playwright check without a browser test script, the app
+looks for the installed launcher in the package first, then up to the
+workspace root. The test still runs in the package folder. It never
+downloads a launcher or uses a global one for this step. A missing or
+unusable launcher after installation leaves the check incomplete. Check
+the package dependencies and retry with setup.
+
+A JavaScript `tests/` directory and Ruff settings alone do not trigger
+pytest. The app looks for Python test files or test configuration.
+
+**Docker Compose.** For a supported local build the app substitutes a new
+project ID for `SESSION`, builds a one-off test container and uses
+project-specific volumes. It shows the cleanup command and attempts cleanup
+even if a check fails. It does not reuse a running container for this step.
+For shared or ambiguous setups, including bind mounts, named external
+resources or multiple manifests, the app can suggest just configuration
+validation. A recognized tracked `.env.example` may supply settings.
+An invalid build field or a Dockerfile entrypoint that could intercept
+test commands can also limit suggestions to configuration checks. Other
+projects remain available. A Compose test needs a recognizable passing
+test summary. A service startup message or a successful build alone leaves
+the test incomplete. For Django and Python unittest, `Ran 2 tests` followed
+by `OK (skipped=2)` leaves the check incomplete. If one of the two tests
+ran and passed, the app counts one executed test. Prefer a test image
+that runs the supplied command and a reporter that prints its results.
+This also applies to custom Compose commands. For a smoke script, print
+`PASS functional` on its own line after the workflow succeeds. A health
+check alone cannot prove the workflow ran.
+
+**Retrying a smoke check.** If the script reports `FAIL persistence`, a
+retry that prints only `PASS functional` leaves the check open. Run the
+same command again and confirm it prints `PASS persistence` after testing
+the stored data. If several assertions failed, all must pass in one
+successful attempt. The app remembers these requirements across restarts
+and recovery after deleting the chat.
+
+**Playwright results.** The app reads text summaries and Playwright JSON
+reports printed to the terminal, even when an npm script prints other
+messages before or after the report. A suite with only skipped tests stays
+incomplete. A test that passes on retry counts as executed. If one script
+runs Node.js unit tests and Playwright, a reported unit test failure still
+fails the check even when Playwright passes and the script exits with
+code zero. Unexpected results or errors fail the check. If your reporter only writes to a file,
+enable a terminal reporter as well so the app can verify the result.
+
+Custom commands, project scripts and browser tests can still contact
+existing services. Inspect their targets before running them.
+
+**How results count.** A success applies only to that command. Local
+functional verification, clean-copy checks and remote CI stay separate.
+The report counts distinct checks. A process that fails or reports failing
+tests remains outstanding. Zero-test and dry-run results can be incomplete
+even with a successful exit. A skipped step creates no attempt and cannot
+clear a previous failure. The suggested Playwright check includes validating
+the local launcher after installation. A failed snapshot
+inspection prevents verification until the original commit is available.
+The saved report contains outcomes, command fingerprints and the names of
+outstanding assertions. Raw command text and output from this screen stay
+out of the report.
+
+For an older failure without a fingerprint, choose **Revalidate earlier
+failure…** in the original conversation. Confirm a replacement command that
+tests the same behavior. Only an explicit successful revalidation resolves
+that unidentified failure.
 
 While verification runs, the app prevents reloading or switching conversations. The result belongs to the original conversation and commit. The report, repository policy preview and available publication actions update when verification finishes. If verification changes while a confirmation is open, review the updated evidence and confirm again.
 
@@ -1896,7 +2025,46 @@ Missing setup inputs, incomplete commit inspections and failed clean-copy checks
 
 **Older commit inspections.** Reopening an approved loop with an outdated setup scan starts a fresh inspection of the saved commit, including commits without excluded files. Publication stays pending until the app verifies the revision and setup inputs. Reinspection does not run project commands or clear earlier test failures.
 
-**If you deleted the original conversation or replaced its loop**, open the same project and review the same request revision. Choose **Resolve verification blockers…** and enter the original trusted command. The app checks its fingerprint before running it on a clean copy. Repeat for each outstanding command. This requires the original project, local commit and saved check fingerprints. If the original command cannot run, publish a corrected revision and review it. Older records without recoverable fingerprints may also require a new revision.
+**If you deleted the original conversation or replaced its loop**, reopen
+the same project and review the same request revision. Choose **Resolve
+verification blockers…**. For a custom check, keep its suggested setup
+selected and re-enter the exact failed command. For example, if `npm ci`
+passed before `npm run test:ci` failed, keep `npm ci` selected and type
+`npm run test:ci`. Both run in the same new copy. The same rule applies to
+suggested checks and custom Node.js commands such as `node scripts/check.js`,
+`npx --no-install playwright test` and `node_modules/.bin/vitest run`.
+If you type commands yourself, add the original installer first. Adding it
+after the test or choosing an installer for another package cannot clear
+the failure. Clear unrelated setup if you are retrying only one check.
+
+Keep directory options in the command you re-enter. Both
+`npm --prefix frontend test` and `env -C frontend npm test` can depend on
+an install in `frontend`. Retry the exact form you originally ran. A
+`--prefix` passed to a script after `--` does not select another package.
+The app reads npm settings for the selected package and workspace. If
+`if-present=true` lets npm skip a missing test script, a quiet exit leaves
+that check incomplete. Check the script name and enable a test summary.
+
+Keep environment settings in the command you re-enter. For example,
+`env CI=true npm test` still needs the original install and cannot be
+replaced with `npm test`. For multiple installers, the preview restores
+their original order. If the installer itself included settings, re-enter
+that exact command and choose **Add setup**. The app checks its fingerprint
+before adding it. Never enter secrets.
+
+For example, if you used `npm --prefix frontend ci --offline`, enter that
+full command and choose **Add setup** before retrying the test. The app
+checks the options too. If two deleted conversations used different
+setup sequences for the same check, the app offers one sequence at a
+time. After the first passes, reopen **Resolve verification blockers…**
+to review and run the other sequence. Each conversation keeps its own
+failed smoke assertions.
+
+The app rechecks the project, revision and outstanding fingerprints before
+execution. It can reconstruct recognized setup commands whose fingerprints
+were saved with that check. Older records may have only the failed command
+fingerprint. Arbitrary setup scripts cannot be reconstructed. If the check
+cannot be reproduced, publish a corrected revision and review it.
 
 **Paused: review context exhausted** means the reviewer ran out of room before returning a verdict. Passing checks remain visible. The app can shorten large file reads and retry a rejected request up to twice with less context. **Latest input estimate** shows the estimated size and limit for the last successful request. The pause message describes the request that could not fit.
 

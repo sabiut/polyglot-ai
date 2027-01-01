@@ -305,7 +305,7 @@ def runner(argv: list[str]) -> str:
         if PurePosixPath(rest[0]).name == "manage.py" and rest[1:] == ["migrate", "--check"]:
             return "migrations"
         base = PurePosixPath(rest[0]).name
-    if base == "playwright" and rest[:1] == ["test"]:
+    if base in ("playwright", "playwright.cmd") and rest[:1] == ["test"]:
         return "browser"
     if (script := adapters.package_script(argv)) and script.name in {
         "test:e2e",
@@ -342,11 +342,35 @@ def failed_test_summary(output: str) -> bool:
     )
 
 
+_UNITTEST_SUMMARY = re.compile(
+    r"(?m)^[ \t]*Ran ([1-9]\d{0,8}) tests?\b[^\r\n]*"
+    r"(?:\s*OK[ \t]*\(([^\r\n)]*)\))?"
+)
+
+
+def _unittest_executed(text):
+    """unittest includes skipped tests in 'Ran N'. Pair each total with its own footer."""
+    if "Ran " not in text:
+        return None
+    total = None
+    for row in _UNITTEST_SUMMARY.finditer(text):
+        skip = re.search(r"\bskipped\s*=\s*(\d{1,9})\b", row[2] or "")
+        executed = int(row[1]) - (int(skip[1]) if skip else 0)
+        total = (total or 0) + max(0, executed)
+    return total
+
+
 def ran_nothing(output: str) -> bool:
     """Explicit empty-suite summaries, without guessing from a quiet successful run."""
+    text = plain_output(output)
+    return _empty_suite(text, _unittest_executed(text))
+
+
+def _empty_suite(text, unittest_count):
     from polyglot_ai.core.ai.test_results import pytest_empty
 
-    text = plain_output(output)
+    if unittest_count == 0:
+        return True
     # One empty package or module among others that ran tests is normal.
     if re.search(
         r"\b(?:[1-9]\d* pass(?:ed|ing)|ran [1-9]\d* tests?|[1-9]\d* tests? passed|"
@@ -458,30 +482,81 @@ class RunnerResults:
     unmatched_filter: bool = False
     failed_goals: tuple[str, ...] = ()
     passed_goals: tuple[str, ...] = ()
+    python_suites: tuple[str, ...] = ()
+    playwright: adapters.Summary | None = None
+    passed_line: bool = False
 
-    def for_command(self, argv, tool, *, failed=False, optional=None, config=None):
+    def confirms_compose_test(self, tool, summary, mode=""):
+        """A Compose client exit alone cannot prove that the service ran its tests."""
+        if mode in ("functional", "browser"):
+            if not summary.command_passed:
+                return False
+            if mode in self.passed_goals or (
+                mode == "functional" and "browser" in self.passed_goals
+            ):
+                return True
+            # An anchored pass line is also how Playwright reports text results.
+            # Build progress and service startup messages are not runner output.
+            return summary.result == adapters.Result.PASSED and bool(
+                self.playwright or self.passed_line or adapters.summary_for(tool, self.summaries)
+            )
+        if summary.result != adapters.Result.PASSED:
+            return False
+        if tool in ("manage.py test", "pytest test"):
+            return tool in self.python_suites
+        # For example, a Go package summary can establish a pass without
+        # reporting the number of individual tests.
+        return True
+
+    def for_command(
+        self, argv, tool, *, failed=False, optional=None, config=None, mode="", compose=False
+    ):
         """Use the same execution proof in plans, reviews and clean copies."""
         config = config or adapters.npm_config(argv)
-        if self.unmatched_filter and argv and PurePosixPath(argv[0]).name == "pnpm":
-            return adapters.Summary(
-                adapters.Result.FAILED if failed or self.failed else adapters.Result.INCOMPLETE
+        # A later JSON reporter must not hide a failed earlier suite, even
+        # when a package script returns only the last process's exit code.
+        if (
+            failed
+            or self.failed
+            or (
+                self.playwright
+                and (
+                    self.playwright.result == adapters.Result.FAILED
+                    or any(
+                        summary.result == adapters.Result.FAILED for _, summary in self.summaries
+                    )
+                )
             )
-        if config.usage and not failed and not self.failed:
+        ):
+            return adapters.Summary(adapters.Result.FAILED)
+        if config.usage or (
+            self.unmatched_filter and argv and PurePosixPath(argv[0]).name == "pnpm"
+        ):
             return adapters.Summary(adapters.Result.INCOMPLETE)
         optional = optional or config.needs_proof
-        script = adapters.package_script(argv) if optional else None
-        if script and not script.test:
-            if failed or self.failed:
-                return adapters.Summary(adapters.Result.FAILED)
+        script = adapters.package_script(argv) if optional or self.playwright else None
+        if optional and script and not script.test:
             # A launch message only proves a real shell was handed the script.
             if config.unproven_shell or not script.was_launched(self.npm_launches, config):
                 return adapters.Summary(adapters.Result.INCOMPLETE)
             return adapters.Summary(adapters.Result.PASSED)
-        result = self.for_test(tool, failed=failed, require_summary=optional)
+        mode = mode or runner(argv)
+        if self.playwright and (
+            mode == "browser" or (script and (script.test or mode == "functional"))
+        ):
+            result = self.playwright
+        else:
+            result = self.for_test(tool, failed=failed, require_summary=optional)
         if config.multiple_packages and config.unproven_shell and result.command_passed:
             # An aggregate count from a sibling cannot vouch for a package
             # whose script may never have started.
             return adapters.Summary(adapters.Result.INCOMPLETE)
+        needs_proof = mode in ("functional", "browser") or (tool and tool != "pint")
+        if compose and needs_proof and result.command_passed:
+            if not self.confirms_compose_test(tool, result, mode):
+                return adapters.Summary(adapters.Result.INCOMPLETE)
+            if result.result == adapters.Result.UNKNOWN:  # Explicit PASS from the harness.
+                return adapters.Summary(adapters.Result.PASSED)
         return result
 
     def for_test(self, tool, *, failed=False, require_summary=False):
@@ -510,6 +585,10 @@ class RunnerResults:
             return [mode]
         if mode == "services" and self.healthy:
             return ["runtime"]
+        if self.playwright and mode in ("functional", "browser"):
+            if self.playwright.result != adapters.Result.PASSED:
+                return []
+            return ["browser", "functional", "runtime"] if mode == "browser" else ["functional"]
         if mode == "functional":
             return list(self.workflow)
         if mode == "browser":
@@ -523,12 +602,27 @@ def runner_results(output, root=None):
     if isinstance(saved, RunnerResults):
         return saved
     text = plain_output(output)
-    count, ran = _reported_tests(text)
+    playwright, text = adapters.extract_playwright(text)
+    unittest_count = _unittest_executed(text)
+    count, ran = _test_counts(text, unittest_count)
+    # Match the runner's own lines before clipping. A BuildKit progress
+    # line such as '#9 0.42 5 passed' describes a different execution.
+    suites = []
+    passed_line = bool(
+        count
+        and re.search(
+            r"(?m)^[= \t]*(?:\d+ (?:skipped|deselected|xfailed|xpassed), )*[1-9]\d* passed\b", text
+        )
+    )
+    if ran and unittest_count:
+        suites.append("manage.py test")
+    if passed_line:
+        suites.append("pytest test")
     markers = set(_WORKFLOW_MARKER.findall(text))
     return RunnerResults(
         php_summary("phpunit", text),
         php_summary("pint", text),
-        ran_nothing(text),
+        _empty_suite(text, unittest_count),
         failed_test_summary(text),
         count,
         ran,
@@ -536,11 +630,14 @@ def runner_results(output, root=None):
         tuple(observations("browser", text)),
         bool(text.lstrip().startswith(("{", "[")) and observations("services", text, root)),
         adapters.summaries(text),
-        bool(re.search(r"\b[1-9]\d* skipped\b", text)),
+        bool(re.search(r"\b[1-9]\d* skipped\b", text)) or unittest_count == 0,
         adapters.npm_launches(text),
         bool(re.search(r"(?im)^\s*No projects matched the filters?\b", text)),
         tuple(sorted({goal for verdict, goal in markers if verdict != "PASS"})),
         tuple(sorted(goal for verdict, goal in markers if verdict == "PASS")),
+        tuple(suites),
+        playwright,
+        passed_line,
     )
 
 
@@ -880,8 +977,15 @@ def _ran_unit(check):
 
 
 def _reported_tests(text):
+    text = plain_output(text)
+    return _test_counts(text, _unittest_executed(text))
+
+
+def _test_counts(text, unittest_count):
     if re.search(r"\b(?:[1-9]\d* (?:failed|errors?)|FAIL(?:ED)?)\b", text):
         return 0, False
+    if unittest_count is not None:
+        return unittest_count, bool(unittest_count)
     summaries = re.findall(
         r"\b(?:([1-9]\d{0,8}) passed|Ran ([1-9]\d{0,8}) tests?|OK \(([1-9]\d{0,8}) tests?)\b",
         text,

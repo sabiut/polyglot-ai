@@ -723,7 +723,13 @@ class Database:
                 and record.get("setup_check") == "checked"
                 and data.get("project_key")
             ):
-                recovery = json.dumps([data["project_key"], sorted(published.outstanding(record))])
+                recovery = json.dumps(
+                    [
+                        data["project_key"],
+                        published.retry_plan(record),
+                        published.retry_goals(record),
+                    ]
+                )
             await self._conn.execute(
                 "INSERT OR REPLACE INTO publication_blockers VALUES (?, ?, ?, ?, ?)",
                 (*key, conv_id, problem, recovery),
@@ -744,7 +750,7 @@ class Database:
         return await self.fetchall(
             "SELECT b.*,l.state AS loop_state FROM publication_blockers b "
             "LEFT JOIN review_loops l ON l.conversation_id=b.origin "
-            "WHERE b.head=? AND b.request_key IN (?,?)",
+            "WHERE b.head=? AND b.request_key IN (?,?) ORDER BY b.origin, b.request_key",
             (key[1], key[0], pending[0] if pending else key[0]),
         )
 
@@ -756,7 +762,10 @@ class Database:
         for row in await self._publication_rows(url, head, status):
             if not row["recovery"]:
                 continue
-            owner, pending = json.loads(row["recovery"])
+            owner, pending, *extra = json.loads(row["recovery"])
+            goals = extra[0] if extra else {}
+            if isinstance(pending, list):  # legacy fingerprint-only rows
+                pending = {key: [] for key in pending}
             if owner != project:
                 continue
             try:
@@ -765,22 +774,42 @@ class Database:
                     continue
             except (AttributeError, ValueError, TypeError):
                 continue
-            yield row, pending
+            yield row, pending, published.saved_assertions(pending, goals)
 
-    async def orphan_checks(self, url, head, project, status=None):
-        return {
-            fingerprint
-            async for _, pending in self._orphan_rows(url, head, project, status)
-            for fingerprint in pending
-        }
+    async def orphan_checks(self, url, head, project, status=None, *, include_setup=False):
+        plan = {}
+        async for _, pending, _ in self._orphan_rows(url, head, project, status):
+            for key, dependencies in pending.items():
+                # One preview can contain a command only once. Offer its oldest
+                # unresolved setup first, then reload for different sequences.
+                plan.setdefault(key, dependencies)
+        return plan if include_setup else set(plan)
 
-    async def resolve_orphan_check(self, url, head, project, fingerprint, status=None):
-        """Compare the exact evidence and owning loop before removing a check."""
-        async for row, pending in self._orphan_rows(url, head, project, status):
-            if fingerprint not in pending:
-                continue
+    async def resolve_orphan_check(
+        self, url, head, project, fingerprint, status=None, *, outcome="passed", prerequisites=()
+    ):
+        """Resolve only the setup sequence verified at dispatch, per original loop."""
+        from .review import published
+
+        rows = [
+            (row, pending, goals)
+            async for row, pending, goals in self._orphan_rows(url, head, project, status)
+            if pending.get(fingerprint) == list(prerequisites)
+        ]
+        if not rows:
+            return published.CheckOutcome("incomplete")
+        remaining = set()
+        for row, pending, goals in rows:
+            result = published.reconcile_outcome(outcome, goals.get(fingerprint, ()))
+            remaining.update(result.failed_goals)
             origin, raw, state = row["origin"], row["recovery"], row["loop_state"]
-            pending.remove(fingerprint)
+            if result == "passed":
+                pending.pop(fingerprint)
+                goals.pop(fingerprint, None)
+            elif result.failed_goals:
+                goals[fingerprint] = result.failed_goals
+            else:
+                continue
             condition = (
                 " WHERE request_key=? AND head=? AND origin=? AND recovery=? "
                 "AND (SELECT state FROM review_loops WHERE conversation_id=?) IS ?"
@@ -790,10 +819,11 @@ class Database:
                 await self.execute(
                     "UPDATE publication_blockers SET recovery=?,problem='Clean-copy checks outstanding'"
                     + condition,
-                    (json.dumps([project, pending]), *args),
+                    (json.dumps([project, pending, goals]), *args),
                 )
             else:
                 await self.execute("DELETE FROM publication_blockers" + condition, args)
+        return published.reconcile_outcome(outcome, remaining)
 
     async def publication_problem(self, url, head, status=None):
         rows = await self._publication_rows(url, head, status)

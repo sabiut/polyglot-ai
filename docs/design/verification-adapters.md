@@ -72,6 +72,157 @@ Exercise both at approval, dispatch, completion and saved-state recovery.
 The desktop integration tests also run real passing and failing pytest
 projects through the shell tool in temporary Git checkouts.
 
+## Guided commit verification
+
+The **Verify local commit** and **Verify published commit** dialogs build
+a local plan from a read-only inspection of the requested Git tree. The
+preview exports blobs through `published.clean_workspace` and reads bounded
+manifest data without running project code. No checkout, credentials,
+provider calls or current working-tree dependencies are needed for discovery.
+
+- **Discovery.** `guided_verification.discover` inspects package roots up to
+  four levels down. A nested Python test folder or project already covered
+  by a .NET solution should not automatically launch a second suite. For
+  Node.js, select the declared manager or a consistent lockfile. Conflicting
+  managers require a custom command. Limit automatic suggestions in large
+  repositories. Command templates use known script names, never script
+  bodies. Earlier passing checks can select a known command only through
+  a matching execution identity for the same folder and current snapshot.
+  Use `npm_settings.workspace_patterns` for both guided discovery and
+  workspace evidence. Apply exclusions according to the package manager.
+  For npm, an explicit exclusion such as `!packages/tool` survives a later
+  `packages/*` declaration. A later literal `packages/tool` restores it.
+  Resolve exclusions before expanding brace lists. Keep ordered matching
+  for pnpm and Yarn. An empty npm workspace list leaves the root and
+  independent nested packages eligible for separate setup. A member with
+  an empty list of its own still inherits the enclosing install. Discovery
+  and settings resolution use `npm_settings.workspace_owner` to find the
+  nearest matching ancestor. Traverse scope
+  folders such as `packages/@acme/web` within the same depth limit. The owner supplies
+  the manager and lockfile. Member commands keep their own directory.
+  One install supports all members and appears at the lowest level that
+  requires it. A conflict or unreadable declaration stops automatic
+  selection for affected packages. A missing package.json is valid for a
+  pnpm workspace. Invalid JSON, a non-object manifest, a read failure or
+  a file over 512 KiB establishes an unknown owner. Suppress automatic
+  Node.js choices in that subtree without affecting sibling projects.
+  Host and Compose Python detection share
+  the same test-file and pytest configuration checks. Isolate malformed
+  configuration so that independent detectors can continue.
+- **Selection.** Quick, Recommended and Full progressively include eligible
+  checks. The operator sees commands, relative folders and prerequisite
+  steps. The app disables unavailable tools and dependent steps. Adding a
+  custom command keeps the existing command policy. Selection and acceptance
+  never imply permission for a future run.
+- **Execution.** Recheck the owner, commit and approved paths before running.
+  Export a fresh copy once for all selected steps. Use the shared sandbox
+  and `published.run_in_copy` for each 120-second command.
+  `execution_plan` orders the preview and the actual dispatch. It checks
+  for duplicate identities, cycles and dependencies that would invert
+  the order of Compose, generated host checks and custom commands.
+  Run setup before dependents, skip dependents of a failed prerequisite and continue
+  independent work. Recheck ownership and cancellation between steps.
+  The same result classifier handles guided checks and custom commands.
+  Fixed diagnostic messages keep raw process output out of the report.
+  For generated Playwright launches, resolve the installed binary after
+  setup from the member up to its declared owner. Keep the member working
+  directory and the original command fingerprint. Reject targets outside
+  that workspace. Missing or unusable launchers make the post-install
+  check incomplete. Never search PATH or substitute npx for this step.
+- **Containers.** Pin the selected Compose files and assign a random
+  project ID per folder and session. Offer one-off builds only for a
+  supported service with a local Dockerfile and project-scoped resources.
+  Reject shared names, outside build contexts, explicit host mounts,
+  unsupported service options and ambiguous overrides for automatic
+  launches. Validate build field types before constructing paths and
+  reuse the Dockerfile stage resolver. Skip automatic service tests for
+  unknown stages or a nonempty effective entrypoint, including one
+  inherited from a local stage.
+  Attempt `down --volumes --remove-orphans --rmi local` for the
+  generated project before host setup and on early termination. Surface
+  cleanup failures to the operator. This is not OS-level isolation.
+- **Evidence.** The root fingerprint retains the original command convention.
+  For a subproject, hash the relative directory, a NUL separator and the
+  command. Fingerprint the stable Compose template before substituting
+  the session ID. Distinct failures remain outstanding across sessions.
+  The report keeps clean-copy checks separate from remote CI and the
+  original review. An unstarted step cannot clear a blocker.
+  For Compose tests, `RunnerResults.confirms_compose_test` requires a
+  positive result from the shared runner classifier. Django and pytest
+  summaries must match the requested runner's own lines before clipping.
+  Docker build progress, quiet exits and zero tests cannot clear a failure.
+  Use the functional or browser mode even when the command classifier
+  assigns a different kind to the underlying executable. A Compose smoke
+  check can also prove execution with a whole-line `PASS functional`
+  marker. A runtime-only marker cannot prove a functional workflow.
+  `extract_playwright` separates complete JSON reports from surrounding
+  process output before clipping. Ignore titles, traces and captured logs
+  inside reports. Preserve independent failures and smoke assertions before
+  and after them, including npm lifecycle output. In `RunnerResults.for_command`,
+  a nonzero exit, harness failure or failed structured runner summary takes
+  precedence over a passing Playwright report, in either output order.
+  Apply the same rule in plan steps, review loops and clean copies. Count expected
+  results and successful retries (flaky), exclude skips and reject
+  unexpected results or global errors. Preserve a nonzero process exit.
+  Pair each unittest total with its own skipped count before bounding
+  process output. Plans, review checks and clean copies use the remaining
+  executed count. An all-skipped run provides no passing evidence.
+- **Recovery.** If the original chat is gone, intersect suggestions with
+  the locally stored project and revision fingerprints. Include only
+  matching checks and the prerequisites they need. Re-read those fingerprints
+  at dispatch. Clear only matching successful results. Unidentified legacy
+  failures retain their separate explicit replacement confirmation.
+  `setup_links` records ordered, transitive dependencies for generated
+  and custom commands. Custom checks link to preceding recognized setup in
+  their folder and tool family, including Node, npx and local package
+  binaries. Explicit package managers retain their own installer identity.
+  `execution_checks.local_execution` resolves the launch directory after
+  supported `env -C` or `--chdir` changes separately from the package
+  selected by npm's `--prefix`. Pass the clean-copy root and the relative
+  working directory to configuration resolution so it can find workspace
+  settings without leaving the snapshot. Apply the prefix once relative to
+  that launch directory. Ignore script arguments after `--` for this
+  decision. Bind to the effective package or a declared member of the
+  generated installer. Reject ambiguous or out-of-project paths for this
+  match. Containers cannot inherit host setup by matching an executable.
+  Keep the original directory and entire command in the fingerprint.
+  `npm_settings.is_install` recognizes project installs with supported
+  npm options, including offline mode, audit and funding switches, script
+  settings, dependency selection and cache paths. A named dependency,
+  unknown switch, help request or dry run cannot authorize an installer.
+  Recovery requires the exact fingerprint even for reporting options.
+  Store those edges as command fingerprints in `setup_links`
+  and the SQLite recovery record. The older fingerprint list remains
+  readable. Reconstruct known commands from the committed project or
+  supported installer templates, require the user to re-enter custom text
+  and check setup fingerprints again at dispatch. `restore_order` merges
+  saved ordering constraints before displaying installers, including a
+  matching installer the user has re-entered. Keep manual commands in the
+  order the user entered them during a new run. `missing_setup` verifies
+  the saved sequence against the actual dependencies of each retry.
+  Retyping a command cannot remove its recorded prerequisites. All must
+  succeed in the same copy before the dependent runs. A setup pass alone
+  cannot clear the dependent check.
+  `execution_checks.pending_goals` reconciles explicit smoke assertions
+  in review checks and clean copies. Retain the union of failures across
+  attempts until one successful run proves them all. Apply that decision
+  before updating progress, dispatching dependents or removing a blocker.
+  Store only the assertion names against outstanding command fingerprints
+  in `verification_goals` and SQLite recovery data for that revision.
+  Legacy records without assertion data keep their existing retry rules.
+  Damaged assertion data leaves the affected check incomplete and reports
+  that the saved evidence is unreadable.
+  For deleted chats, expose one saved prerequisite sequence per command
+  at a time, in stable origin order. Validate it against the selected
+  steps at dispatch. Compare the sequence again in SQLite before updating
+  each matching record. Evaluate assertions separately for each origin.
+  A different setup order stays pending for the next preview. Existing
+  fingerprint-only rows remain recoverable without a schema migration.
+
+The core matrix lives in `tests/core/test_guided_verification.py`. Desktop
+coverage in `tests/ui/test_chat_review_loop.py` includes the real commit
+path, cancellation, saved results, retry controls and deleted conversations.
+
 ## Result and coverage
 
 For example, a filtered Gradle run can have a result of `passed` and

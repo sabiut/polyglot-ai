@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Callable
 from polyglot_ai.ui.dialogs.review_prompt import style_actions, ReviewInput
 from PyQt6.QtWidgets import QDialog
 
-from polyglot_ai.core.review import published
+from polyglot_ai.core.review import guided_verification as guided, published
 from polyglot_ai.core.review import loop_ship as ship
 from polyglot_ai.core.review.loop import LoopState, Stop, checks_summary
 from polyglot_ai.ui.panels.chat_ship_dialog import ShipDialog
@@ -393,47 +393,69 @@ def _verification_actions(panel, state):
         if not current():
             panel._add_system_message("The project or request changed. Review the latest revision.")
             return
-        dialog = ReviewInput(
-            panel,
-            ("Revalidate earlier failure " if revalidate else "Verify commit ") + sha[:12],
-            (
-                "The earlier command was not recorded. Confirm that your replacement tests the same behavior. A pass will resolve that unidentified failure.\n"
-                if revalidate
-                else ""
+        if revalidate:
+            # A replacement for an unidentified failure needs its own explicit consent.
+            dialog = ReviewInput(
+                panel,
+                "Revalidate earlier failure " + sha[:12],
+                "The earlier command was not recorded. Confirm that your replacement tests "
+                "the same behavior. A pass will resolve that unidentified failure.\n"
+                "Run one trusted command in a temporary copy with your account and network access. "
+                "Only tracked files are copied. Never enter secrets. Timeout 120 seconds.",
+                "Revalidate and run",
+                "Enter a replacement command",
+                validate=lambda text: published.command_problem(root, text),
             )
-            + "Enter one trusted setup or test command to run in a temporary copy of "
-            + sha[:12]
-            + ".\nOnly tracked project files are copied. No local .env or Git metadata.\n"
-            "This runs code on your computer with your account and network access. "
-            "It can affect services and files outside the copy.\n"
-            "Do not enter secrets. Only the outcome and command fingerprint are recorded. Timeout 120 seconds.",
-            "Revalidate and run" if revalidate else "Run command",
-            "Enter a setup or test command",
-            validate=lambda text: published.command_problem(root, text),
-        )
+            dialog.textValueSelected.connect(
+                lambda text: safe_task(
+                    run_check((guided.Check.manual(text),), True),
+                    name="revalidate_commit",
+                )
+            )
+        else:
+            from polyglot_ai.ui.dialogs.commit_verification import GuidedVerification
+
+            dialog = GuidedVerification(panel, root, sha, state.shipped)
+            dialog.accepted.connect(
+                lambda: safe_task(run_check(dialog.selection, False), name="verify_commit")
+            )
+
+            safe_task(dialog.prepare(current, state), name="suggest_commit_checks")
         dialog.finished.connect(dialog.deleteLater)
-        dialog.textValueSelected.connect(
-            lambda command: safe_task(run_check(command, revalidate), name="verify_commit")
-        )
         dialog.open()
 
-    async def run_check(command, revalidate):
-        if not command.strip() or not current():
+    async def run_check(steps, revalidate):
+        if not steps or not current():
             return
+        steps = guided.execution_plan(steps)
+        links = guided.setup_links(steps)
+        if guided.missing_setup(steps, published.retry_plan(state.shipped)):
+            panel._add_system_message(
+                "Verification changed. Reopen the checks and include the required setup."
+            )
+            return
+        from polyglot_ai.ui.dialogs.commit_verification import VerificationProgress
+
         op = _reserve(panel, state, None, conversation)
         if not op:
             return
         record = state.shipped
         db, conv_id = panel._db, conversation.id
 
-        async def save_attempt(outcome):
+        async def save_attempt(command, outcome):
             # UI identity controls where messages appear, not which commit owns
             # a completed run. Never overwrite a replacement review or revision.
             if state.shipped is not record or record.get("commit") != sha:
                 return
             if current():
-                published.record_check(record, sha, command, outcome, revalidate=revalidate)
-                panel._add_system_message(published.summary(record))
+                outcome = published.record_check(
+                    record,
+                    sha,
+                    command,
+                    outcome,
+                    revalidate=revalidate,
+                    prerequisites=links.get(command, ()),
+                )
                 await _save(panel, state, conversation)
             elif db and conv_id:
                 raw = await db.get_review_loop(conv_id)
@@ -443,36 +465,62 @@ def _verification_actions(panel, state):
                         saved.project_key == state.project_key
                         and saved.shipped.get("commit") == sha
                     ):
-                        published.record_check(
-                            saved.shipped, sha, command, outcome, revalidate=revalidate
+                        outcome = published.record_check(
+                            saved.shipped,
+                            sha,
+                            command,
+                            outcome,
+                            revalidate=revalidate,
+                            prerequisites=links.get(command, ()),
                         )
                         await db.set_review_loop(conv_id, saved.to_json())
+            return outcome
 
+        progress = None
+        detail = ""
+        single = len(steps) == 1 and steps[0].custom
         try:
+            if not single:
+                progress = VerificationProgress(panel, sha, steps)
+                progress.open()
             result = await check_snapshot()
             if not current():
+                detail = "The project or commit changed. No checks ran."
                 return
             record.update(result)
             if result["setup_check"] != "checked":
-                panel._add_system_message(
+                detail = (
                     "No command ran. " + published.AmbiguousShell.guidance
                     if result.get("setup_reason") == "ambiguous_shell"
                     else "Cannot verify the committed snapshot. No command ran. Check the original repository and retry verification."
                 )
+                panel._add_system_message(detail)
                 await _save(panel, state, conversation)
                 return
             panel._add_system_message(f"Checking a clean copy of `{sha[:12]}`…")
-            outcome = await published.clean_check(root, sha, command, current)
-            if outcome == "incomplete" and current():
-                panel._add_system_message(
-                    "The command reported zero tests. Check test discovery and retry."
+            if single:
+                command = steps[0].command
+                outcome = await published.clean_check(root, sha, command, current)
+                if outcome:
+                    outcome = await save_attempt(command, outcome)
+                if outcome in ("failed", "incomplete") and current():
+                    panel._add_system_message(guided.guidance(steps[0], outcome))
+            else:
+                await guided.run(
+                    root,
+                    sha,
+                    steps,
+                    current,
+                    progress.update_step,
+                    save_attempt,
+                    lambda: progress.stopping,
                 )
-            if outcome:
-                await save_attempt(outcome)
-        except published.NotRun as error:
-            # Nothing started, so there is no failure to hold against this commit.
             if current():
-                panel._add_system_message(f"Nothing ran and nothing was recorded. {error}")
+                panel._add_system_message(published.summary(record))
+        except published.NotRun as error:
+            detail = f"Nothing ran and nothing was recorded. {error}"
+            if current():
+                panel._add_system_message(detail)
                 await _save(panel, state, conversation)
         except (
             OSError,
@@ -482,13 +530,15 @@ def _verification_actions(panel, state):
             ship.ShipError,
             subprocess.SubprocessError,
         ):
-            await save_attempt("incomplete")
+            if single:
+                await save_attempt(steps[0].key, "incomplete")
+            detail = "Verification did not finish. Check the repository and retry."
             if current():
-                panel._add_system_message(
-                    "The verification command did not finish. Retry the same command."
-                )
+                panel._add_system_message(detail)
         finally:
             _unlock(panel)
+            if progress is not None and not sip.isdeleted(progress):
+                progress.finish_checks(detail)
             if current():
                 await refresh_controls()
 

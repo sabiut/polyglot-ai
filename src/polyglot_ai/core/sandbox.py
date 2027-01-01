@@ -103,6 +103,7 @@ def env_command(
     *,
     reject_assignment: Callable[[str], bool] | None = None,
     on_environment: Callable[[str | None, str | None], None] | None = None,
+    on_directory: Callable[[str], None] | None = None,
 ) -> list[str] | None:
     """Unwrap env without executing it. Unknown syntax cannot establish a check.
 
@@ -142,6 +143,9 @@ def env_command(
                         return None
                     value = parts[at]
                     at += 1
+                if option in ("-C", "--chdir") and on_directory is not None:
+                    on_directory(value)
+                    continue
                 if reject_assignment is not None and (
                     option in ("-C", "--chdir") or "=" in value or reject_assignment(value)
                 ):

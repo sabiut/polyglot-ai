@@ -173,6 +173,53 @@ def parse(owned):
     return Invocation(tuple(words), options, tuple(selectors), uncertain)
 
 
+_INSTALL_SWITCHES = frozenset(
+    {
+        "offline",
+        "prefer-offline",
+        "prefer-online",
+        "audit",
+        "fund",
+        "progress",
+        "ignore-scripts",
+        "foreground-scripts",
+        "legacy-peer-deps",
+        "strict-peer-deps",
+        "package-lock",
+        "install-links",
+        "force",
+        "optional",
+        "production",
+    }
+)
+
+
+def is_install(invocation):
+    """Recognize project installs, never a package argument, dry run or help request.
+
+    Flags are consumed only for classification. Each installer still has its
+    own exact fingerprint and must be explicitly selected before execution.
+    """
+    if invocation.uncertain or invocation.options.get("usage"):
+        return False
+    args = iter(invocation.words)
+    command = None
+    for word in args:
+        name, sep, value = word.partition("=")
+        if name.startswith("--"):
+            flag = name[2:].removeprefix("no-")
+            if flag in _INSTALL_SWITCHES and (not sep or value in {"true", "false"}):
+                continue
+            if name in {"--omit", "--include", "--cache", "--install-strategy"}:
+                value = value if sep else next(args, "")
+                if value and not value.startswith("-"):
+                    continue
+        if command or word not in {"ci", "install", "i", "clean-install"}:
+            return False
+        command = word
+    return bool(command)
+
+
 def _setting_enabled(value):
     """File and environment booleans have different semantics from switches."""
     value = value.strip()
@@ -338,20 +385,30 @@ def read_manifest(manifest):
     return data
 
 
-def workspace_patterns(data):
+def workspace_patterns(data, *, manager="npm"):
     patterns = data.get("workspaces", [])
     if isinstance(patterns, dict):
-        patterns = patterns.get("packages", [])
+        patterns = patterns.get("packages")
     if not isinstance(patterns, list) or len(patterns) > 1024:
         raise ValueError("Uncertain workspace declaration")
     expanded = []
+    exclusions = []
     for pattern in patterns:
         if not isinstance(pattern, str) or len(pattern) > 1024:
             raise ValueError("Invalid workspace pattern")
-        expanded.extend(_brace_alternatives(pattern))
-        if len(expanded) > 1024:
+        if manager == "npm" and pattern.startswith("!"):
+            exclusions.extend(_brace_alternatives(pattern))
+        else:
+            # npm collects exclusions separately. A later declaration cancels
+            # an exclusion only when that declaration itself matches it, before
+            # brace expansion. A broad include does not undo a specific exclusion.
+            if exclusions:
+                parts = tuple(pattern.strip("/").split("/"))
+                exclusions = [p for p in exclusions if not _workspace_match(parts, p[1:])]
+            expanded.extend(_brace_alternatives(pattern))
+        if len(expanded) + len(exclusions) > 1024:
             raise ValueError("Uncertain workspace declaration")
-    return expanded
+    return expanded + exclusions
 
 
 _BRACES = re.compile(r"\{([^{}]*)\}")
@@ -445,6 +502,14 @@ def workspace_packages(project, patterns):
                     pending.append((child, tail if head == "**" else rest))
 
 
+def workspace_owner(package, candidates):
+    """Resolve membership from ancestor declarations, nearest first."""
+    for parent, patterns in candidates:
+        if _workspace_member(patterns, package.relative_to(parent)):
+            return parent
+    return None
+
+
 def _package_folder(folder, root, prefix, standalone):
     """Return the settings owner and the package where npm launches the script."""
     folder = Path(folder).resolve()
@@ -456,21 +521,27 @@ def _package_folder(folder, root, prefix, standalone):
     if prefix is not None:
         return folder, folder
 
-    package = None
-    for candidate in (folder, *folder.parents):
-        manifest = candidate / "package.json"
-        if package is None:
-            if manifest.is_file() or (candidate / "node_modules").is_dir():
-                package = candidate
-                if standalone:
-                    return package, package
-        elif manifest.is_file() and _workspace_member(
-            workspace_patterns(read_manifest(manifest)), package.relative_to(candidate)
-        ):
-            return candidate, package
-        if candidate == root:
-            break
-    return (package or folder), (package or folder)
+    def ancestors():
+        for candidate in (folder, *folder.parents):
+            yield candidate
+            if candidate == root:
+                break
+
+    candidates = ancestors()
+    for package in candidates:
+        if (package / "package.json").is_file() or (package / "node_modules").is_dir():
+            if standalone:
+                return package, package
+            owner = workspace_owner(
+                package,
+                (
+                    (parent, workspace_patterns(read_manifest(parent / "package.json")))
+                    for parent in candidates
+                    if (parent / "package.json").is_file()
+                ),
+            )
+            return owner or package, package
+    return folder, folder
 
 
 def _npm_global_files():

@@ -6630,3 +6630,153 @@ async def test_repaired_service_must_prove_the_original_failed_assertion(tmp_pat
         plan, root, [("I'll retry in the api container.", [(command, output)])], allow=True
     )
     assert (restored.status == PlanStatus.COMPLETED) is proven
+
+
+@pytest.mark.parametrize(
+    "expected,flaky,unexpected,skipped,result",
+    [
+        (0, 0, 0, 1, "skipped"),
+        (0, 0, 0, 0, "empty"),
+        (1, 0, 0, 1, "passed"),
+        (1, 0, 1, 0, "failed"),
+        (0, 1, 0, 0, "passed"),
+        (True, 0, 0, 0, "incomplete"),
+    ],
+)
+@pytest.mark.parametrize(
+    "command",
+    ["npx playwright test", "docker compose run --rm web npx playwright test", "npm run test:e2e"],
+)
+async def test_playwright_json_in_every_verification_path(
+    tmp_path, monkeypatch, command, expected, flaky, unexpected, skipped, result
+):
+    text = json.dumps(
+        {
+            "suites": [{"title": "1 failed 3 passed" + "x" * 11000}],
+            "errors": [],
+            "stats": {
+                "expected": expected,
+                "flaky": flaky,
+                "unexpected": unexpected,
+                "skipped": skipped,
+            },
+        },
+        indent=2,
+    )
+    output = _bounded_output(("> test\n> playwright test\n" + text).encode())
+    assert "1 failed" not in repr(output.runner_results)
+
+    async def run(*args, **kw):
+        return output, 0
+
+    monkeypatch.setattr(Sandbox, "exec_command", run)
+    monkeypatch.setattr(published, "_program_problem", lambda *a: "")
+    passed = result == "passed"
+    status = await published.run_in_copy(tmp_path, command)
+    assert status == ("passed" if passed else "failed" if result == "failed" else "incomplete")
+    review = _result(command, output)
+    assert review["test_result"] == result
+    assert review["passed"] == passed
+    assert bool(review["observations"]) == passed
+    step = _prose_step("Run " + command)
+    check = _observe(step, command, ToolContent(text))
+    assert check["passed"] == passed
+    if passed:
+        assert review["reported_tests"] == expected + flaky
+
+
+@pytest.mark.parametrize(
+    "cmd,proof",
+    [
+        ("npx playwright test", "2 passed (1.1s)"),
+        ("python scripts/smoke_test.py", "PASS functional"),
+    ],
+)
+def test_compose_workflows_reject_a_quiet_entrypoint_across_consumers(cmd, proof):
+    command = "docker compose exec frontend " + cmd
+    for text, passed in [("service online", False), (proof, True)]:
+        assert _result(command, text)["passed"] == passed
+        assert (
+            _observe(_prose_step("Run " + command), command, ToolContent(text))["passed"] == passed
+        )
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "passed", "failed"])
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ('{"event":"boot"}\n', "\n> web@1 posttest:e2e\n> node clean.js\n123\n"),
+        ("npm pretest\n", "\nDone in 1s"),
+        ("", '\n{"event":"done"}'),
+    ],
+)
+async def test_playwright_report_survives_npm_hooks(tmp_path, monkeypatch, before, after, outcome):
+    cmd = "npm run test:e2e"
+    report = {
+        "suites": [{"title": "1 failed\nFAIL persistence"}],
+        "stats": {
+            "expected": int(outcome == "passed"),
+            "unexpected": int(outcome == "failed"),
+            "flaky": 0,
+            "skipped": int(outcome == "skipped"),
+        },
+    }
+    output = before + json.dumps(report, indent=2) + after
+
+    async def run(*a, **kw):
+        return output, 0
+
+    monkeypatch.setattr(Sandbox, "exec_command", run)
+    monkeypatch.setattr(published, "_program_problem", lambda *a: "")
+    assert _result(cmd, output)["test_result"] == outcome
+    assert _observe(_prose_step("Run " + cmd), cmd, ToolContent(output))["passed"] == (
+        outcome == "passed"
+    )
+    head = "c" * 40
+    record = {"commit": head}
+    published.record_check(record, head, cmd, "failed")
+    status = await published.run_in_copy(tmp_path, cmd)
+    published.record_check(record, head, cmd, status)
+    assert bool(published.outstanding(record)) == (outcome != "passed")
+
+
+def test_playwright_json_keeps_harness_failures_outside_the_report():
+    report = json.dumps(
+        {"suites": [], "stats": {"expected": 1, "flaky": 0, "skipped": 0, "unexpected": 0}}
+    )
+    for output in ["FAIL persistence\n" + report, report + "\nFAIL persistence"]:
+        check = _result("npx playwright test", output)
+        assert not check["passed"] and check["failed_goals"] == ["persistence"]
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize(
+    "native", ["# pass 0\n# fail 1", "ℹ fail 1", "# cancelled 1", "Tests: 1 failed, 1 total"]
+)
+async def test_playwright_report_never_masks_failed_native_suite(
+    tmp_path, monkeypatch, first, native
+):
+    command = "npm test"
+    report = json.dumps(
+        {
+            "suites": [{"title": "# fail 1"}],
+            "stats": {"expected": 1, "flaky": 0, "skipped": 0, "unexpected": 0},
+        }
+    )
+    output = "\n".join([native, report] if first else [report, native])
+    assert _result(command, output)["test_result"] == "failed"
+    assert not _observe(_prose_step("Run npm test"), command, ToolContent(output))["passed"]
+
+    async def run(*a, **kw):
+        return output, 0
+
+    monkeypatch.setattr(Sandbox, "exec_command", run)
+    monkeypatch.setattr(published, "_program_problem", lambda *a: "")
+    head = "c" * 40
+    record = {"commit": head}
+    published.record_check(record, head, command, "failed")
+    result = await published.run_in_copy(tmp_path, command)
+    assert published.record_check(record, head, command, result) == "failed"
+    assert published.outstanding(record)
+    output = "# pass 1\n# fail 0\n" + report
+    assert await published.run_in_copy(tmp_path, command) == "passed"
