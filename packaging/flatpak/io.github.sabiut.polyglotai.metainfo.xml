@@ -29,6 +29,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.67" date="2027-01-01">
+      <description>
+        <p>Guided commit verification: after committing or pushing,
+        choose Quick, Recommended or Full to check a clean copy of what
+        was actually committed. The commands and folders are shown
+        before anything runs, one install is shared across workspace
+        members, and independent packages are checked separately.</p>
+        <p>An npm workspace declaration that cannot be read no longer
+        counts as proof of which packages a test run covered.</p>
+      </description>
+    </release>
     <release version="0.18.66" date="2027-01-01">
       <description>
         <p>With Loop on, a new message is now sorted before the review
