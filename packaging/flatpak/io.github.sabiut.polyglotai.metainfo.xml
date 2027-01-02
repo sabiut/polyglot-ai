@@ -29,6 +29,20 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.18.69" date="2027-01-02">
+      <description>
+        <p>The AWS panel has guided setup for first-time use: sign in
+        with the AWS Console, set up AWS SSO or configure access keys.
+        Manage profiles lets you pick an existing profile and verify it
+        without changing its settings.</p>
+        <p>Test connection checks the account identity on its own, and
+        resources are loaded only when you ask. Results from one account
+        or region are kept apart from another.</p>
+        <p>The resource browser can be filtered and narrowed by
+        category, and the costs and usage view explains how to read its
+        results.</p>
+      </description>
+    </release>
     <release version="0.18.68" date="2027-01-01">
       <description>
         <p>Guided commit verification can now prepare a test
