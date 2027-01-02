@@ -23,6 +23,7 @@ from polyglot_ai.core.aws_resources import (  # noqa: E402
     snapshot_name_problem,
 )
 from polyglot_ai.ui.panels.aws_panel import AwsPanel  # noqa: E402
+from tests.ui.test_aws_panel import SAMPLE, with_identity  # noqa: E402
 
 INSTANCE = {
     "type": "rds",
@@ -192,15 +193,18 @@ def panel(qapp, monkeypatch):
         return '{"DBSnapshot": {"DBSnapshotIdentifier": "before-upgrade", "Status": "creating"}}', 0
 
     monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
-    monkeypatch.setattr(aws_cli, "run", run)
+    monkeypatch.setattr(aws_cli, "run", with_identity(run))
     monkeypatch.setattr(
         mod,
         "fetch_overview",
-        lambda p, r, on_part=None: (refreshed.append(r) if p == profile else None) or {},
+        lambda p, r, on_part=None, *, listing=None: (
+            (refreshed.append(r) if p == profile else None) or dict(SAMPLE)
+        ),
     )
     monkeypatch.setattr(AwsPanel, "_FOLLOW_UP_REFRESH_MS", 0)
     widget = AwsPanel()
     widget._profile, widget._region = profile, "eu-west-1"
+    widget._set_identity(SAMPLE["identity"])
     widget.calls, widget.refreshed = calls, refreshed
     return widget
 
@@ -258,7 +262,12 @@ def test_a_refused_snapshot_shows_why_and_does_not_refresh(panel, monkeypatch):
     monkeypatch.setattr(
         aws_cli,
         "run",
-        lambda argv, **kw: ("Error: DBSnapshotAlreadyExists: before-upgrade already exists", 254),
+        with_identity(
+            lambda argv, **kw: (
+                "Error: DBSnapshotAlreadyExists: before-upgrade already exists",
+                254,
+            )
+        ),
     )
     panel._rds_snapshot(INSTANCE)
     assert _pump_until(lambda: "DBSnapshotAlreadyExists" in panel._details.toPlainText())
@@ -284,15 +293,19 @@ def test_the_real_cli_wrapper_gets_exactly_these_arguments(qapp, monkeypatch, tm
     fake.parent.mkdir()
     fake.write_text(
         "#!/bin/sh\n"
+        """if [ "$1" = sts ]; then echo '{"Account":"123456789012","Arn":"arn:aws:iam::123456789012:user/sum"}'; exit 0; fi\n"""
         f'for arg in "$@"; do printf \'%s\\n\' "$arg" >> {log}; done\n'
         'echo \'{"DBSnapshot": {"Status": "creating"}}\'\n'
     )
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}:/usr/bin:/bin")
-    monkeypatch.setattr(mod, "fetch_overview", lambda p, r, on_part=None: {})
+    monkeypatch.setattr(
+        mod, "fetch_overview", lambda p, r, on_part=None, *, listing=None: dict(SAMPLE)
+    )
     monkeypatch.setattr(AwsPanel, "_FOLLOW_UP_REFRESH_MS", 0)
     panel = AwsPanel()
     panel._profile, panel._region = "work", "eu-west-1"
+    panel._set_identity(SAMPLE["identity"])
     _Asked(monkeypatch, panel, name="before-upgrade")
 
     panel._rds_snapshot(INSTANCE)

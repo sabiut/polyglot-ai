@@ -26,7 +26,7 @@ import polyglot_ai.ui.panels.aws_panel as mod  # noqa: E402
 from polyglot_ai.core import aws_cli, aws_redact, panel_state  # noqa: E402
 from polyglot_ai.core.aws_resources import RESOURCE_TYPES  # noqa: E402
 from polyglot_ai.ui.panels.aws_panel import AwsPanel, fetch_more, fetch_overview  # noqa: E402
-from tests.ui.test_aws_panel import SAMPLE, _pump_until, _rows, _section  # noqa: E402
+from tests.ui.test_aws_panel import SAMPLE, _pump_until, _rows, _section, with_identity  # noqa: E402
 
 # ``qapp`` is pytest-qt's, which keeps the one application for the whole run.
 
@@ -51,7 +51,9 @@ class TestARefusedRegion:
     def panel(self, qapp, monkeypatch):
         self.fetched = []
         monkeypatch.setattr(
-            mod, "fetch_overview", lambda p, r, on_part=None: self.fetched.append(r) or dict(SAMPLE)
+            mod,
+            "fetch_overview",
+            lambda p, r, on_part=None, *, listing=None: self.fetched.append(r) or dict(SAMPLE),
         )
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         panel = AwsPanel()
@@ -124,7 +126,7 @@ class TestALateInvoke:
                 return '{"Reservations": [{"Instances": [{"InstanceId": "i-0abc"}]}]}', 0
             return "{}", 0
 
-        monkeypatch.setattr(aws_cli, "run", run)
+        monkeypatch.setattr(aws_cli, "run", with_identity(run))
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         monkeypatch.setattr(mod.QInputDialog, "getMultiLineText", lambda *a, **kw: ("{}", True))
         monkeypatch.setattr(AwsPanel, "_SELECT_DEBOUNCE_MS", 0)
@@ -173,7 +175,9 @@ class TestConfirmationsNameTheAccount:
         self.asked = []
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         monkeypatch.setattr(aws_cli, "run", lambda argv, **kw: ("{}", 0))
-        monkeypatch.setattr(mod, "fetch_overview", lambda p, r, on_part=None: dict(SAMPLE))
+        monkeypatch.setattr(
+            mod, "fetch_overview", lambda p, r, on_part=None, *, listing=None: dict(SAMPLE)
+        )
         monkeypatch.setattr(AwsPanel, "_FOLLOW_UP_REFRESH_MS", 0)
         panel = AwsPanel()
         monkeypatch.setattr(panel, "_ask", lambda title, text: self.asked.append(text) or False)
@@ -201,7 +205,8 @@ class TestConfirmationsNameTheAccount:
 
     def test_nothing_is_claimed_before_the_account_is_known(self, panel):
         panel._ec2_action("stop-instances", "i-0abc", "Stop")
-        assert "Account" not in self.asked[0] and "signed in" not in self.asked[0]
+        assert not self.asked
+        assert "Verify the account" in panel._status_label.text()
 
 
 class TestAddToKubeconfig:
@@ -217,11 +222,12 @@ class TestAddToKubeconfig:
             self.gate.wait(3)
             return self.answer
 
-        monkeypatch.setattr(aws_cli, "run", run)
+        monkeypatch.setattr(aws_cli, "run", with_identity(run))
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         panel = AwsPanel()
         monkeypatch.setattr(panel, "_confirm", lambda title, text: True)
         panel._profile, panel._region = "work", "eu-west-1"
+        panel._on_overview(SAMPLE)
         yield panel
         self.gate.set()
 
@@ -553,7 +559,7 @@ def _paged(pages: dict[str, tuple[list[str], str]], fail: set[str] | None = None
         if argv[:2] == ["lambda", "list-functions"]:
             token = argv[argv.index("--starting-token") + 1] if "--starting-token" in argv else ""
             if fail and token in fail:
-                return "Error: Your AWS session has expired — run `aws sso login`.", 255
+                return "Error: AccessDenied for this listing", 255
             names, following = pages[token]
             answer = {"Functions": [{"FunctionName": name} for name in names]}
             if following:
@@ -664,15 +670,31 @@ class TestLoadMore:
         assert section.text(0) == "▸  Lambda (2+)"
 
     def test_a_refused_page_can_be_asked_for_again(self, qapp, monkeypatch):
-        run = _paged(self.PAGES, fail={"t1"})
+        denied = {"t1"}
+        run = _paged(self.PAGES, fail=denied)
         monkeypatch.setattr(aws_cli, "run", run)
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         panel = AwsPanel()
         panel._on_overview(fetch_overview("default", "us-east-1"))
         panel._on_item_clicked(self._more(panel), 0)
         assert _pump_until(lambda: "Couldn't load more Lambda" in panel._status_label.text())
-        assert "session has expired" in panel._status_label.text()
+        assert "AccessDenied" in panel._status_label.text()
         assert _rows(panel)["Lambda (2+)"] == ["a", "b", "Load more…  (the first 2 are shown)"]
+        denied.clear()
+        panel._on_item_clicked(self._more(panel), 0)
+        assert _pump_until(lambda: "Lambda (4+)" in _rows(panel))
+
+    def test_expired_page_clears_old_account_instead_of_reusing_token(self, panel, monkeypatch):
+        def run(argv, **kw):
+            if "--starting-token" in argv:
+                return "Error: Your AWS session has expired — run `aws sso login`.", 255
+            return self.run(argv, **kw)
+
+        monkeypatch.setattr(aws_cli, "run", run)
+        panel._on_item_clicked(self._more(panel), 0)
+        assert _pump_until(lambda: panel._recovery.title.text() == "Session expired")
+        assert not panel._context.authenticated
+        assert not panel._overview["tokens"] and not panel._overview["lambda"]
 
     def test_a_page_that_arrives_after_a_refresh_is_dropped(self, qapp, monkeypatch):
         gate = threading.Event()
@@ -746,7 +768,9 @@ class TestLoadMore:
         panel._pending = {"lambda"}
 
         def accept_after_switch(*args):
-            panel._on_part("identity", {"Account": "999900001111"})
+            panel._on_part(
+                "identity", {"Account": "999900001111", "Arn": "arn:aws:iam::999900001111:root"}
+            )
             return True
 
         monkeypatch.setattr(panel, "_ask", accept_after_switch)
@@ -762,7 +786,9 @@ class TestLoadMore:
 
     def test_switch_during_payload_entry_cancels_invoke(self, panel, monkeypatch):
         def switch(*args):
-            panel._on_part("identity", {"Account": "999900001111"})
+            panel._on_part(
+                "identity", {"Account": "999900001111", "Arn": "arn:aws:iam::999900001111:root"}
+            )
             return "{}", True
 
         monkeypatch.setattr(mod.QInputDialog, "getMultiLineText", switch)
@@ -775,7 +801,9 @@ class TestLoadMore:
             mod, "run_in_thread", lambda work, done, failed, **kw: callbacks.append(done)
         )
         panel._load_more("lambda")
-        panel._on_part("identity", {"Account": "999900001111"})
+        panel._on_part(
+            "identity", {"Account": "999900001111", "Arn": "arn:aws:iam::999900001111:root"}
+        )
         callbacks[0]({"rows": [{"id": "old", "label": "old"}], "token": "old-token"})
         assert not panel._overview["lambda"] and not panel._overview["tokens"]
         assert not panel._loading_more

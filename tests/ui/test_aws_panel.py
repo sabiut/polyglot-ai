@@ -6,6 +6,7 @@ No AWS calls are made — ``aws_cli.run`` is stubbed.
 from __future__ import annotations
 
 import os
+import json
 import time
 
 import pytest
@@ -127,6 +128,17 @@ def _section(panel: AwsPanel, key: str):
     raise AssertionError(f"no section {key}")
 
 
+def with_identity(run):
+    """Add the verified sample caller to a service-only CLI stub."""
+
+    def wrapped(argv, **kw):
+        if argv[:2] == ["sts", "get-caller-identity"]:
+            return json.dumps(SAMPLE["identity"]), 0
+        return run(argv, **kw)
+
+    return wrapped
+
+
 class TestOverviewRendering:
     def test_populates_sections_and_identity(self, qapp):
         panel = AwsPanel()
@@ -178,7 +190,7 @@ class TestDetails:
             calls.append((list(argv), kw))
             return '{"FunctionName": "api-handler", "Runtime": "python3.12"}', 0
 
-        monkeypatch.setattr(aws_cli, "run", fake_run)
+        monkeypatch.setattr(aws_cli, "run", with_identity(fake_run))
         panel = AwsPanel()
         panel._profile, panel._region = "work", "eu-west-1"
         panel._on_overview(SAMPLE)
@@ -202,7 +214,7 @@ class TestDetails:
             seen["argv"] = list(argv)
             return "2025-01-01 10:00:00   12 Bytes hello.txt", 0
 
-        monkeypatch.setattr(aws_cli, "run", fake_run)
+        monkeypatch.setattr(aws_cli, "run", with_identity(fake_run))
         panel = AwsPanel()
         panel._on_overview(SAMPLE)
         bucket_item = _section(panel, "s3").child(0)
@@ -229,7 +241,7 @@ class TestFetchOverview:
     def test_sections_fail_independently(self, monkeypatch):
         def fake_run(argv, **kw):
             if argv[:2] == ["sts", "get-caller-identity"]:
-                return '{"Account": "1", "Arn": "arn:aws:iam::1:user/x"}', 0
+                return '{"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/sum"}', 0
             if argv[0] == "lambda":
                 return (
                     '{"Functions": [{"FunctionName": "f", "Runtime": "python3.12", "LastModified": "2026-09-01T10:00:00"}]}',
@@ -268,7 +280,10 @@ class TestMainWindowWiring:
 # ── More resources, readable details, findable sections ──────────────
 
 CANNED = {
-    ("sts", "get-caller-identity"): '{"Account": "1", "Arn": "arn:aws:iam::1:user/x"}',
+    (
+        "sts",
+        "get-caller-identity",
+    ): '{"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/sum"}',
     ("ec2", "describe-instances"): '{"Reservations": []}',
     ("lambda", "list-functions"): '{"Functions": []}',
     ("ecs", "list-clusters"): '{"clusterArns": ["arn:aws:ecs:r:1:cluster/prod"]}',
@@ -397,9 +412,11 @@ class TestSummaries:
         monkeypatch.setattr(
             aws_cli,
             "run",
-            lambda argv, **kw: (
-                '{"FunctionName": "api-handler", "Runtime": "python3.12", "MemorySize": 128}',
-                0,
+            with_identity(
+                lambda argv, **kw: (
+                    '{"FunctionName": "api-handler", "Runtime": "python3.12", "MemorySize": 128}',
+                    0,
+                )
             ),
         )
         panel = AwsPanel()
@@ -478,11 +495,14 @@ def test_stale_overview_does_not_overwrite_newer(qapp, monkeypatch):
     gate = threading.Event()
     calls = []
 
-    def slow_fetch(profile, region, on_part=None):
+    def slow_fetch(profile, region, on_part=None, *, listing=None):
         calls.append(region)
         if region == "us-east-1":
             gate.wait(2)  # the first fetch finishes last
-        return dict(SAMPLE, identity={"Account": region, "Arn": "arn:aws:iam::1:user/x"})
+        return dict(
+            SAMPLE,
+            identity={"Account": "123456789012", "Arn": f"arn:aws:iam::123456789012:user/{region}"},
+        )
 
     import polyglot_ai.ui.panels.aws_panel as mod
 
@@ -517,7 +537,7 @@ class TestDetailsFollowTheTree:
     def test_refresh_without_the_row_marks_details_as_gone(self, qapp, monkeypatch):
         """The screenshot bug: a deleted database stayed in the details pane
         as if current, with a live Console button."""
-        monkeypatch.setattr(aws_cli, "run", _describe_by_argv)
+        monkeypatch.setattr(aws_cli, "run", with_identity(_describe_by_argv))
         panel = AwsPanel()
         panel._on_overview(SAMPLE)
         panel._tree.setCurrentItem(_section(panel, "lambda").child(0))
@@ -540,7 +560,7 @@ class TestDetailsFollowTheTree:
                 '{"FunctionName": "api-handler", "Runtime": "python3.13"}',
             ]
         )
-        monkeypatch.setattr(aws_cli, "run", lambda argv, **kw: (next(outputs), 0))
+        monkeypatch.setattr(aws_cli, "run", with_identity(lambda argv, **kw: (next(outputs), 0)))
         panel = AwsPanel()
         panel._on_overview(SAMPLE)
         panel._tree.setCurrentItem(_section(panel, "lambda").child(0))
@@ -568,11 +588,17 @@ class TestDetailsFollowTheTree:
             describe_gate.wait(2)
             return '{"FunctionName": "api-handler", "Runtime": "python3.12"}', 0
 
-        def slow_fetch(profile, region, on_part=None):
+        def slow_fetch(profile, region, on_part=None, *, listing=None):
             fetch_gate.wait(2)
-            return dict(SAMPLE, identity={"Account": region, "Arn": "arn:aws:iam::1:user/x"})
+            return dict(
+                SAMPLE,
+                identity={
+                    "Account": "123456789012",
+                    "Arn": f"arn:aws:iam::123456789012:user/{region}",
+                },
+            )
 
-        monkeypatch.setattr(aws_cli, "run", slow_describe)
+        monkeypatch.setattr(aws_cli, "run", with_identity(slow_describe))
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         monkeypatch.setattr(mod, "fetch_overview", slow_fetch)
         panel = AwsPanel()
@@ -598,7 +624,7 @@ class TestDetailsFollowTheTree:
         assert "Lambda (1)" in _rows(panel)
 
     def test_send_to_ai_names_the_context_the_details_came_from(self, qapp, monkeypatch):
-        monkeypatch.setattr(aws_cli, "run", _describe_by_argv)
+        monkeypatch.setattr(aws_cli, "run", with_identity(_describe_by_argv))
         panel = AwsPanel()
         sent = []
 
@@ -623,7 +649,9 @@ class TestRegionField:
 
         self.fetched = []
         monkeypatch.setattr(
-            mod, "fetch_overview", lambda p, r, on_part=None: self.fetched.append(r) or dict(SAMPLE)
+            mod,
+            "fetch_overview",
+            lambda p, r, on_part=None, *, listing=None: self.fetched.append(r) or dict(SAMPLE),
         )
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
         panel = AwsPanel()
@@ -675,10 +703,12 @@ class TestActionsRefreshTheTree:
 
         self.fetched, self.prompts = [], []
         monkeypatch.setattr(
-            mod, "fetch_overview", lambda p, r, on_part=None: self.fetched.append(r) or dict(SAMPLE)
+            mod,
+            "fetch_overview",
+            lambda p, r, on_part=None, *, listing=None: self.fetched.append(r) or dict(SAMPLE),
         )
         monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
-        monkeypatch.setattr(aws_cli, "run", _describe_by_argv)
+        monkeypatch.setattr(aws_cli, "run", with_identity(_describe_by_argv))
         monkeypatch.setattr(AwsPanel, "_FOLLOW_UP_REFRESH_MS", 0)
         panel = AwsPanel()
         monkeypatch.setattr(
@@ -712,7 +742,7 @@ class TestActionsRefreshTheTree:
                 gate.wait(2)
             return _describe_by_argv(argv, **kw)
 
-        monkeypatch.setattr(aws_cli, "run", run)
+        monkeypatch.setattr(aws_cli, "run", with_identity(run))
         panel._ec2_action("stop-instances", "i-0abc", "Stop")
         panel._tree.setCurrentItem(_section(panel, "lambda").child(0))  # pane moves on
         assert _pump_until(lambda: "python3.12" in panel._details.toPlainText())
@@ -723,7 +753,9 @@ class TestActionsRefreshTheTree:
         assert panel._details_title.text() == "LAMBDA — api-handler"  # not overwritten
 
     def test_a_failed_action_does_not_refresh(self, panel, monkeypatch):
-        monkeypatch.setattr(aws_cli, "run", lambda argv, **kw: ("Error: Access denied", 254))
+        monkeypatch.setattr(
+            aws_cli, "run", with_identity(lambda argv, **kw: ("Error: Access denied", 254))
+        )
         panel._ec2_action("stop-instances", "i-0abc", "Stop")
         assert _pump_until(lambda: "Access denied" in panel._details.toPlainText())
         _pump_until(lambda: False, timeout_s=0.2)
@@ -759,7 +791,7 @@ class TestTruncatedListings:
 
         def run(argv, **kw):
             if argv[:2] == ["sts", "get-caller-identity"]:
-                return '{"Account": "1", "Arn": "arn:aws:iam::1:user/x"}', 0
+                return '{"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/sum"}', 0
             if argv[:2] == ["lambda", "list-functions"]:
                 return json.dumps({"Functions": [{"FunctionName": "f"}], "NextToken": "abc"}), 0
             if argv[:2] == ["ecs", "list-clusters"]:
@@ -836,7 +868,7 @@ class TestS3Details:
 
     def test_summary_sits_above_the_listing(self, qapp, monkeypatch):
         run, calls = self._run()
-        monkeypatch.setattr(aws_cli, "run", run)
+        monkeypatch.setattr(aws_cli, "run", with_identity(run))
         panel = AwsPanel()
         panel._region = "us-east-1"  # the bucket lives elsewhere
         self._open_bucket(panel)
@@ -855,7 +887,7 @@ class TestS3Details:
 
     def test_facts_show_even_when_the_listing_is_refused(self, qapp, monkeypatch):
         run, _ = self._run(ls=("Error: Access denied — not allowed to call ListObjectsV2.", 254))
-        monkeypatch.setattr(aws_cli, "run", run)
+        monkeypatch.setattr(aws_cli, "run", with_identity(run))
         panel = AwsPanel()
         self._open_bucket(panel)
         assert _pump_until(lambda: "Access denied" in panel._details.toPlainText())
@@ -871,7 +903,7 @@ def test_arrowing_through_rows_describes_only_where_it_stops(qapp, monkeypatch):
         calls.append(list(argv))
         return _describe_by_argv(argv, **kw)
 
-    monkeypatch.setattr(aws_cli, "run", run)
+    monkeypatch.setattr(aws_cli, "run", with_identity(run))
     panel = AwsPanel()
     panel._on_overview(SAMPLE)
     ec2 = _section(panel, "ec2")
@@ -885,8 +917,11 @@ def test_arrowing_through_rows_describes_only_where_it_stops(qapp, monkeypatch):
 
 def test_lambda_log_tail_uses_the_functions_own_log_group(qapp, monkeypatch):
     calls = []
-    monkeypatch.setattr(aws_cli, "run", lambda argv, **kw: calls.append(list(argv)) or ("", 0))
+    monkeypatch.setattr(
+        aws_cli, "run", with_identity(lambda argv, **kw: calls.append(list(argv)) or ("", 0))
+    )
     panel = AwsPanel()
+    panel._on_overview(SAMPLE)
     panel._tail_lambda_logs({"name": "api-handler", "log_group": "/custom/api"})
     panel._tail_lambda_logs({"name": "old-fn"})
     assert _pump_until(lambda: len(calls) == 2)
@@ -896,7 +931,9 @@ def test_lambda_log_tail_uses_the_functions_own_log_group(qapp, monkeypatch):
 def test_panel_publishes_its_selection_for_the_ai_tools(qapp, monkeypatch):
     import polyglot_ai.ui.panels.aws_panel as mod
 
-    monkeypatch.setattr(mod, "fetch_overview", lambda p, r, on_part=None: dict(SAMPLE))
+    monkeypatch.setattr(
+        mod, "fetch_overview", lambda p, r, on_part=None, *, listing=None: dict(SAMPLE)
+    )
     monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
     panel = AwsPanel()
     assert panel_state.get_aws_context() is None  # nothing until the panel is used

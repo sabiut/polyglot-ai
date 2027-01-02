@@ -33,6 +33,22 @@ See [account setup and CLI requirements](#configuration) and [model selection](w
 
 Open **View → AWS** (`Ctrl+Shift+W`). Polyglot uses your installed AWS CLI. Choose a profile and region, check the displayed account ID and role, then select a resource to see its summary and CLI output.
 
+**First time using AWS?** Choose **Sign in with AWS Console**, **Set up AWS SSO** or **Configure access keys**. [Guided setup](wiki/AWS.md#connect-your-account) shows the command and opens a separate terminal for the AWS CLI. After setup, Polyglot verifies the selected profile and loads its resources. Keep credentials and browser codes out of chat.
+
+Choose **Connection → Add AWS account** to create another local profile or **Manage profiles** to switch or update one. An update requires confirmation. Use a different profile name when changing sign-in methods. If your Console session expires, choose **Sign in again**. Polyglot checks the original account and role settings before reconnecting.
+
+Use **Expand resources** beside Refresh to open the live tree and details side by side. After resources load, choose [**Costs and usage**](wiki/AWS.md#costs-and-usage) to review spending by service, AWS idle recommendations and recent activity. Only **Run report** requests report data. Filters and production label updates in both windows work locally. AWS may charge for API requests. The activity summary separates zero readings from missing or unavailable metrics.
+
+Use **Connection** to test your identity, reload profiles or sign in with AWS SSO. If a connection fails, the panel offers [recovery steps](wiki/AWS.md#recover-a-connection) and an optional diagnostic chat draft. Filter by resource group or ID and [mark production accounts](wiki/AWS.md#protect-a-production-account) for a warning before confirming changes.
+
+If the initial AWS identity check times out, Polyglot retries once with the same profile and region. Each attempt has a 15-second countdown and a **Cancel** button. **Test connection** stays identity-only on retry. Diagnostics distinguish local errors from connection problems reported by the AWS CLI.
+
+The panel verifies the caller before showing each batch of resources and before launching a confirmed action. If the caller changes or an AWS service reports expired credentials, the panel discards interrupted reads and blocks pending changes and [Session Manager](wiki/AWS.md#connect-to-ec2-with-session-manager) launches. After reconnecting, check the account and request the logs, action or session again.
+
+Session Manager opens a dedicated local terminal using the verified AWS CLI environment. Refreshing the same account keeps session status visible and preserves action results, including Lambda logs, for the selected resource. Switching accounts clears the panel’s search history, closes private details windows and stops its local sessions.
+
+Quitting stops the panel’s local discovery, read and SSO login commands. It also cancels pending session launches and actions still awaiting verification. Check AWS before repeating a change that was already submitted.
+
 | Task | What you can do |
 | --- | --- |
 | Investigate an incident | See firing CloudWatch alarms first, inspect target health, and read the last hour of Lambda logs. |

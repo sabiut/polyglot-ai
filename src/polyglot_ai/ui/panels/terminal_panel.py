@@ -102,6 +102,7 @@ class TerminalWidget(QWidget):
         # explorer into the terminal — pastes the absolute path so a
         # "cd " or "cat " prefix becomes a working command.
         self.setAcceptDrops(True)
+        self.auto_copy = True
 
         self._font_size = _DEFAULT_FONT_SIZE
         self._font = QFont("Monospace", self._font_size)
@@ -547,7 +548,7 @@ class TerminalWidget(QWidget):
                     self._sel_end = (row, len(self._lines[row]))
                     self._selecting = False
                     self.update()
-                    if self._has_selection():
+                    if self.auto_copy and self._has_selection():
                         self._copy_selection()
                 return
 
@@ -578,7 +579,7 @@ class TerminalWidget(QWidget):
             # Auto-copy on release — matches gnome-terminal / kitty /
             # alacritty behaviour. Users expect the clipboard to have
             # the selection without an explicit Ctrl+Shift+C.
-            if self._has_selection():
+            if self.auto_copy and self._has_selection():
                 self._copy_selection()
         super().mouseReleaseEvent(event)
 
@@ -603,7 +604,7 @@ class TerminalWidget(QWidget):
                 self._sel_end = (row, end)
                 self._selecting = False
                 self.update()
-                if self._has_selection():
+                if self.auto_copy and self._has_selection():
                     self._copy_selection()
         super().mouseDoubleClickEvent(event)
 
@@ -922,7 +923,7 @@ class TerminalWidget(QWidget):
         """Copy selected text to clipboard, or entire screen if no selection."""
         if self._has_selection():
             text = self._get_selected_text()
-        elif self._emulator:
+        elif self._emulator and self.auto_copy:
             # Fallback: copy entire visible screen
             lines = self._emulator.get_lines()
             text_lines = []

@@ -245,7 +245,7 @@ class TestFilledColumns:
 
         def run(argv, **kw):
             if argv[:2] == ["sts", "get-caller-identity"]:
-                return '{"Account": "1", "Arn": "arn:aws:iam::1:user/x"}', 0
+                return '{"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/sum"}', 0
             if argv[:2] == ["dynamodb", "list-tables"]:
                 return '{"TableNames": ["sessions"]}', 0
             if argv[:2] == ["dynamodb", "describe-table"]:

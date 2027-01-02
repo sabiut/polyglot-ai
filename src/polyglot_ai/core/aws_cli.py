@@ -2,18 +2,25 @@
 
 Everything goes through the user's own ``aws`` binary, so credentials,
 SSO sessions, ``aws-vault`` and MFA all work exactly as they do in a
-terminal — Polyglot never reads ``~/.aws/credentials`` itself.
+terminal. Only profile metadata is used for the profile chooser.
 """
 
 from __future__ import annotations
 
 import configparser
+import hashlib
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event, Lock
+
+from polyglot_ai.core.aws_connection import Issue, diagnose
 
 # Commonly used regions, in rough order of popularity. The region combo
 # is editable so anything else can be typed.
@@ -90,59 +97,229 @@ def aws_available() -> bool:
     return shutil.which("aws") is not None
 
 
-def list_profiles() -> list[str]:
-    """Profiles from ~/.aws/config and ~/.aws/credentials (no subprocess).
+@dataclass(frozen=True)
+class Profile:
+    """Only retain metadata used for selection and setup, never key material."""
 
-    Reading the INI files directly is instant and works even when the
-    CLI is missing; ``aws configure list-profiles`` takes ~300 ms of
-    Python startup every call.
-    """
-    profiles: list[str] = []
-    home = Path(os.environ.get("AWS_CONFIG_FILE") or "~/.aws/config").expanduser()
-    creds = Path(os.environ.get("AWS_SHARED_CREDENTIALS_FILE") or "~/.aws/credentials").expanduser()
-    for path in (home, creds):
-        if not path.is_file():
-            continue
-        parser = configparser.ConfigParser(interpolation=None)
+    name: str
+    region: str = ""
+    providers: frozenset[str] = frozenset()
+    source: str = ""
+    sso_key: str = ""
+    identity: bytes = field(default=b"", repr=False)
+
+    def conflict(self, method: str) -> str:
+        if self.providers - {method}:
+            return (
+                f"This profile already uses {', '.join(sorted(self.providers))}. "
+                "The AWS CLI can keep the old sign-in settings. Use a new profile name "
+                "or choose the existing sign-in method."
+            )
+        return ""
+
+
+def _profile_name(section: str) -> str:
+    """AWS config headers use shell-like quoting. Credentials headers are literal."""
+    if section == "default":
+        return section
+    if not section.startswith("profile"):
+        return ""
+    try:
+        parts = shlex.split(section)
+    except ValueError:
+        return ""
+    return parts[1] if len(parts) == 2 and parts[0] == "profile" else ""
+
+
+_PROFILE_FILES = {
+    "AWS_CONFIG_FILE": "~/.aws/config",
+    "AWS_SHARED_CREDENTIALS_FILE": "~/.aws/credentials",
+}
+
+
+def _profile_paths(cwd: str | None = None) -> dict[str, str]:
+    """Freeze the same absolute paths for discovery, CLI reads and interactive writes."""
+    paths = {}
+    for key, default in _PROFILE_FILES.items():
+        path = os.path.expanduser(os.path.expandvars(os.environ.get(key) or default))
+        paths[key] = (
+            os.path.join(os.path.abspath(cwd or "."), path) if not os.path.isabs(path) else path
+        )
+    return paths
+
+
+def _profile_identity(previous: Profile, fields, parser, session: str) -> bytes:
+    """Compare account selectors without keeping ARNs, keys or login URLs in the UI."""
+    selectors = [
+        fields.get(key, "").strip()
+        for key in (
+            "login_session",
+            "role_arn",
+            "sso_account_id",
+            "sso_role_name",
+            "sso_start_url",
+            "sso_region",
+            "aws_access_key_id",
+        )
+    ]
+    if session:
+        section = f"sso-session {session}"
+        selectors.extend(
+            parser.get(section, key, fallback="") for key in ("sso_start_url", "sso_region")
+        )
+    return hashlib.sha256(previous.identity + repr(selectors).encode()).digest()
+
+
+def profiles(*, strict: bool = False, runtime: CliRuntime | None = None) -> dict[str, Profile]:
+    """Read config and credentials once per decision, including shared source profiles."""
+    env = runtime.env if runtime else os.environ
+    region = env.get("AWS_REGION") or env.get("AWS_DEFAULT_REGION")
+    result: dict[str, Profile] = {}
+    paths = runtime.env if runtime else _profile_paths()
+    for key, default in _PROFILE_FILES.items():
+        credentials = key == "AWS_SHARED_CREDENTIALS_FILE"
+        path = Path(paths.get(key) or default).expanduser()
+        if runtime and not path.is_absolute():
+            path = Path(runtime.cwd) / path
+        parser = configparser.ConfigParser(interpolation=None, default_section="")
         try:
-            parser.read(path, encoding="utf-8")
-        except (configparser.Error, OSError):
+            if path.exists() and not path.is_file():
+                raise OSError("Not a regular file")
+            with path.open(encoding="utf-8") as stream:
+                parser.read_file(stream)
+        except FileNotFoundError:
+            continue
+        except (configparser.Error, OSError, UnicodeError):
+            if strict:
+                raise ValueError("Cannot read the AWS configuration or credentials file.") from None
             continue
         for section in parser.sections():
-            if path == creds:
-                name = section  # every section of the credentials file is a profile
-            elif section == "default":
-                name = section
-            elif section.startswith("profile "):
-                name = section[len("profile ") :].strip()
-            else:
-                # ``[sso-session x]``, ``[services x]``, ``[plugins]``… are
-                # settings, not profiles; listing them offered choices
-                # that can only fail.
+            name = section if credentials else _profile_name(section)
+            if not name:
                 continue
-            if name and name not in profiles:
-                profiles.append(name)
-    if "default" in profiles:
-        profiles.remove("default")
-        profiles.insert(0, "default")
-    return profiles
+            previous = result.get(name, Profile(name))
+            if strict and not credentials and name in result:
+                raise ValueError("Ambiguous AWS profile")
+            fields = parser[section]
+            providers = set(previous.providers)
+            session = fields.get("sso_session", "").strip()
+            url = fields.get("sso_start_url", "").strip()
+            sso_key = previous.sso_key
+            if session or url:
+                providers.add("AWS SSO")
+                sso_key = (
+                    "session:" + session
+                    if session
+                    else "legacy:" + hashlib.sha256(url.encode()).hexdigest()
+                )
+            if "login_session" in fields:
+                providers.add("AWS Console")
+            if "aws_access_key_id" in fields or "aws_secret_access_key" in fields:
+                providers.add("access keys")
+            if "aws_session_token" in fields or "aws_security_token" in fields:
+                providers.add("temporary credentials")
+            if "credential_process" in fields:
+                providers.add("a credential process")
+            if any(
+                k in fields
+                for k in (
+                    "role_arn",
+                    "source_profile",
+                    "credential_source",
+                    "web_identity_token_file",
+                )
+            ):
+                providers.add("an assumed role")
+            result[name] = Profile(
+                name,
+                region or fields.get("region", "").strip() or previous.region,
+                frozenset(providers),
+                fields.get("source_profile", previous.source).strip(),
+                sso_key,
+                _profile_identity(previous, fields, parser, session),
+            )
+    return result
+
+
+def list_profiles(*, strict: bool = False) -> list[str]:
+    """Profiles from both local AWS files, in CLI order with default first."""
+    return sorted(profiles(strict=strict), key=lambda name: name != "default")
 
 
 def profile_region(profile: str) -> str:
-    """The region configured for ``profile`` (or ``AWS_DEFAULT_REGION``), else ''."""
-    env = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
-    if env:
-        return env
-    home = Path(os.environ.get("AWS_CONFIG_FILE") or "~/.aws/config").expanduser()
-    if not home.is_file():
-        return ""
-    parser = configparser.ConfigParser(interpolation=None)
-    try:
-        parser.read(home, encoding="utf-8")
-    except (configparser.Error, OSError):
-        return ""
-    section = "default" if profile in ("", "default") else f"profile {profile}"
-    return parser.get(section, "region", fallback="").strip()
+    """Resolve environment overrides even when there is no local profile yet."""
+    return (
+        os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or profiles().get(profile or "default", Profile(profile)).region
+    )
+
+
+def login_chain(profile: str, catalog: dict[str, Profile]) -> tuple[Profile, ...]:
+    """Include intermediate assumed roles in the sign-in confirmation."""
+    seen = set()
+    chain = []
+    name = profile or "default"
+    while name and name not in seen:
+        seen.add(name)
+        item = catalog.get(name)
+        if not item:
+            break
+        chain.append(item)
+        if item.sso_key or "AWS Console" in item.providers:
+            break
+        name = item.source
+    return tuple(chain)
+
+
+def _login_source(profile: str) -> Profile | None:
+    chain = login_chain(profile, profiles())
+    return chain[-1] if chain else None
+
+
+def sso_profile(profile: str) -> str:
+    """The profile to log in to, including an SSO source of an assumed role."""
+    return sso_target(profile)[0]
+
+
+def sso_target(profile: str) -> tuple[str, str]:
+    source = _login_source(profile)
+    return (source.name, source.sso_key) if source and source.sso_key else ("", "")
+
+
+def console_target(profile: str) -> str:
+    source = _login_source(profile)
+    return source.name if source and source.providers == {"AWS Console"} else ""
+
+
+@dataclass(frozen=True)
+class LoginRecovery:
+    sso: str = ""
+    session: str = ""
+    console: str = ""
+    onboarding: bool = False
+
+
+def login_recovery(profile: str, issue: Issue) -> LoginRecovery:
+    """Offer a renewal for the configured provider. Never start a login on error."""
+    sso, session = sso_target(profile)
+    if sso:
+        return LoginRecovery(sso, session)
+    if issue.offers_login:
+        console = console_target(profile)
+        if console:
+            return LoginRecovery(console=console)
+    return LoginRecovery(onboarding=issue.kind == "credentials")
+
+
+def sign_in(profile: str, *, processes: CliProcesses | None = None) -> bool:
+    """Explicit, interactive browser login. Never expose login URLs or codes."""
+    if not profile or profile.startswith("-"):
+        return False
+    _, code = run(
+        ["sso", "login"], profile=profile, json_output=False, timeout=180, processes=processes
+    )
+    return code == 0
 
 
 def split_command(command: str) -> list[str]:
@@ -416,13 +593,8 @@ def explain_error(stderr: str) -> str:
     """Turn the CLI's stderr into a one-line hint the user can act on."""
     text = (stderr or "").strip()
     low = text.lower()
-    if "unable to locate credentials" in low or "no credentials" in low:
-        return "No AWS credentials found — run `aws configure` or `aws sso login`."
-    if "expiredtoken" in low or "token has expired" in low or "sso session" in low:
-        return "Your AWS session has expired — run `aws sso login` (or refresh your credentials)."
-    if "could not connect to the endpoint" in low or "endpoint url" in low:
-        return "Couldn't reach AWS — check the region and your network connection."
-    if "accessdenied" in low or "not authorized" in low or "unauthorizedoperation" in low:
+    issue = diagnose(text)
+    if issue.kind == "denied":
         # Name what was refused: it is the one thing needed to fix the policy.
         action = re.search(r"not authorized to perform: ([A-Za-z0-9-]+:[A-Za-z0-9*]+)", text)
         if action:
@@ -431,12 +603,125 @@ def explain_error(stderr: str) -> str:
         if operation:
             return f"Access denied — this profile isn't allowed to call {operation.group(1)}."
         return "Access denied — this profile lacks permission for that call."
+    if issue.kind != "unknown":
+        return issue.hint
     if "invalid choice" in low or "argument command: invalid" in low:
         return "Unknown AWS command — check the service and sub-command names."
-    if "you must specify a region" in low:
-        return "No region set — pick one above or run `aws configure`."
-    first = text.splitlines()[0] if text else "Unknown error"
-    return first[:200]
+    # These codes carry meaning for resource summaries. Vendor messages and
+    # credential helper stderr can contain arbitrary private data, even on line one.
+    for code in (
+        "DBSnapshotAlreadyExists",
+        "DBClusterSnapshotAlreadyExists",
+        "LifecyclePolicyNotFoundException",
+        "RepositoryPolicyNotFoundException",
+        "NoSuchPublicAccessBlockConfiguration",
+        "ServerSideEncryptionConfigurationNotFound",
+    ):
+        if code in text:
+            return code
+    if "ResourceNotFoundException" in text:
+        if "No cluster found" in text:
+            return "ResourceNotFoundException: No cluster found."
+        return "ResourceNotFoundException: AWS could not find this resource."
+    return issue.hint
+
+
+@dataclass(frozen=True)
+class CliRuntime:
+    """One local AWS executable and process environment for STS and interactive SSM."""
+
+    executable: str
+    cwd: str
+    env: dict[str, str] = field(repr=False)
+
+    @classmethod
+    def capture(cls) -> CliRuntime:
+        cwd = os.getcwd()
+        env = dict(
+            os.environ,
+            AWS_PAGER="",
+            TERM="xterm-256color",
+            COLORTERM="truecolor",
+            **_profile_paths(cwd),
+        )
+        executable = shutil.which("aws", path=env.get("PATH"))
+        if not executable:
+            raise FileNotFoundError("AWS CLI not installed")
+        return cls(os.path.abspath(executable), cwd, env)
+
+    def version(self) -> tuple[int, int, int] | None:
+        """Probe only when the user opens profile setup. Never display raw CLI output."""
+        try:
+            result = subprocess.run(
+                [self.executable, "--version"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                cwd=self.cwd,
+                env=self.env,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        match = re.search(rb"aws-cli/(\d+)\.(\d+)\.(\d+)", result.stdout)
+        if result.returncode or not match:
+            return None
+        return tuple(map(int, match.groups()))
+
+
+class CliProcesses:
+    """One cancellable group of CLI reads or logins. Never owns submitted mutations."""
+
+    def __init__(self) -> None:
+        self.stopped = Event()
+        self._lock = Lock()
+        self._active: set[subprocess.Popen] = set()
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            pass  # Already exited, the worker will reap it.
+
+    def stop(self) -> None:
+        # Serialize shutdown with registration. The worker drains the pipes and
+        # reaps its own child, so the GUI never joins a discovery thread.
+        with self._lock:
+            self.stopped.set()
+            for proc in self._active:
+                self._kill(proc)
+
+    def execute(self, cmd, *, timeout, env, cwd) -> subprocess.CompletedProcess:
+        with self._lock:
+            if self.stopped.is_set():
+                return subprocess.CompletedProcess(cmd, 130, "", "AWS request cancelled")
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=cwd,
+                start_new_session=os.name == "posix",
+            )
+            self._active.add(proc)
+        try:
+            with proc:
+                try:
+                    stdout, stderr = proc.communicate(timeout=timeout)
+                except BaseException:
+                    self._kill(proc)
+                    raise
+                return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+        finally:
+            with self._lock:
+                self._active.discard(proc)
 
 
 def run(
@@ -447,31 +732,44 @@ def run(
     timeout: int = 30,
     json_output: bool = True,
     cwd: str | None = None,
+    before_launch: Callable[[], None] | None = None,
+    runtime: CliRuntime | None = None,
+    processes: CliProcesses | None = None,
 ) -> tuple[str, int]:
     """Run ``aws <args>`` synchronously; returns (stdout-or-stderr, returncode).
 
     Runs on whatever thread calls it — the panel uses the thread
     bridge, the AI tool uses ``asyncio.to_thread``. ``cwd`` sets the
-    working directory relative paths resolve against.
+    working directory relative paths resolve against. A caller can raise in
+    before_launch to cancel after CLI preparation, before process creation.
     """
-    if not aws_available():
+    if runtime is None and not aws_available():
         return "Error: the AWS CLI (`aws`) is not installed on this machine.", 127
-    cmd = ["aws", *args]
+    cmd = [runtime.executable if runtime else "aws", *args]
     if profile and "--profile" not in args:
         cmd.extend(["--profile", profile])
     if region and "--region" not in args:
         cmd.extend(["--region", region])
     if json_output and "--output" not in args:
         cmd.extend(["--output", "json"])
-    env = dict(os.environ, AWS_PAGER="")  # never block on a pager
+    # A read may run in a disposable directory. Relative profile paths still
+    # belong to the application directory used for discovery and sign-in.
+    env = runtime.env if runtime else dict(os.environ, AWS_PAGER="", **_profile_paths())
+    if runtime:
+        cwd = runtime.cwd
+    if before_launch is not None:
+        before_launch()
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd
-        )
+        if processes is not None:
+            result = processes.execute(cmd, timeout=timeout, env=env, cwd=cwd)
+        else:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd
+            )
     except subprocess.TimeoutExpired:
-        return f"Error: `aws {' '.join(args[:2])}` timed out after {timeout}s", 124
-    except OSError as exc:
-        return f"Error: couldn't run aws: {exc}", 126
+        return f"Error: AWS request timed out after {timeout}s", 124
+    except OSError:
+        return "Error: Could not run the AWS CLI. Check installation and permissions.", 126
     if result.returncode != 0:
         return f"Error: {explain_error(result.stderr or result.stdout)}", result.returncode
     return result.stdout.strip(), 0

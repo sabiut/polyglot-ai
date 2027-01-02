@@ -16,7 +16,7 @@ import logging
 import threading
 from typing import Any, Callable
 
-from PyQt6.QtCore import QObject, QThread, pyqtSignal
+from PyQt6.QtCore import QObject, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import QApplication
 
 logger = logging.getLogger(__name__)
@@ -30,8 +30,10 @@ class _GuiInvoker(QObject):
         super().__init__()
         self._call.connect(self._run)
 
-    @staticmethod
-    def _run(fn: Callable[[], None]) -> None:
+    # A static Python callback stays bound to the creating thread even
+    # after moveToThread(). A Qt slot follows the receiver onto the GUI.
+    @pyqtSlot(object)
+    def _run(self, fn: Callable[[], None]) -> None:
         try:
             fn()
         except Exception:

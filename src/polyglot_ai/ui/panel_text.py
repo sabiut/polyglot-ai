@@ -82,7 +82,7 @@ def _children(widget: QWidget) -> list[QWidget]:
 def _walk(widget: QWidget, lines: list[str], top: bool = False) -> None:
     # ``isHidden`` is what the panel itself decided, so this reads the
     # same whether or not the panel is the one in front just now.
-    if not top and widget.isHidden():
+    if widget.property("excludeFromPanelRead") or (not top and widget.isHidden()):
         return
     if isinstance(widget, QAbstractItemView):
         _rows(widget, lines)

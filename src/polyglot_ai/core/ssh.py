@@ -97,11 +97,16 @@ def config_hosts(config_path: Path | None = None) -> list[str]:
     return hosts
 
 
-def ssm_command(instance_id: str, profile: str = "", region: str = "") -> str:
+def ssm_argv(instance_id: str, profile: str = "", region: str = "") -> list[str]:
     """``aws ssm start-session`` line for an EC2 instance (no SSH port needed)."""
     args = ["aws", "ssm", "start-session", "--target", instance_id]
     if profile:
         args += ["--profile", profile]
     if region:
         args += ["--region", region]
-    return shlex.join(args)
+    return args
+
+
+def ssm_command(instance_id: str, profile: str = "", region: str = "") -> str:
+    """Human-readable command for a Session Manager connection."""
+    return shlex.join(ssm_argv(instance_id, profile, region))

@@ -53,6 +53,8 @@ dependencies = [
     "google-auth-oauthlib>=1.0",
     "google-auth-httplib2>=0.2",
     "pyte>=0.8",
+    # Own the AWS CLI and Session Manager plugin together in a Windows job.
+    "pywin32>=306; sys_platform == 'win32'",
     "keyring>=25.0",
     "aiosqlite>=0.19",
     "asyncpg>=0.30",

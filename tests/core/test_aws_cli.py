@@ -97,8 +97,10 @@ class TestExplainError:
         assert "region" in aws_cli.explain_error("You must specify a region.").lower()
         assert "denied" in aws_cli.explain_error("(AccessDenied) when calling ...").lower()
 
-    def test_unknown_error_returns_first_line(self):
-        assert aws_cli.explain_error("weird thing\nsecond line") == "weird thing"
+    def test_unknown_errors_do_not_echo_private_cli_output(self):
+        hint = aws_cli.explain_error("weird thing token=FIRST_LINE_PRIVATE\nsecond line")
+        assert hint == aws_cli.explain_error("another unknown failure")
+        assert "PRIVATE" not in hint and "second line" not in hint
 
 
 class TestToolPolicy:
@@ -454,3 +456,34 @@ class TestPanelContextForTheAiTools:
         panel_state.set_aws_context("staging", "eu-west-1")
         prompt = ContextBuilder().build_system_prompt()
         assert "AWS panel: profile staging, region eu-west-1." in prompt
+
+
+@pytest.mark.parametrize("prefix", ["settings", "$PROFILE_DIR"])
+async def test_chat_scratch_directory_preserves_discovered_aws_files(tmp_path, monkeypatch, prefix):
+    import subprocess
+    from pathlib import Path
+    from polyglot_ai.core.ai.tools.aws_tools import aws_cli_tool
+
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "settings"
+    folder.mkdir()
+    (folder / "config").write_text("[profile lab]\nregion=eu-west-1\n")
+    (folder / "credentials").write_text("[lab]\naws_access_key_id=PRIVATE\n")
+    monkeypatch.setenv("PROFILE_DIR", "settings")
+    monkeypatch.setenv("AWS_CONFIG_FILE", prefix + "/config")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", prefix + "/credentials")
+    monkeypatch.setattr(aws_cli, "aws_available", lambda: True)
+    assert aws_cli.list_profiles(strict=True) == ["lab"]
+    calls = []
+
+    def run(cmd, **kw):
+        cwd = Path(kw["cwd"])
+        assert cwd.is_dir() and cwd != tmp_path
+        assert Path(kw["env"]["AWS_CONFIG_FILE"]) == folder / "config"
+        assert Path(kw["env"]["AWS_SHARED_CREDENTIALS_FILE"]) == folder / "credentials"
+        calls.append(cwd)
+        return subprocess.CompletedProcess(cmd, 0, "lab", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert await aws_cli_tool({"command": "configure list-profiles"}) == "lab"
+    assert len(calls) == 1 and not calls[0].exists()

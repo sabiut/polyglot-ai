@@ -21,6 +21,7 @@ import os
 import select
 import signal
 import struct
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -51,6 +52,8 @@ class PtyProcess:
         self._on_exited = on_exited
         self._master_fd: int | None = None
         self._pid: int | None = None
+        self._program: subprocess.Popen | None = None
+        self.exit_code: int | None = None
         self._reader_thread: threading.Thread | None = None
         self._running = False
 
@@ -101,22 +104,49 @@ class PtyProcess:
                 # whole Qt application as a second process.
                 os._exit(1)
         else:
-            # Parent process
-            self._master_fd = fd
-            self._pid = pid
-            self._running = True
+            self._attach(pid, fd, shell, rows, cols)
 
-            # Set initial size
-            self.resize(rows, cols)
+    def start_program(self, argv: list[str], *, env: dict[str, str], cwd: Path) -> None:
+        """Run an interactive program directly without a shell or Python after fork."""
+        if not PTY_AVAILABLE:
+            raise RuntimeError("No local PTY available")
+        if self._running or self._program is not None:
+            raise RuntimeError("Terminal already running")
+        self.exit_code = None
+        master, slave = pty.openpty()
+        try:
+            self._program = subprocess.Popen(
+                argv,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+            )
+        except BaseException:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
+        self._attach(self._program.pid, master, argv[0], 24, 80)
 
-            # Set non-blocking
-            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    def _attach(self, pid: int, fd: int, shell: str, rows: int, cols: int) -> None:
+        self._master_fd = fd
+        self._pid = pid
+        self._running = True
 
-            # Start reader thread
-            self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
-            self._reader_thread.start()
-            logger.info("PTY started: pid=%d, shell=%s", pid, shell)
+        # Set initial size
+        self.resize(rows, cols)
+
+        # Set non-blocking
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+        # Start reader thread
+        self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader_thread.start()
+        logger.info("PTY started: pid=%d, shell=%s", pid, shell)
 
     def _read_loop(self) -> None:
         """Background thread reading PTY output.
@@ -147,7 +177,10 @@ class PtyProcess:
                 break
 
         self._running = False
-        self._reap(block=False)
+        # The direct program owns a process group. Leave its leader waitable
+        # until terminate() has signalled the whole group, even on EOF.
+        if self._program is None:
+            self._reap(block=False)
         try:
             self._on_exited()
         except Exception:
@@ -165,10 +198,14 @@ class PtyProcess:
         try:
             done_pid, _ = os.waitpid(pid, 0 if block else os.WNOHANG)
         except ChildProcessError:
-            return True
+            done_pid = pid
         except OSError:
             return False
-        return done_pid == pid
+        if done_pid != pid:
+            return False
+        # A subsequent close must not signal an already reaped PID.
+        self._pid = None
+        return True
 
     def write(self, data: bytes) -> None:
         """Write data to the PTY."""
@@ -197,7 +234,21 @@ class PtyProcess:
         if reader and reader.is_alive() and reader is not threading.current_thread():
             reader.join(timeout=2)
 
-        if self._pid is not None:
+        if self._program is not None:
+            # A plugin may outlive the CLI and ignore TERM. Do not poll or
+            # wait for the leader between signals: keeping its PID reserved
+            # prevents a late signal from hitting a recycled process group.
+            program = self._program
+            try:
+                os.killpg(program.pid, signal.SIGTERM)
+                time.sleep(0.05)
+                os.killpg(program.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.exit_code = program.wait()
+            self._program = None
+            self._pid = None
+        elif self._pid is not None:
             try:
                 os.kill(self._pid, signal.SIGTERM)
             except ProcessLookupError:

@@ -58,6 +58,23 @@ def test_run_in_thread_delivers_result_on_gui_thread(qapp):
     assert seen["thread"] is gui_thread
 
 
+def test_first_call_from_worker_also_delivers_later_results_on_gui_thread(qapp, monkeypatch):
+    from polyglot_ai.ui import thread_bridge
+
+    monkeypatch.setattr(thread_bridge, "_invoker", None)
+    delivered = []
+
+    def record():
+        delivered.append(threading.current_thread())
+
+    worker = threading.Thread(target=lambda: call_on_gui(record))
+    worker.start()
+    worker.join()
+    run_in_thread(lambda: 1, lambda _: record()).join()
+    assert _pump_until(lambda: len(delivered) == 2)
+    assert delivered == [threading.current_thread()] * 2
+
+
 def test_run_in_thread_routes_exception_to_on_error(qapp):
     seen = {}
 
