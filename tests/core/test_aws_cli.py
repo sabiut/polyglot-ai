@@ -487,3 +487,17 @@ async def test_chat_scratch_directory_preserves_discovered_aws_files(tmp_path, m
     monkeypatch.setattr(subprocess, "run", run)
     assert await aws_cli_tool({"command": "configure list-profiles"}) == "lab"
     assert len(calls) == 1 and not calls[0].exists()
+
+
+def test_windows_profile_files_use_native_separators_after_expansion(monkeypatch):
+    from pathlib import PureWindowsPath
+
+    # Exercise Windows joining and normalization on every CI host.
+    monkeypatch.setattr(aws_cli, "Path", PureWindowsPath)
+    monkeypatch.setenv("PROFILE_DIR", r"C:\Users\runner\team config")
+    monkeypatch.setenv("AWS_CONFIG_FILE", "$PROFILE_DIR/config")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "${PROFILE_DIR}/credentials")
+    assert aws_cli._profile_paths() == {
+        "AWS_CONFIG_FILE": r"C:\Users\runner\team config\config",
+        "AWS_SHARED_CREDENTIALS_FILE": r"C:\Users\runner\team config\credentials",
+    }

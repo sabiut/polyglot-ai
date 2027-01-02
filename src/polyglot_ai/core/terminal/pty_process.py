@@ -40,6 +40,38 @@ except ImportError:  # Windows: no POSIX pty. The module still imports
 logger = logging.getLogger(__name__)
 
 
+def _terminate_program(program: subprocess.Popen) -> int | None:
+    """Stop the CLI and any surviving plugin before reaping the group leader."""
+    # Keep the leader's PID reserved through both signals. Polling between
+    # them could allow a recycled process group to receive the second one.
+    try:
+        os.killpg(program.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return program.wait()
+    except PermissionError:
+        # macOS may report EPERM for a group whose leader has already
+        # exited. Still try to stop any surviving plugin before polling.
+        pass
+    time.sleep(0.05)
+    try:
+        os.killpg(program.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if program.poll() is None:
+            try:
+                program.kill()
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Do not block Qt or leak the PTY when neither signal is
+                # allowed. Collect the child when it eventually exits.
+                logger.warning("Could not stop the terminal program")
+                threading.Thread(target=program.wait, daemon=True).start()
+                return None
+    return program.wait()
+
+
 class PtyProcess:
     """Manages a PTY subprocess for terminal emulation."""
 
@@ -235,17 +267,7 @@ class PtyProcess:
             reader.join(timeout=2)
 
         if self._program is not None:
-            # A plugin may outlive the CLI and ignore TERM. Do not poll or
-            # wait for the leader between signals: keeping its PID reserved
-            # prevents a late signal from hitting a recycled process group.
-            program = self._program
-            try:
-                os.killpg(program.pid, signal.SIGTERM)
-                time.sleep(0.05)
-                os.killpg(program.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.exit_code = program.wait()
+            self.exit_code = _terminate_program(self._program)
             self._program = None
             self._pid = None
         elif self._pid is not None:

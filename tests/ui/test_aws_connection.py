@@ -589,7 +589,7 @@ def test_cancel_refresh_only_keeps_still_verified_results(panel, jobs, revoked):
     panel._refresh()
     assert panel._wait.cancel.isVisible() and panel._splitter.isVisible()
     if revoked:
-        original.checks.reject(mod.monotonic())
+        original.checks.reject(mod.next_request_order())
     panel._wait.cancel.click()
     jobs.pop()[1](SAMPLE)
     assert not panel._pending and not panel._checking_identity
@@ -1655,7 +1655,7 @@ def test_session_launch_rechecks_caller_after_terminal_setup(panel, monkeypatch)
     original = aws_session.AwsSessionWindow.start
 
     def reject_at_start(window, runtime, args, check_launch):
-        panel._context.checks.reject(mod.monotonic())
+        panel._context.checks.reject(mod.next_request_order())
         original(window, runtime, args, check_launch)
 
     monkeypatch.setattr(aws_session.AwsSessionWindow, "start", reject_at_start)
@@ -1788,7 +1788,9 @@ def test_read_cannot_publish_across_an_intervening_caller_change(
             release.set()
         payload = result.result(timeout=3)
     if recover:
-        panel._run_connected(lambda _: None, lambda _: None, pytest.fail, name="fresh")
+        panel._run_connected(
+            lambda _: None, lambda _: None, lambda exc: pytest.fail(str(exc)), name="fresh"
+        )
         fresh, finish = jobs.pop()
         finish(fresh())
     reject(mismatch)
@@ -1831,7 +1833,9 @@ def test_service_expiry_uses_ordered_evidence_before_gui_delivery(
     expired = work()
     assert not panel._context.can_dispatch()
     if recover:
-        panel._run_connected(lambda _: None, lambda _: None, pytest.fail, name="fresh")
+        panel._run_connected(
+            lambda _: None, lambda _: None, lambda exc: pytest.fail(str(exc)), name="fresh"
+        )
         fresh, finish = jobs.pop()
         finish(fresh())
         assert panel._context.can_dispatch()
@@ -1841,3 +1845,37 @@ def test_service_expiry_uses_ordered_evidence_before_gui_delivery(
         assert panel._identity == SAMPLE["identity"] and panel._recovery.isHidden()
     else:
         assert panel._identity is None and panel._recovery.title.text() == "Session expired"
+
+
+def test_caller_and_session_order_survives_a_single_clock_tick(panel, monkeypatch):
+    """Windows can return the same clock value throughout a rejection and recovery."""
+    from polyglot_ai.core import aws_connection
+    from polyglot_ai.ui.panels import aws_session
+
+    for module in (aws_connection, aws_session, mod):
+        monkeypatch.setattr(module, "monotonic", lambda: 1234.0, raising=False)
+
+    def run(argv, **kwargs):
+        kwargs["before_launch"]()
+        if argv == STS:
+            return json.dumps(SAMPLE["identity"]), 0
+        return "ExpiredToken", 1
+
+    monkeypatch.setattr(aws_cli, "run", run)
+    panel._on_overview(SAMPLE)
+    owner = panel._context
+    assert panel._ssm.reserve("i-before")
+    reservation = panel._ssm.pending["i-before"]
+    first = mod._Listing(owner.profile, owner.region, owner=owner)
+    assert first.verify(owner) == ""
+    first(["ec2", "describe-instances"])
+    assert not owner.can_dispatch()
+    recovery = mod._Listing(owner.profile, owner.region, owner=owner)
+    assert recovery.verify(owner) == ""
+    assert owner.can_dispatch() and owner.checks.superseded(first.failure_at)
+    assert not owner.can_dispatch(reservation)
+    assert panel._ssm.reserve("i-after")
+    assert owner.verified_at < reservation < first.requested_at < first.checked_at
+    assert first.checked_at < first.failure_at < recovery.requested_at < recovery.checked_at
+    assert recovery.checked_at < panel._ssm.pending["i-after"]
+    panel._ssm.cancel_pending()

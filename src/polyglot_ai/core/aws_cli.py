@@ -139,12 +139,13 @@ _PROFILE_FILES = {
 
 def _profile_paths(cwd: str | None = None) -> dict[str, str]:
     """Freeze the same absolute paths for discovery, CLI reads and interactive writes."""
+    base = Path(os.path.abspath(cwd or "."))
     paths = {}
     for key, default in _PROFILE_FILES.items():
         path = os.path.expanduser(os.path.expandvars(os.environ.get(key) or default))
-        paths[key] = (
-            os.path.join(os.path.abspath(cwd or "."), path) if not os.path.isabs(path) else path
-        )
+        # Expansion can leave mixed separators on Windows. Use native path
+        # syntax without resolving symlinks or requiring either file to exist.
+        paths[key] = str(base / path)
     return paths
 
 

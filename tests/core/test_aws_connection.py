@@ -171,7 +171,7 @@ def test_caller_checks_order_failures_and_preserve_preflight_boundaries():
     refreshed = owner.verified(identity, False, checked_at=4)
     assert refreshed.can_dispatch(4) and refreshed.permits_action(False)
     assert not refreshed.can_dispatch(2)
-    checks.reject(2.5)  # an older failure cannot invalidate the recovery
+    checks.reject(2)  # an older failure cannot invalidate the recovery
     assert refreshed.can_dispatch(4) and checks.superseded(3)
     replacement = refreshed.invalidate("work", "us-east-1").verified(identity, False, checked_at=5)
     checks.reject(6)

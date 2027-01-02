@@ -284,7 +284,7 @@ def test_cancel_advisor_preserves_pending_auth_failure(panel, monkeypatch, failu
     assert not panel._context.can_dispatch()
     dialog.close()
     if newer_check:
-        panel._context.checks.confirmed(mod.monotonic())
+        panel._context.checks.confirmed(mod.next_request_order())
     deliver(result)
     assert panel._advisor is None
     assert panel._context.can_dispatch() == newer_check

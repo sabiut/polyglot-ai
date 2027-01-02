@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from itertools import count
 from threading import Event, Lock
-from time import monotonic
 from typing import Literal
 
 
@@ -35,6 +35,20 @@ def valid_identity(identity: object) -> bool:
     )
 
 
+_request_order = count(1)
+_order_lock = Lock()
+
+
+def next_request_order() -> int:
+    """Give concurrent AWS operations a strict start order even on the same clock tick.
+
+    Reservations, caller probes and service reads can cross worker threads
+    and account bindings. They must all use the same sequence.
+    """
+    with _order_lock:
+        return next(_request_order)
+
+
 class CallerChecks:
     """Order caller and service evidence by request start, independently of delivery.
 
@@ -44,28 +58,28 @@ class CallerChecks:
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._confirmed = 0.0
-        self._rejected = 0.0
+        self._confirmed = 0
+        self._rejected = 0
 
-    def confirmed(self, started: float, *, since: float | None = None) -> None:
+    def confirmed(self, started: int, *, since: int | None = None) -> None:
         with self._lock:
             # The final STS probe of a failed read cannot recover its own
             # credentials. Recovery requires a fresh independent check.
             if since is None or since > self._rejected:
                 self._confirmed = max(started, self._confirmed)
 
-    def reject(self, started: float) -> None:
+    def reject(self, started: int) -> None:
         with self._lock:
             self._rejected = max(started, self._rejected)
 
-    def permits(self, checked_at: float | None = None) -> bool:
+    def permits(self, checked_at: int | None = None) -> bool:
         """Check a particular preflight, or the current connection for new work."""
         with self._lock:
             return self._confirmed > self._rejected and (
                 checked_at is None or checked_at > self._rejected
             )
 
-    def superseded(self, started: float) -> bool:
+    def superseded(self, started: int) -> bool:
         with self._lock:
             return started < max(self._confirmed, self._rejected)
 
@@ -80,7 +94,7 @@ class AwsConnectionContext:
     account: str = ""
     arn: str = ""
     production: bool = False
-    verified_at: float | None = None
+    verified_at: int | None = None
     checks: CallerChecks = field(default_factory=CallerChecks, compare=False, repr=False)
     retired: Event = field(default_factory=Event, compare=False, repr=False)
     policy_changed: Event = field(default_factory=Event, compare=False, repr=False)
@@ -103,7 +117,7 @@ class AwsConnectionContext:
             == (active.profile, active.region, active.account, active.arn)
         )
 
-    def can_dispatch(self, checked_at: float | None = None) -> bool:
+    def can_dispatch(self, checked_at: int | None = None) -> bool:
         # A live binding can still receive a newer STS result while blocked.
         return self.authenticated and self.checks.permits(checked_at)
 
@@ -128,12 +142,12 @@ class AwsConnectionContext:
         identity: dict,
         production: bool,
         *,
-        checked_at: float | None = None,
+        checked_at: int | None = None,
         checks: CallerChecks | None = None,
     ) -> AwsConnectionContext:
         if not valid_identity(identity):
             raise ValueError("Invalid AWS caller identity")
-        when = monotonic() if checked_at is None else checked_at
+        when = next_request_order() if checked_at is None else checked_at
         checks = checks or self.checks
         checks.confirmed(when)
         return replace(

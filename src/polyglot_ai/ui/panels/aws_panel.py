@@ -17,7 +17,6 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Lock
-from time import monotonic
 
 from PyQt6.QtCore import QSettings, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont
@@ -49,6 +48,7 @@ from polyglot_ai.core.aws_connection import (
     IdentityAttempt,
     Issue,
     diagnose,
+    next_request_order,
     valid_identity,
 )
 from polyglot_ai.core.aws_resources import (
@@ -151,11 +151,11 @@ class _Listing:
     ) -> None:
         self.processes = processes
         self.cancelled = processes.stopped if processes else Event()
-        self.requested_at = monotonic()
-        self.checked_at: float | None = None
-        self.failure_at: float | None = None
+        self.requested_at = next_request_order()
+        self.checked_at: int | None = None
+        self.failure_at: int | None = None
         self.owner = owner
-        self.initial_at: float | None = None
+        self.initial_at: int | None = None
         self.discovery: AwsConnectionContext | None = None
         self.attempt: IdentityAttempt | None = None
         self.runtime = runtime
@@ -165,7 +165,7 @@ class _Listing:
         self.lock = Lock()
         self.auth_error = ""
 
-    def _reject(self, context: AwsConnectionContext, started: float, error: str) -> None:
+    def _reject(self, context: AwsConnectionContext, started: int, error: str) -> None:
         """Publish a rejection immediately, even when Qt is busy with another view."""
         if not context.authenticated or self.cancelled.is_set():
             return
@@ -176,13 +176,13 @@ class _Listing:
                 self.auth_error = error
 
     def service(self, argv, *, before_launch, **kwargs):
-        """Use the actual service request's start time, including parallel detail calls."""
-        started = monotonic()
+        """Use the actual service request's start order, including parallel detail calls."""
+        started = next_request_order()
 
         def prepare():
             nonlocal started
             before_launch()
-            started = monotonic()
+            started = next_request_order()
 
         output, code = aws_cli.run(argv, before_launch=prepare, **kwargs)
         if code and self.owner and diagnose(output).authentication_failed:
@@ -284,7 +284,7 @@ class _Listing:
         def before_launch():
             check_active()
             if section == "identity":
-                self.checked_at = monotonic()
+                self.checked_at = next_request_order()
 
         def call(argv: list[str], *, global_call: bool = False, report=fail):
             capped = "--max-items" in argv
@@ -1629,7 +1629,7 @@ class AwsPanel(QWidget):
         self,
         identity: dict | None,
         *,
-        checked_at: float | None = None,
+        checked_at: int | None = None,
         checks: CallerChecks | None = None,
     ) -> None:
         self._checking_identity = False
@@ -1942,7 +1942,7 @@ class AwsPanel(QWidget):
         return overview
 
     def _on_part(
-        self, key: str, part, *, checked_at: float | None = None, checks: CallerChecks | None = None
+        self, key: str, part, *, checked_at: int | None = None, checks: CallerChecks | None = None
     ) -> None:
         """One piece of the refresh under way has arrived."""
         if key == "identity":
@@ -1958,7 +1958,7 @@ class AwsPanel(QWidget):
             f"({total - len(self._pending)} of {total} services)"
         )
 
-    def _on_overview(self, data: dict, *, checked_at: float | None = None) -> None:
+    def _on_overview(self, data: dict, *, checked_at: int | None = None) -> None:
         error = data.get("errors", {}).get("identity")
         if error or not valid_identity(data.get("identity")):
             self._connection_error(error or "Invalid AWS caller identity")

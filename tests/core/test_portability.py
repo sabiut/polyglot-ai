@@ -73,3 +73,46 @@ class TestStartupGuards:
         monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
         monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
         preflight.run_preflight()  # must not exit
+
+
+def test_terminal_group_denial_preserves_reaping_and_descriptor_cleanup(monkeypatch):
+    """macOS can report EPERM at either signal when the CLI exits."""
+    if not pty_process.PTY_AVAILABLE:
+        import pytest
+
+        pytest.skip("POSIX process groups only")
+
+    import os
+    import signal
+    from unittest.mock import Mock
+
+    for denied, active in [
+        ({signal.SIGTERM, signal.SIGKILL}, False),
+        ({signal.SIGKILL}, False),
+        ({signal.SIGTERM}, True),
+        ({signal.SIGTERM, signal.SIGKILL}, True),
+    ]:
+        signals = []
+        child = Mock(pid=123)
+        child.poll.return_value = None if active else 0
+        child.wait.return_value = -signal.SIGKILL if active else 0
+
+        def send(pid, sig):
+            assert pid == child.pid
+            assert not child.wait.called and not child.poll.called
+            signals.append(sig)
+            if sig in denied:
+                raise PermissionError()
+
+        monkeypatch.setattr(os, "killpg", send)
+        proc = pty_process.PtyProcess(lambda _: None, lambda: None)
+        proc._program = child
+        proc._pid = child.pid
+        proc._master_fd = os.open(os.devnull, os.O_RDONLY)
+        proc.terminate()
+        proc.terminate()
+        assert signals == [signal.SIGTERM, signal.SIGKILL]
+        assert child.kill.called == (active and signal.SIGKILL in denied)
+        child.wait.assert_called_once()
+        assert proc.exit_code == child.wait.return_value
+        assert proc._master_fd is proc._program is proc._pid is None

@@ -5,13 +5,12 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import Path
-from time import monotonic
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
 from polyglot_ai.core.aws_cli import CliRuntime
-from polyglot_ai.core.aws_connection import AwsConnectionContext
+from polyglot_ai.core.aws_connection import AwsConnectionContext, next_request_order
 from polyglot_ai.core.ssh import ssm_argv
 from polyglot_ai.core.terminal.pty_process import PTY_AVAILABLE, PtyProcess
 from polyglot_ai.core.terminal.windows_job import ConsoleJob
@@ -165,7 +164,7 @@ class AwsSessions:
     def __init__(self, parent: QWidget, status):
         self._parent = parent
         self._status = status
-        self.pending: dict[str, float] = {}
+        self.pending: dict[str, int] = {}
         self.active: dict[str, AwsSessionWindow] = {}
         self._latest = ""
 
@@ -188,14 +187,16 @@ class AwsSessions:
             session.activateWindow()
             self._status(f"  Session already open for {target}.")
             return False
-        self.pending[target] = monotonic()
+        self.pending[target] = next_request_order()
         self._status(f"  Verifying session target {target}…")
         return True
 
     def launch(self, target: str, context: AwsConnectionContext, runtime: CliRuntime) -> None:
-        # Keep the reservation time through terminal setup. A late rejection
+        # Keep the reservation order through terminal setup. A late rejection
         # may arrive after the preflight callback but before process creation.
-        started = self.pending.pop(target, monotonic())
+        started = self.pending.pop(target, None)
+        if started is None:
+            started = next_request_order()
 
         def check_launch() -> None:
             # Terminal setup can run while a worker observes a different caller.
